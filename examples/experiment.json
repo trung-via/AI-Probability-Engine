@@ -1,0 +1,20 @@
+{
+  "schema_version": "0.1",
+  "research_id": "EXAMPLE-001",
+  "dataset_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "code_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "hypothesis": "Planted signal reduces loss",
+  "null_hypothesis": "No improvement",
+  "primary_metric": "brier",
+  "baseline": "train-only frequency",
+  "cutoff": "2026-01-01T00:00:00Z",
+  "train_end": "2025-09-01T00:00:00Z",
+  "calibration_end": "2025-10-01T00:00:00Z",
+  "test_start": "2025-10-02T00:00:00Z",
+  "horizon_sessions": 1,
+  "mde": 0.01,
+  "alpha": 0.05,
+  "power": 0.8,
+  "trial_budget": 30,
+  "seed": 42
+}

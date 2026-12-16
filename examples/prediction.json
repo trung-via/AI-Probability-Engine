@@ -1,0 +1,12 @@
+{
+  "schema_version": "0.1",
+  "prediction_id": "DEMO-NOT-LIVE",
+  "model_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "dataset_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "cutoff": "2025-12-31T00:00:00Z",
+  "issued_at": "2025-12-31T00:01:00Z",
+  "target_start": "2026-01-01T00:00:00Z",
+  "target_end": "2026-01-02T00:00:00Z",
+  "event": "synthetic binary event",
+  "probability": 0.5
+}

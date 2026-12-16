@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DatasetManifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "dataset_id",
+    "sha256",
+    "source",
+    "cutoff",
+    "row_count",
+    "license_status",
+    "timezone"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "0.1"
+    },
+    "dataset_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "source": {
+      "type": "string",
+      "minLength": 1
+    },
+    "cutoff": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "row_count": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "license_status": {
+      "enum": [
+        "SYNTHETIC",
+        "VERIFIED",
+        "PENDING",
+        "RESTRICTED"
+      ]
+    },
+    "timezone": {
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

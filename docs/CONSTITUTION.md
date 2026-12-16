@@ -1,0 +1,11 @@
+# Scientific Research Constitution
+1. Formulate falsifiable hypotheses with a null, population, horizon, primary score, smallest worthwhile improvement, power/sample size and trial budget before training.
+2. Record event time, publication/availability time, ingest time and dataset SHA-256. Features must have been available at the prediction cutoff. Revisions are distinct records. Provenance, terms of use and gaps must be documented.
+3. Split globally by chronological prediction origin; purge label windows crossing boundaries. Fit preprocessing, feature selection, model, and calibration only inside authorized windows. Never fit on holdout; keep holdout sealed. Repeated holdout viewing consumes it.
+4. Run null and planted-signal controls. Compare candidates on identical time windows with predeclared naive and nontrivial baselines. Count unsuccessful and abandoned trials. Use familywise adjustment (Holm) for confirmatory hypotheses; adaptive exploratory searches yield candidates only.
+5. Measure strictly proper loss (lower better), calibration and uncertainty. Use paired time-block bootstrap or appropriate dependence-aware analysis; do not assume correlated stocks or overlapping horizons are independent.
+6. Reject future information, revised historical data without availability, survivorship bias, untracked attempts, unbounded experiment budgets and mutable forecasts. For pretrained models, public benchmark overlap must be investigated; uncertain contamination cannot prove prospective skill.
+7. Distinguish skill from economic return. Simulated returns include realistic cost/availability constraints; no live orders.
+8. Separate research, engineering and validator. Only validator publishes blind evaluation once per frozen protocol. Independently reproduce using dataset/model/code/config fingerprints. New test data required after protocol changes.
+9. Every forecast records a cutoff, issue time, target window and model version before outcome availability. Append only, reconcile idempotently. A hash chain alone does not guarantee timestamp authenticity; retain independent timestamped receipts before claiming prospective evidence.
+10. Missing evidence is not success. Preserve adverse results and stop when budget exhausted, data inadequate or no evidence of edge. No speculative probabilities from LLM prose.

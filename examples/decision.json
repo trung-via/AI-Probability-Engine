@@ -1,0 +1,13 @@
+{
+  "schema_version": "0.1",
+  "decision_id": "DEMO",
+  "research_id": "EXAMPLE-001",
+  "candidate_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "evidence_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "reviewer": "EXAMPLE ONLY",
+  "status": "INSUFFICIENT_DATA",
+  "reason": "No real experiment",
+  "limitations": [
+    "Illustrative hashes, not real evidence"
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "schema_version": "0.1",
+  "dataset_id": "SYNTH-EXAMPLE",
+  "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "source": "synthetic fixture only",
+  "cutoff": "2026-01-01T00:00:00Z",
+  "row_count": 100,
+  "license_status": "SYNTHETIC",
+  "timezone": "UTC"
+}
