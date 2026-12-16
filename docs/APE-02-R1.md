@@ -1,0 +1,8 @@
+# APE-02-R1: Core infrastructure evidence
+Scope: stdlib contract validator shared with foundation checks; actual dataset byte/hash, row count, simple observed availability and permission-status checks; SQLite immutable-by-API experiment registration and metadata run/report; deterministic CLI demo. No model training, preprocessing, forecasting, or independent scientific validation.
+Commands: python -m unittest discover -s tests -v (28 passed, 17 new); python tools/check_foundation.py (pass); python tools/demo_core.py (pass). Executed on Python 3.12.16 Linux. GitHub CI and review to be determined on submitted commit.
+Demo five synthetic records. Data SHA-256 1e222e3d9cd6fd9dde3a69349b3e75555fa27167c6c5fcf3465ee8e3c3ebcb5b; experiment fingerprint 8b396235152e68169e6f017d03975f70af76cfd790d7acbb9b190323436c32b6; evidence SHA-256 e6576a9b509a872d6fceb9dea83ce10aa8a01fe68e60cae8e4691ead3a708936. These identify this exact metadata fixture only.
+## Gate disposition
+R1 local functional checks pass. G02 remains pending review/CI; G01 competency fully pending. No scientific gate promotion.
+## Limits
+R1 stores metadata and byte verification at registration, not retained payloads or tamper-proof custody; run does not reread dataset and is explicitly metadata-only. JSONL narrow fixture lacks full ingest/provenance/units schema; external data adapters, source rights evidence and as-of feature validation are later work. Code fingerprint covers runtime modules and contract files, not Python executable/dependencies. No full JSON Schema engine. No restart/failure recovery or Windows compatibility tested; SQLite API does not defend against direct privileged writes. Do not claim prospective evidence or independent validator separation.
