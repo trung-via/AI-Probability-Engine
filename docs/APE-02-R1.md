@@ -1,7 +1,9 @@
 # APE-02-R1: Core infrastructure evidence
 Scope: stdlib contract validator shared with foundation checks; actual dataset byte/hash, row count, simple observed availability and permission-status checks; SQLite immutable-by-API experiment registration and metadata run/report; deterministic CLI demo. No model training, preprocessing, forecasting, or independent scientific validation.
-Commands: python -m unittest discover -s tests -v (28 passed, 17 new); python tools/check_foundation.py (pass); python tools/demo_core.py (pass). Executed on Python 3.12.16 Linux. GitHub CI and review to be determined on submitted commit.
-Demo five synthetic records. Data SHA-256 1e222e3d9cd6fd9dde3a69349b3e75555fa27167c6c5fcf3465ee8e3c3ebcb5b; experiment fingerprint 8b396235152e68169e6f017d03975f70af76cfd790d7acbb9b190323436c32b6; evidence SHA-256 e6576a9b509a872d6fceb9dea83ce10aa8a01fe68e60cae8e4691ead3a708936. These identify this exact metadata fixture only.
+Commands: python -m unittest discover -s tests -v (33 passed, 22 new); python tools/check_foundation.py (pass); python tools/demo_core.py (pass). Executed on Python 3.12.16 Linux. GitHub CI and review to be determined on submitted commit.
+Demo five synthetic records. Data SHA-256 1e222e3d9cd6fd9dde3a69349b3e75555fa27167c6c5fcf3465ee8e3c3ebcb5b; experiment fingerprint 1c017e4bcf93d78eef16617d6d3af3f67f8b325534d3b35cee67eb84ab77456d; evidence SHA-256 b56b31f8cc07ba845434c16ea5b25e0118f1a3198b88367c24fed6516536a597. These identify this exact metadata fixture only.
+## Review hardening
+Original head 6d869af2 accepted sub-microsecond timestamps by truncation, normalized invalid timezone offsets, accepted exponent overflow in JSON, and raised OverflowError for huge observation integers. R1 now rejects timestamps with more than six fractional digits or malformed offsets, rejects nonfinite parsed floats and rejects observation/contract numeric values outside finite float range. Five regression tests cover these paths and valid offset/precision behavior. No change to the registry workflow, data fixture or scientific scope.
 ## Gate disposition
 R1 local functional checks pass. G02 remains pending review/CI; G01 competency fully pending. No scientific gate promotion.
 ## Limits

@@ -5,7 +5,7 @@ import json
 import pathlib
 import tempfile
 import unittest
-from ape.core import canonical_json, fingerprint, load_config, code_fingerprint
+from ape.core import canonical_json, fingerprint, load_config, code_fingerprint, timestamp, parse_json
 from ape.data import verify_dataset
 from ape.research_memory import Registry
 from ape.cli import main
@@ -37,6 +37,29 @@ class CoreR1(unittest.TestCase):
         p = self.root/"bad.json"
         p.write_text('{"a":NaN}')
         with self.assertRaises(ValueError): load_config(p)
+    def test_fractional_future_cutoff(self):
+        self.mutate_rows(lambda r:r[0].update(available_at="2026-01-01T00:00:00.0000001Z"))
+        with self.assertRaisesRegex(ValueError, "timestamp"):
+            self.register()
+    def test_invalid_offset(self):
+        for value in ("2026-01-01T00:00:00+00:60", "2026-01-01T00:00:00+24:00"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                timestamp(value)
+    def test_valid_timestamp_precision_and_offset(self):
+        self.assertEqual(timestamp("2026-01-01T07:00:00.123456+07:00"),
+                         timestamp("2026-01-01T00:00:00.123456Z"))
+        self.mutate_rows(lambda r:r[0].update(available_at="2026-01-01T00:00:00.000001Z"))
+        with self.assertRaisesRegex(ValueError, "cutoff"):
+            self.register()
+    def test_exponent_overflow(self):
+        for value in ("1e309", "-1e309"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "finite"):
+                parse_json('{"a":'+value+'}')
+        self.assertEqual(parse_json('{"a":1e3}'), {"a":1000.0})
+    def test_oversized_numeric_observation(self):
+        self.mutate_rows(lambda r:r[0].update(value=10**400))
+        with self.assertRaisesRegex(ValueError, "invalid observation value"):
+            self.register()
     def test_hash_tampering(self):
         self.data.write_text("tampered")
         with self.assertRaisesRegex(ValueError,"hash mismatch"): self.register()

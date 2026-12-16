@@ -1,8 +1,7 @@
 """R1 JSONL synthetic dataset verification. External adapters are out of scope."""
 import hashlib
-import math
 from pathlib import Path
-from .core import check, parse_json, timestamp
+from .core import check, parse_json, timestamp, finite_number
 
 def verify_dataset(manifest, path):
     check("dataset", manifest)
@@ -28,7 +27,7 @@ def verify_dataset(manifest, path):
         available = timestamp(row["available_at"])
         if event > available or available > cutoff:
             raise ValueError("observation availability violates dataset cutoff")
-        if type(row["value"]) not in (int, float) or not math.isfinite(row["value"]):
+        if not finite_number(row["value"]):
             raise ValueError("invalid observation value")
         key = (row["entity"], event, row["revision_id"])
         if key in seen:
