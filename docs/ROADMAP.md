@@ -3,9 +3,9 @@ Delivery order uses gate dependencies, not dates. 16-week engineering plan remai
 | Phase | Scope / output | Gate | Status |
 |---|---|---|---|
 | APE-00 | Charter, constitution, architecture, contracts, decision rules | G00 documents coherent, examples validate, owner scope accepted | FOUNDATION DRAFT COMPLETE |
-| APE-01 | Evidence matrix, research skill library, competency plan | G01 source traceability, skills present and proficiency demonstrated | DOCUMENTED; proficiency pending |
-| APE-02 | core, dataset/experiment registry, CLI, CI | G02 tiny deterministic experiment end-to-end fingerprinted, duplicate/error tests | R1 LOCAL CHECKS PASS; CI/REVIEW PENDING |
-| APE-03 | math/scoring, null distributions, generators | G03 analytic values, seeded reproducibility, invalid input rejection | WAIT |
+| APE-01 | Evidence matrix, research skill library, competency plan | G01 source traceability, skills present and proficiency demonstrated | OPERATIONAL PASS (14/14; issue #2 independent scenario review) |
+| APE-02 | core, dataset/experiment registry, CLI, CI | G02 tiny deterministic experiment end-to-end fingerprinted, duplicate/error tests | MERGED (PR #1; independently reviewed technical gate) |
+| APE-03 | math/scoring, null distributions, generators | G03 analytic values, seeded reproducibility, invalid input rejection | R1 LOCAL CHECKS PASS; CI/REVIEW PENDING |
 | APE-04 | chronological splits, purge, leakage, score/calibration, blind custody | G04 malicious future data rejected, locked test inaccessible to research role | WAIT |
 | APE-05 | synthetic and general forecasting controls | G05 negative/positive gates in ACCEPTANCE | WAIT |
 | APE-06 | Mega 6/45 dataset, null research and multiple tests | G06 source audit, uniform baseline, meaningful conclusion including no edge | WAIT |
