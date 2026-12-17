@@ -1,7 +1,7 @@
 import datetime as dt
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import shutil
 import subprocess
 import sys
@@ -27,6 +27,15 @@ def canary(issue, value="a" * 64):
 
 
 class ExternalContractTests(unittest.TestCase):
+    def test_empty_ca_store_location_preserves_isolated_directory(self):
+        windows = PureWindowsPath(r"C:\APE test\empty")
+        self.assertEqual(ep._empty_ca_store_location(windows), str(windows))
+        if sys.platform != "win32":
+            self.assertEqual(
+                ep._empty_ca_store_location(Path("/tmp/APE test/empty")),
+                "file:///tmp/APE%20test/empty",
+            )
+
     def test_manifest_strict(self):
         issue = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
         raw = canary(issue)
