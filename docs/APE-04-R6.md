@@ -128,7 +128,7 @@ Use exact byte output with curl.exe -o, not PowerShell text redirection:
     python -m tools.external_timestamp_pilot prepare --directory $attempt
     if ($LASTEXITCODE -ne 0) { throw 'Prepare rejected; preserve attempt' }
     function Get-PublicEvidence($url, $name) {
-        $code = & curl.exe --fail --silent --show-error --proto '=https' --connect-timeout 10 --max-time 30 --max-filesize 2097152 --retry 0 --max-redirs 0 -o (Join-Path $attempt $name) --write-out '%{http_code}' $url
+        $code = & curl.exe -q --fail --silent --show-error --proto '=https' --connect-timeout 10 --max-time 30 --max-filesize 2097152 --retry 0 --max-redirs 0 -o (Join-Path $attempt $name) --write-out '%{http_code}' $url
         if ($LASTEXITCODE -ne 0 -or $code -ne '200') { throw "GET failed; preserve attempt" }
     }
     Get-PublicEvidence 'https://freetsa.org/files/cacert.pem' 'cacert.pem'
@@ -138,7 +138,7 @@ Use exact byte output with curl.exe -o, not PowerShell text redirection:
     if ((Get-FileHash (Join-Path $attempt 'tsa.crt') -Algorithm SHA256).Hash -ne '8bfb0305bb64e2571ca507552ef3245cb1c2fee8728e0ff8689225081ea13467') { throw 'Signer pin mismatch; stop' }
     Start-Sleep -Seconds 3
     $query = Join-Path $attempt 'request.tsq'
-    $code = & curl.exe --fail --silent --show-error --proto '=https' --connect-timeout 10 --max-time 30 --max-filesize 2097152 --retry 0 --max-redirs 0 -H 'Content-Type: application/timestamp-query' --data-binary "@$query" -o (Join-Path $attempt 'response.tsr') --write-out '%{http_code}' 'https://freetsa.org/tsr'
+    $code = & curl.exe -q --fail --silent --show-error --proto '=https' --connect-timeout 10 --max-time 30 --max-filesize 2097152 --retry 0 --max-redirs 0 -H 'Content-Type: application/timestamp-query' --data-binary "@$query" -o (Join-Path $attempt 'response.tsr') --write-out '%{http_code}' 'https://freetsa.org/tsr'
     if ($LASTEXITCODE -ne 0 -or $code -ne '200') { throw 'POST failed; preserve attempt; no retry' }
     $report = python -m tools.external_timestamp_pilot verify --directory $attempt
     if ($LASTEXITCODE -ne 0) { throw 'Verification rejected; preserve attempt; no retry' }
