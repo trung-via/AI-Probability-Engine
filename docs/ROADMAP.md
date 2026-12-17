@@ -5,8 +5,8 @@ Delivery order uses gate dependencies, not dates. 16-week engineering plan remai
 | APE-00 | Charter, constitution, architecture, contracts, decision rules | G00 documents coherent, examples validate, owner scope accepted | FOUNDATION DRAFT COMPLETE |
 | APE-01 | Evidence matrix, research skill library, competency plan | G01 source traceability, skills present and proficiency demonstrated | OPERATIONAL PASS (14/14; issue #2 independent scenario review) |
 | APE-02 | core, dataset/experiment registry, CLI, CI | G02 tiny deterministic experiment end-to-end fingerprinted, duplicate/error tests | MERGED (PR #1; independently reviewed technical gate) |
-| APE-03 | math/scoring, null distributions, generators | G03 analytic values, seeded reproducibility, invalid input rejection | R1 LOCAL CHECKS PASS; CI/REVIEW PENDING |
-| APE-04 | chronological splits, purge, leakage, score/calibration, blind custody | G04 malicious future data rejected, locked test inaccessible to research role | WAIT |
+| APE-03 | math/scoring, null distributions, generators | G03 analytic values, seeded reproducibility, invalid input rejection | MERGED (PR #3; independently reviewed technical gate) |
+| APE-04 | chronological splits, purge, leakage, score/calibration, blind custody | G04 malicious future data rejected, locked test inaccessible to research role | R1 LOCAL CHECKS PASS; CI/REVIEW PENDING; AUTHENTICATED CUSTODY NOT VERIFIED (NO PROMOTION) |
 | APE-05 | synthetic and general forecasting controls | G05 negative/positive gates in ACCEPTANCE | WAIT |
 | APE-06 | Mega 6/45 dataset, null research and multiple tests | G06 source audit, uniform baseline, meaningful conclusion including no edge | WAIT |
 | APE-07 | Vietnam stock data, 1/5-session labels, simple challengers, cost simulation | G07 point-in-time and out-of-sample evidence; no real trades | WAIT |
