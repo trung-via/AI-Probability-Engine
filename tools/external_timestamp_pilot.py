@@ -1,7 +1,7 @@
 """Offline-only synthetic timestamp pilot. No networking or external trust promotion."""
 import argparse
 import datetime as dt
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import secrets
 import subprocess
@@ -119,6 +119,12 @@ def _pinned_cert(lab, name, raw, raw_pin, der_pin):
     return path
 
 
+def _empty_ca_store_location(path):
+    # Some Windows OpenSSL builds parse file:///C:/... as the nonexistent
+    # /C:/...; a native directory path selects the same empty trust store.
+    return str(path) if isinstance(path, PureWindowsPath) else path.as_uri()
+
+
 def _verify(raw_manifest, request, response, root_pem, signer_pem, crl_raw, *, profile):
     """Internal testable checker. CLI cannot substitute a provider profile or pin."""
     _, commitment, issue, end = _manifest(raw_manifest)
@@ -136,7 +142,7 @@ def _verify(raw_manifest, request, response, root_pem, signer_pem, crl_raw, *, p
         if _line(qtext, "Certificate required") != "yes":
             raise ValueError("certificate request required")
         trust = ["-CAfile", root, "-CApath", str(lab.empty),
-                 "-CAstore", lab.empty.as_uri(), "-untrusted", signer]
+                 "-CAstore", _empty_ca_store_location(lab.empty), "-untrusted", signer]
         for binding in (["-queryfile", query], ["-digest", commitment]):
             if lab.ts("-verify", "-in", reply, *binding, *trust) != "Verification: OK":
                 raise ValueError("timestamp verification failed")
