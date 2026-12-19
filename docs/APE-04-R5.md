@@ -35,7 +35,7 @@ data provenance, durable release or prospective predictive skill.
   The caller provides the pin; the software does not prove its independent
   origin. No operating-system trust store fallback is requested: OpenSSL
   receives explicit root `-CAfile`, fresh empty `-CApath` and empty
-  `-CAstore` directory URI, plus a controlled empty config and environment
+  `-CAstore` directory (native path on Windows, URI on POSIX), plus a controlled empty config and environment
   without inherited OpenSSL, SSL trust or proxy overrides. The local binary,
   its installation/modules and host integrity remain a trust assumption.
   The test actually rejects the wrong root even if environment variables

@@ -1,7 +1,7 @@
 """Offline-only synthetic timestamp pilot. No networking or external trust promotion."""
 import argparse
 import datetime as dt
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 import re
 import secrets
 import subprocess
@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 from ape.core import canonical_json, parse_json
 from tools.timestamp_ceremony import (
-    GATE, _Lab, _accuracy, _bytes, _line, _nonce, _read, _sha, _time, _utc,
+    GATE, _Lab, _accuracy, _bytes, _empty_ca_store_location, _line, _nonce, _read, _sha, _time, _utc,
 )
 
 VERSION = "ape-g04-r6-synthetic-canary"
@@ -117,12 +117,6 @@ def _pinned_cert(lab, name, raw, raw_pin, der_pin):
     if _sha(_read(der)) != der_pin:
         raise ValueError("certificate DER pin mismatch")
     return path
-
-
-def _empty_ca_store_location(path):
-    # Some Windows OpenSSL builds parse file:///C:/... as the nonexistent
-    # /C:/...; a native directory path selects the same empty trust store.
-    return str(path) if isinstance(path, PureWindowsPath) else path.as_uri()
 
 
 def _verify(raw_manifest, request, response, root_pem, signer_pem, crl_raw, *, profile):
