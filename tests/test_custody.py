@@ -1,6 +1,7 @@
 """Synthetic-only fixtures; no real holdout labels or external identity claim."""
 import copy
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -44,7 +45,7 @@ class CustodyTests(unittest.TestCase):
         req, release = self.freeze_release()
         report = self.ledger.release(release)
         self.assertEqual(report["brier"], .06)
-        with sqlite3.connect(self.db) as c:
+        with closing(sqlite3.connect(self.db)) as c, c:
             scores = json.loads(c.execute("SELECT private_scores FROM protocols").fetchone()[0])
         self.assertEqual(scores["brier"], .0625)
         with self.assertRaises(CustodyError):
@@ -54,14 +55,14 @@ class CustodyTests(unittest.TestCase):
         req["predictions"].reverse()
         self.assertEqual(reopened.freeze(req)["freeze_digest"], release["freeze_digest"])
         self.assertEqual(reopened.release(release), report)
-        with sqlite3.connect(self.db) as c:
+        with closing(sqlite3.connect(self.db)) as c, c:
             self.assertEqual(c.execute("SELECT count(*) FROM audit WHERE status='released'").fetchone()[0], 1)
 
     def test_projection_no_private_fields(self):
         view = self.ledger.register(self.req)
         req, release = self.freeze_release()
         report = self.ledger.release(release)
-        with sqlite3.connect(self.db) as c:
+        with closing(sqlite3.connect(self.db)) as c, c:
             salt, private_fp = c.execute("SELECT salt,outcome_fingerprint FROM protocols").fetchone()
         for public in (view, self.ledger.freeze(req), report):
             serialized = json.dumps(public)
@@ -132,7 +133,7 @@ class CustodyTests(unittest.TestCase):
         with self.assertRaises(CustodyError):
             self.ledger.release({"protocol_id": req["protocol_id"], "freeze_digest": "0"*64, "release_approval_digest": "3"*64})
         self.ledger.release({"protocol_id": req["protocol_id"], "freeze_digest": receipt["freeze_digest"], "release_approval_digest": "3"*64})
-        with sqlite3.connect(self.db) as c:
+        with closing(sqlite3.connect(self.db)) as c, c:
             self.assertGreaterEqual(c.execute("SELECT count(*) FROM audit WHERE status='rejected'").fetchone()[0], 11)
 
     def test_release_unfrozen_rejected(self):
@@ -151,7 +152,7 @@ class CustodyTests(unittest.TestCase):
             results = list(pool.map(attempt, range(8)))
         self.assertTrue(all(r.returncode == 0 and not r.stderr for r in results))
         self.assertEqual(len({r.stdout for r in results}), 1)
-        with sqlite3.connect(self.db) as c:
+        with closing(sqlite3.connect(self.db)) as c, c:
             self.assertEqual(c.execute("SELECT count(*) FROM audit WHERE status='released'").fetchone()[0], 1)
 
     def test_conflicting_concurrent_freezes(self):
@@ -169,11 +170,11 @@ class CustodyTests(unittest.TestCase):
     def test_tampered_persistence_fail_closed(self):
         _, release = self.freeze_release()
         self.ledger.release(release)
-        with sqlite3.connect(self.db) as c:
+        with closing(sqlite3.connect(self.db)) as c, c:
             c.execute("UPDATE protocols SET report='{}'")
         with self.assertRaises(CustodyError):
             Ledger(self.db).release(release)
-        with sqlite3.connect(self.db) as c:
+        with closing(sqlite3.connect(self.db)) as c, c:
             c.execute("UPDATE protocols SET outcomes='[]'")
         with self.assertRaises(CustodyError):
             self.ledger.view({"protocol_id":"synthetic-a"})
@@ -185,7 +186,7 @@ class CustodyTests(unittest.TestCase):
         report = self.ledger.release({"protocol_id":"synthetic-a",
                                       "freeze_digest":receipt["freeze_digest"],
                                       "release_approval_digest":"3"*64})
-        with sqlite3.connect(self.db) as c:
+        with closing(sqlite3.connect(self.db)) as c, c:
             exact = json.loads(c.execute("SELECT private_scores FROM protocols").fetchone()[0])
         self.assertEqual(report["brier"],round(exact["brier"],2))
         self.assertNotEqual(report["brier"],exact["brier"])

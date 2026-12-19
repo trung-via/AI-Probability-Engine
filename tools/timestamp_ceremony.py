@@ -3,7 +3,7 @@ import argparse
 import datetime as dt
 import hashlib
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import subprocess
@@ -25,6 +25,12 @@ MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
 
 def _sha(raw):
     return hashlib.sha256(raw).hexdigest()
+
+
+def _empty_ca_store_location(path):
+    # Windows OpenSSL may read file:///C:/... as /C:/.... The native
+    # directory path selects the same freshly isolated empty store.
+    return str(path) if isinstance(path, PureWindowsPath) else path.as_uri()
 
 
 def _bytes(raw, limit=MAX_DER):
@@ -185,7 +191,7 @@ def verify(frozen, request, response, root_pem, *, expected_root_sha256,
         nonce = _nonce(qtext)
         if _line(qtext, "Certificate required") != "yes":
             raise ValueError("signer certificate request required")
-        trust = ["-CAfile", root, "-CApath", str(lab.empty), "-CAstore", lab.empty.as_uri()]
+        trust = ["-CAfile", root, "-CApath", str(lab.empty), "-CAstore", _empty_ca_store_location(lab.empty)]
         # Query verification checks nonce/policy/imprint/signature; separately bind
         # the verified token to the recomputed commitment, even if request was swapped.
         for binding in (["-queryfile", query], ["-digest", frozen["commitment"]]):
