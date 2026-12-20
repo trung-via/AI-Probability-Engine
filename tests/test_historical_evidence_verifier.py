@@ -1,8 +1,10 @@
 import contextlib
 import io
+import os
 from pathlib import Path
 import shutil
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -71,6 +73,64 @@ class EvidenceIntakeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             r7.inspect_archive(self.path)
         self.verify.assert_not_called()
+
+    def test_stable_path_and_descriptor_metadata_can_differ(self):
+        path = self.path / "manifest.json"
+        actual = os.fstat
+
+        def different_times(fd):
+            info = actual(fd)
+            return SimpleNamespace(st_mode=info.st_mode, st_ino=info.st_ino,
+                                   st_dev=info.st_dev, st_size=info.st_size,
+                                   st_mtime_ns=info.st_mtime_ns - 100_000_000,
+                                   st_ctime_ns=info.st_ctime_ns - 900_000_000)
+
+        with patch.object(r7.os, "fstat", side_effect=different_times):
+            self.assertEqual(r7._read_fixed(path, 16), self.raw[path.name])
+
+    def test_path_or_descriptor_metadata_drift_is_rejected(self):
+        path = self.path / "manifest.json"
+        for interface in ("path", "descriptor"):
+            with self.subTest(interface=interface):
+                real = path.lstat if interface == "path" else os.fstat
+                calls = 0
+
+                def changed_on_second(*args):
+                    nonlocal calls
+                    calls += 1
+                    info = real(*args)
+                    return SimpleNamespace(
+                        st_mode=info.st_mode, st_ino=info.st_ino,
+                        st_dev=info.st_dev, st_size=info.st_size,
+                        st_mtime_ns=info.st_mtime_ns + (100 if calls == 2 else 0),
+                        st_ctime_ns=info.st_ctime_ns,
+                    )
+
+                target = Path if interface == "path" else r7.os
+                member = "lstat" if interface == "path" else "fstat"
+                with patch.object(target, member, side_effect=changed_on_second):
+                    with self.assertRaisesRegex(ValueError, "artifact changed"):
+                        r7._read_fixed(path, 16)
+                self.assertEqual(calls, 2)
+
+    def test_actual_size_mutation_before_final_path_check_is_rejected(self):
+        path = self.path / "manifest.json"
+        original = self.raw[path.name]
+        actual = path.lstat
+        calls = 0
+
+        def mutate_on_final_path_check():
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                path.write_bytes(original + b"additional bytes")
+            return actual()
+
+        with patch.object(Path, "lstat", side_effect=mutate_on_final_path_check):
+            with self.assertRaisesRegex(ValueError, "artifact changed"):
+                r7._read_fixed(path, 64)
+        self.assertEqual(calls, 2)
+        self.assertNotEqual(path.read_bytes(), original)
 
     def test_directory_in_artifact_slot_is_not_absence(self):
         (self.path / "archive_receipt.bin").mkdir()

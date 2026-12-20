@@ -53,10 +53,16 @@ def _read_fixed(path, limit, *, optional=False):
         raw = _bytes(stream.read(limit + 1), limit)
         after = os.fstat(stream.fileno())
     current = path.lstat()
-    if (_linked(current) or not os.path.samestat(opened, current)
-            or any((x.st_size, x.st_mtime_ns, x.st_ctime_ns)
-                   != (len(raw), opened.st_mtime_ns, opened.st_ctime_ns)
-                   for x in (before, after, current))):
+    # Windows path and descriptor stat calls can report different timestamp
+    # metadata for the same file. Compare each interface with itself, but check
+    # identity and exact byte count across all observations.
+    if (any(_linked(x) or not stat.S_ISREG(x.st_mode)
+            or not os.path.samestat(opened, x) or x.st_size != len(raw)
+            for x in (before, opened, after, current))
+            or (before.st_mtime_ns, before.st_ctime_ns)
+            != (current.st_mtime_ns, current.st_ctime_ns)
+            or (opened.st_mtime_ns, opened.st_ctime_ns)
+            != (after.st_mtime_ns, after.st_ctime_ns)):
         raise ValueError("artifact changed")
     return raw
 
