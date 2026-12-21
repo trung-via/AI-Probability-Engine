@@ -1,8 +1,11 @@
 """Append-only R1 experiment registration and deterministic evidence."""
+import math
 import sqlite3
 from contextlib import closing
-from .core import check, canonical_json, fingerprint, code_fingerprint, parse_json, timestamp
+from datetime import date
+from .core import check, canonical_json, fingerprint, code_fingerprint, parse_json, timestamp, finite_number
 from .data import verify_dataset
+from .mathematics import brier_skill
 
 class Registry:
     def __init__(self, path):
@@ -74,3 +77,107 @@ class Registry:
         if result["evidence_sha256"] != row[0] or fingerprint(body) != row[0]:
             raise ValueError("stored evidence fingerprint mismatch")
         return result
+
+
+def summarize_public_binary_cohorts(series, cohorts):
+    """Bind aggregate retrospective cohorts; never fit, certify or update a model."""
+    def fields(value, expected):
+        if (type(value) is not dict or any(type(key) is not str for key in value)
+                or set(value) != set(expected.split())):
+            raise ValueError("unexpected aggregate fields")
+
+    def digest(value):
+        if type(value) is not str or len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
+            raise ValueError("invalid evidence or series digest")
+
+    def dates(value):
+        if type(value) is not list or len(value) != 2:
+            raise ValueError("expected two ISO dates")
+        if any(type(v) is not str or date.fromisoformat(v).isoformat() != v for v in value):
+            raise ValueError("noncanonical cohort date")
+        if value[0] > value[1]:
+            raise ValueError("reversed cohort dates")
+
+    def bounded(value, low, high):
+        if not finite_number(value) or not low <= value <= high:
+            raise ValueError("invalid score or interval")
+
+    def interval(value, low, high):
+        if type(value) is not list or len(value) != 2:
+            raise ValueError("expected two uncertainty endpoints")
+        for bound in value:
+            bounded(bound, low, high)
+        if value[0] > value[1]:
+            raise ValueError("reversed uncertainty interval")
+
+    fields(series, "model_sha256 target_sha256 predictors_sha256 primary_baseline_sha256 "
+           "constant_baseline_sha256 uncertainty_sha256 epsilon")
+    for key, value in series.items():
+        if key != "epsilon":
+            digest(value)
+    if len({series[k] for k in ("model_sha256", "primary_baseline_sha256",
+                                "constant_baseline_sha256")}) != 3:
+        raise ValueError("model and comparator digests must be distinct")
+    epsilon = series["epsilon"]
+    if not finite_number(epsilon) or not 0 < epsilon < .5 or 1.0 - epsilon == 1.0:
+        raise ValueError("invalid log-loss clipping")
+    cap = max(-math.log(epsilon), -math.log1p(-(1.0 - epsilon)))
+    series_sha256 = fingerprint(series)
+    if type(cohorts) is not list or not 1 <= len(cohorts) <= 366:
+        raise ValueError("bounded ordered cohort list required")
+    rows = []
+    previous = None
+    for cohort in cohorts:
+        fields(cohort, "series_sha256 source_sha256 evidence_sha256 requested observed coverage n events "
+               "scores primary_intervals adverse_vs_primary")
+        if cohort["series_sha256"] != series_sha256:
+            raise ValueError("mixed series or mismatched series digest")
+        for key in ("source_sha256", "evidence_sha256"):
+            digest(cohort[key])
+        requested, observed = cohort["requested"], cohort["observed"]
+        dates(requested)
+        dates(observed)
+        if not requested[0] <= observed[0] <= observed[1] <= requested[1]:
+            raise ValueError("observed dates outside request")
+        if previous is not None and (requested[0] <= previous[0] or observed[0] <= previous[1]):
+            raise ValueError("overlapping or out-of-order cohorts")
+        previous = requested[1], observed[1]
+        if type(cohort["coverage"]) is not str or cohort["coverage"] not in ("COMPLETE_DECLARED", "PARTIAL"):
+            raise ValueError("explicit declared coverage required")
+        n, events = cohort["n"], cohort["events"]
+        if type(n) is not int or n <= 0 or type(events) is not int or not 0 <= events <= n:
+            raise ValueError("invalid observation/event count")
+
+        scores = cohort["scores"]
+        fields(scores, "model primary constant")
+        for losses in scores.values():
+            fields(losses, "brier log_loss")
+            bounded(losses["brier"], 0, 1)
+            bounded(losses["log_loss"], 0, cap)
+        counts = cohort["adverse_vs_primary"]
+        fields(counts, "brier log_loss")
+        if any(type(v) is not int or not 0 <= v <= n for v in counts.values()):
+            raise ValueError("invalid adverse count")
+        intervals = cohort["primary_intervals"]
+        fields(intervals, "brier_skill log_loss_difference")
+        if scores["primary"]["brier"] == 0:
+            if intervals["brier_skill"] is not None:
+                raise ValueError("relative Brier skill undefined for zero comparator loss")
+        elif intervals["brier_skill"] is not None:
+            interval(intervals["brier_skill"], -math.inf, 1)
+        if intervals["log_loss_difference"] is not None:
+            interval(intervals["log_loss_difference"], -cap, cap)
+
+        def versus(baseline):
+            relative = brier_skill(scores["model"]["brier"], baseline["brier"]) if baseline["brier"] else None
+            if relative is not None and not finite_number(relative):
+                raise ValueError("nonfinite relative Brier skill")
+            return {"brier_skill": relative, "log_loss_difference": scores["model"]["log_loss"] - baseline["log_loss"]}
+
+        rows.append({"cohort_sha256": fingerprint(cohort),
+                     "aggregate": parse_json(canonical_json(cohort)),
+                     "vs_primary": versus(scores["primary"]),
+                     "vs_constant_descriptive_only": versus(scores["constant"])})
+    body = {"version": "APE.PublicBinaryCohorts.v1", "evidence_type": "PUBLIC_RETROSPECTIVE_AGGREGATES_UNVERIFIED",
+            "series_sha256": series_sha256, "cohorts": rows}
+    return {**body, "summary_sha256": fingerprint(body)}
