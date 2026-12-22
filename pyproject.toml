@@ -1,0 +1,6 @@
+# Source-checkout metadata; R1 uses the repository contracts directory.
+[project]
+name = "ai-probability-engine"
+version = "0.2.0"
+requires-python = ">=3.12"
+dependencies = []

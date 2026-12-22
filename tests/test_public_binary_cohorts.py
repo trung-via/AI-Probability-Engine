@@ -164,6 +164,24 @@ class PublicCohortTests(unittest.TestCase):
         rekeyed = dict(reversed(list(self.series.items())))
         self.assertEqual(summarize_public_binary_cohorts(rekeyed, [first["aggregate"], second["aggregate"]]), output)
 
+    def test_signed_zero_is_canonical_only_for_validated_cohort_scores(self):
+        positive, negative = deepcopy(self.cohorts), deepcopy(self.cohorts)
+        for cohorts, zero in ((positive, 0.0), (negative, -0.0)):
+            row = cohorts[0]
+            row["scores"]["model"] = {"brier": zero, "log_loss": zero}
+            row["scores"]["primary"]["log_loss"] = zero
+            row["primary_intervals"] = {"brier_skill": [zero, .5], "log_loss_difference": [zero, zero]}
+        original_negative = json.dumps(negative, sort_keys=True)
+        expected = summarize_public_binary_cohorts(self.series, positive)
+        observed = summarize_public_binary_cohorts(self.series, negative)
+        self.assertEqual(json.dumps(observed, sort_keys=True), json.dumps(expected, sort_keys=True))
+        self.assertEqual(json.dumps(negative, sort_keys=True), original_negative)
+        self.assertIn("-0.0", original_negative)
+        self.assertNotIn("-0.0", json.dumps(observed["cohorts"][0], sort_keys=True))
+        negative[0]["scores"]["model"]["brier"] = False
+        with self.assertRaisesRegex(ValueError, "invalid score"):
+            summarize_public_binary_cohorts(self.series, negative)
+
     def test_series_identity_including_both_baselines(self):
         for key in ("model_sha256", "primary_baseline_sha256", "constant_baseline_sha256",
                     "predictors_sha256", "target_sha256", "uncertainty_sha256"):

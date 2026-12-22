@@ -102,6 +102,9 @@ def summarize_public_binary_cohorts(series, cohorts):
         if not finite_number(value) or not low <= value <= high:
             raise ValueError("invalid score or interval")
 
+    def normalize_zero(value):
+        return 0.0 if type(value) is float and value == 0.0 else value
+
     def interval(value, low, high):
         if type(value) is not list or len(value) != 2:
             raise ValueError("expected two uncertainty endpoints")
@@ -168,14 +171,23 @@ def summarize_public_binary_cohorts(series, cohorts):
         if intervals["log_loss_difference"] is not None:
             interval(intervals["log_loss_difference"], -cap, cap)
 
+        # Rebuild only the validated numeric leaves; keep caller objects and
+        # the source/evidence digests untouched.
+        scores = {name: {key: normalize_zero(value) for key, value in losses.items()}
+                  for name, losses in scores.items()}
+        intervals = {name: None if interval is None else [normalize_zero(value) for value in interval]
+                     for name, interval in intervals.items()}
+        normalized = dict(cohort, scores=scores, primary_intervals=intervals)
+
         def versus(baseline):
             relative = brier_skill(scores["model"]["brier"], baseline["brier"]) if baseline["brier"] else None
             if relative is not None and not finite_number(relative):
                 raise ValueError("nonfinite relative Brier skill")
-            return {"brier_skill": relative, "log_loss_difference": scores["model"]["log_loss"] - baseline["log_loss"]}
+            return {"brier_skill": normalize_zero(relative),
+                    "log_loss_difference": normalize_zero(scores["model"]["log_loss"] - baseline["log_loss"])}
 
-        rows.append({"cohort_sha256": fingerprint(cohort),
-                     "aggregate": parse_json(canonical_json(cohort)),
+        rows.append({"cohort_sha256": fingerprint(normalized),
+                     "aggregate": parse_json(canonical_json(normalized)),
                      "vs_primary": versus(scores["primary"]),
                      "vs_constant_descriptive_only": versus(scores["constant"])})
     body = {"version": "APE.PublicBinaryCohorts.v1", "evidence_type": "PUBLIC_RETROSPECTIVE_AGGREGATES_UNVERIFIED",
