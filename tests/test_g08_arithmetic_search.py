@@ -33,6 +33,27 @@ class ExploratoryArithmeticSearchTests(unittest.TestCase):
         self.assertEqual(one["attempts"], two["attempts"])
         self.assertEqual(two["held"]["status"], "NO_HELD_IMPROVEMENT")
 
+    def test_invalid_public_partition_stops_before_search_or_held_scoring(self):
+        valid = [(1, 1, 1), (2, 2, 2)]
+        invalid = [
+            None, [], [(1, 1, 1)],
+            [valid[0]] * (search.MAX_ROWS + 1),
+            [(1, 1), valid[1]], [(1, True, 1), valid[1]],
+            [(1, 1, float("nan")), valid[1]],
+            [(1, float("inf"), 1), valid[1]],
+            [(1, 1, search.ROW_MAGNITUDE + 1), valid[1]],
+        ]
+        for partition in ("research", "held"):
+            for rows in invalid:
+                with self.subTest(partition=partition, rows=repr(rows)[:80]):
+                    pair = (rows, valid) if partition == "research" else (valid, rows)
+                    with patch.object(search, "_fit_search", wraps=search._fit_search) as fit, \
+                         patch.object(search, "_evaluate_held", wraps=search._evaluate_held) as score:
+                        with self.assertRaises(ValueError):
+                            search.discover(*pair)
+                        fit.assert_not_called()
+                        score.assert_not_called()
+
     def test_exact_duplicate_and_degenerate_attempts_are_accounted(self):
         rows = [(i, 0, i) for i in range(1, 8)]
         basis = ["var", "x0"]

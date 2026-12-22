@@ -135,12 +135,13 @@ def _evaluate_held(baseline, chosen, rows):
 
 
 def discover(research_rows, held_rows):
-    """Fit on caller research rows and score its locked candidate once on supplied held rows."""
+    """Validate both public caller partitions before fitting; score the frozen candidate once."""
     research = _rows(research_rows)
+    held_input = _rows(held_rows)
     baseline, chosen, attempts, status = _fit_search(research)
     frozen = {"profile": VERSION, "baseline": attempts[0]["candidate_sha256"],
               "selected": chosen["candidate_sha256"] if chosen else None}
-    held = _evaluate_held(baseline, chosen, _rows(held_rows))
+    held = _evaluate_held(baseline, chosen, held_input)
     counts = {kind.lower(): sum(a["status"] == kind for a in attempts)
               for kind in ("SCORED", "REJECTED", "DUPLICATE")}
     return {"evidence_type": "CALLER_SUPPLIED_PROVENANCE_UNVERIFIED_EXPLORATORY_ONLY", "g08": "WAIT",
