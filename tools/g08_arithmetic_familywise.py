@@ -73,6 +73,7 @@ def discover(research_rows, held_rows):
     n = len(research)
     if n < 3:
         raise ValueError("at least three research rows required")
+    held_input = v1._rows(held_rows)
     catalog = v1._catalog()
     if len(catalog) != FAMILY_SIZE:
         raise ValueError("unexpected G08 catalog size")
@@ -98,7 +99,7 @@ def discover(research_rows, held_rows):
     frozen = {"profile": VERSION, "baseline": attempts[0]["candidate_sha256"],
               "selected": chosen["candidate_sha256"] if chosen else None}
     frozen_sha256 = fingerprint(frozen)
-    held = v1._evaluate_held(baseline, chosen, v1._rows(held_rows))
+    held = v1._evaluate_held(baseline, chosen, held_input)
     return {
         "evidence_type": "CALLER_SUPPLIED_PROVENANCE_UNVERIFIED_EXPLORATORY_ONLY",
         "g08": "WAIT", "scientific_acceptance_evaluated": False,

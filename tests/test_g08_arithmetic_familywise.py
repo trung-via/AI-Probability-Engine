@@ -61,6 +61,28 @@ class G08FamilywiseTests(unittest.TestCase):
         self.assertIsNotNone(selected)
         self.assertEqual(report["attempts"][1]["candidate_sha256"], selected)
 
+    def test_invalid_public_partition_stops_before_search_or_held_scoring(self):
+        valid = [(1, 1, 1), (2, 2, 2), (3, 3, 3)]
+        invalid = [
+            None, [], [(1, 1, 1)],
+            [valid[0]] * (v1.MAX_ROWS + 1),
+            [(1, 1), valid[1], valid[2]], [(1, True, 1), valid[1], valid[2]],
+            [(1, 1, float("nan")), valid[1], valid[2]],
+            [(1, float("inf"), 1), valid[1], valid[2]],
+            [(1, 1, v1.ROW_MAGNITUDE + 1), valid[1], valid[2]],
+        ]
+        pairs = [(partition, rows) for partition in ("research", "held")
+                 for rows in invalid] + [("research", valid[:2])]
+        for partition, rows in pairs:
+            with self.subTest(partition=partition, rows=repr(rows)[:80]):
+                pair = (rows, valid) if partition == "research" else (valid, rows)
+                with patch.object(v1, "_fit_search", wraps=v1._fit_search) as fit, \
+                     patch.object(v1, "_evaluate_held", wraps=v1._evaluate_held) as score:
+                    with self.assertRaises(ValueError):
+                        h.discover(*pair)
+                    fit.assert_not_called()
+                    score.assert_not_called()
+
     def test_held_domain_failure_does_not_switch_candidate(self):
         rows = [(x, y, x / y) for x in (1, 2, 4, 8) for y in (.1, .5, 1, 2)] * 16
         report = h.discover(rows, [(1, 0, 0), (2, 1, 2)])
