@@ -21,3 +21,14 @@ Review date: 2026-12-16. Evidence is documentation/literature, not installed ben
 - General reference: SciPy/statsmodels, PyMC, StatsForecast, MAPIE, MLflow evaluated later only when required.
 ## Open questions
 Exact dependency matrix Windows/Python, live data rights and historical availability, prospective sample size, hardware benchmark, benchmark contamination. No empirical claims or package versions pinned yet. Gate APE-01 operational skill proficiency remains pending; paper protocol and draft skill library are provided.
+
+## Foundation-First actual evidence update (22 December 2026 ICT)
+The preceding evidence matrix and open questions are the 16 December historical snapshot. [Owner-approved APE-FF-20261222-01](https://github.com/trung-via/AI-Probability-Engine/issues/13#issuecomment-7945374088) sets prospective execution priorities, and [the authenticated FF-01/02 receipt](https://github.com/trung-via/AI-Probability-Engine/issues/13#issuecomment-7945767346) records the following distinct evidence categories.
+
+| Slice | Actual evidence | Decision / limit |
+|---|---|---|
+| FF-01 PySR | [PySR v2.7.3](https://github.com/astroautomata/PySR/tree/a686ee0583b0891fb317dc741d014a26bfc4f9d9) and [SymbolicRegression.jl v2.7.2](https://github.com/astroautomata/SymbolicRegression.jl/tree/53d0dd2c6138ffed6208cffbe8396149d22320ac) upstream source/version/license inspected (Apache-2.0); Julia/PySR/juliacall not installed on the inspected Windows interpreter, available RAM 2.52 GiB. No cold installation or invocation within resource cap. | Temporary dependency/resource HOLD, not algorithm rejection. Resume only with verified compatible isolated runtime and material capacity change. |
+| FF-02 distribution comparator | Actual Python 3.14.7 / NumPy 2.5.2 / [SciPy 1.18.0](https://github.com/scipy/scipy/tree/54ef5423f2e4376230ec3bfda6912a07a50958e3) (BSD core), OLS and bounded Student-t MLE, 8 forecast arms across two fresh synthetic cases; 993 train / 593 calibration / 693 held rows each. Heavy-tail pinball AR-Gaussian 0.224360 → Student-t 0.222999 (+0.606%, paired 14-index 2,000-rep CI −0.269% to +1.447%, MDE 1%); Gaussian control −0.015%. Peak observed RSS ~96 MiB, no additional packages. | RETAIN_BASE_STOP; actual mature algorithm execution with adverse evidence, not sufficient superiority or G05/G08 PASS. Two synthetic seeds are exploratory only. |
+| F03 scoring | Common stdlib quantile metrics validate finite monotonic predictions, score equal-weight quantile pinball, observed fractions and outer-interval coverage/width/nominal mass. No calibration/CRPS/gate claim. | Shared evaluator, not an engine or dependency; preserve binary scoring and formal validation paths. |
+
+FF-02 private frozen artifacts and hashes are referenced in the receipt; no synthetic/public result changes G04 custody or promotes a scientific gate.

@@ -121,3 +121,81 @@ def brier_skill(candidate_loss, baseline_loss):
     if candidate_loss < 0 or baseline_loss <= 0:
         raise ValueError("candidate loss nonnegative; baseline loss positive")
     return _finite(1.0 - candidate_loss / baseline_loss, "Brier skill")
+
+
+def _quantile_number(value, name):
+    number = _finite(value, name)
+    if type(value) is int and number != value:
+        raise ValueError(f"{name} must be exact binary64")
+    return number
+
+
+def _nonnegative_mean(terms, count, name):
+    # The sum may overflow although the mean is finite (even exactly the
+    # largest binary64). On overflow divide exact float ratios and round
+    # only once, avoiding the rounding error of scaling each term first.
+    try:
+        return _finite(math.fsum(terms) / count, name)
+    except OverflowError:
+        try:
+            total = sum(Fraction.from_float(term) for term in terms)
+            return _finite(float(total / count), name)
+        except OverflowError as exc:
+            raise ValueError(f"{name} outside finite float range") from exc
+
+
+def _difference_terms(high, low):
+    difference = high - low
+    # Only opposing finite signs can overflow an ordered subtraction. Retain
+    # both nonnegative pieces so weighting or averaging can still be finite.
+    return (difference,) if math.isfinite(difference) else (high, -low)
+
+
+def quantile_forecast_metrics(predictions, outcomes, *, quantiles):
+    """Score continuous forecasts at strictly ordered levels in (0, 1).
+
+    Inputs use finite binary64 semantics; integers must be exactly
+    representable, so ordering cannot be lost through integer coercion.
+    Pinball loss is equally weighted across observations and levels. The
+    observed fraction counts labels at or below each predicted quantile.
+    The outer quantiles define an inclusive interval, with nominal mass
+    equal to their level difference. These are descriptive scores, not
+    a calibration decision, CRPS, or scientific acceptance.
+    """
+    levels = tuple(_quantile_number(q, "quantile level")
+                   for q in _sequence(quantiles, "quantiles"))
+    if (len(levels) < 2 or not all(0 < q < 1 for q in levels)
+            or any(a >= b for a, b in zip(levels, levels[1:]))):
+        raise ValueError("at least two strictly increasing levels inside (0, 1) required")
+    losses = [[] for _ in levels]
+    observed = [0] * len(levels)
+    widths = []
+    covered = count = 0
+    for row, outcome in _paired(predictions, outcomes):
+        row = _sequence(row, "quantile predictions")
+        if len(row) != len(levels):
+            raise ValueError("prediction row must match quantile levels")
+        values = tuple(_quantile_number(value, "quantile prediction") for value in row)
+        y = _quantile_number(outcome, "outcome")
+        if any(a > b for a, b in zip(values, values[1:])):
+            raise ValueError("quantile predictions must be nondecreasing")
+        for j, (q, value) in enumerate(zip(levels, values)):
+            observed[j] += y <= value
+            if y >= value:
+                weight, high, low = q, y, value
+            else:
+                weight, high, low = 1 - q, value, y
+            losses[j].extend(weight * term
+                             for term in _difference_terms(high, low))
+        covered += values[0] <= y <= values[-1]
+        widths.extend(_difference_terms(values[-1], values[0]))
+        count += 1
+    by_level = tuple(_nonnegative_mean(terms, count, "pinball loss")
+                     for terms in losses)
+    return {"count": count, "quantiles": levels,
+            "mean_pinball": _nonnegative_mean(by_level, len(levels), "mean pinball"),
+            "by_quantile_pinball": by_level,
+            "quantile_observed": tuple(n / count for n in observed),
+            "outer_interval_coverage": covered / count,
+            "outer_interval_mean_width": _nonnegative_mean(widths, count, "interval width"),
+            "outer_interval_nominal_mass": levels[-1] - levels[0]}
