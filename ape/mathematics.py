@@ -215,9 +215,7 @@ def _percentile_interval(values):
         if not weight:
             return values[i]
         lo, hi = values[i:i + 2]
-        w = weight / 40
-        # The subtraction may overflow only when the endpoints span zero.
-        return (lo * (1 - w) + hi * w) if lo < 0 < hi else lo + (hi - lo) * w
+        return ((40 - weight) * lo + weight * hi) / 40
 
     return percentile(1), percentile(39)
 
@@ -235,13 +233,13 @@ def paired_block_bootstrap(candidate_losses, baseline_losses, *, block_length,
     as-is; the total rows drawn may vary. Difference is candidate minus baseline; negative is better.
     Point relative skill is undefined at zero point baseline; if any draw
     has zero baseline, its relative interval is undefined (no dropped draws).
-    Relative improvement uses the paired difference sum divided by the
-    baseline sum (equivalent to 1-candidate/baseline before rounding).
+    Losses use finite binary64 semantics, with only exactly representable
+    integers accepted. Group totals sum exact dyadic ratios, so cancellation
+    is preserved through percentile interpolation; rounding is at output.
     Returns descriptive uncertainty, not an independence or acceptance claim.
     """
     from datetime import date
     from random import Random
-    from sys import float_info
 
     if type(method) is not str or method not in {"circular", "partition"}:
         raise ValueError("unsupported bootstrap method")
@@ -274,36 +272,41 @@ def paired_block_bootstrap(candidate_losses, baseline_losses, *, block_length,
     if max_positions * replicates > _MAX_BOOTSTRAP_WORK:
         raise ValueError("bootstrap work limit exceeded")
 
-    rows = []
-    adverse = 0
-    maximum = 0.0
+    ratios = []
+    adverse = exponent = 0
     for raw_c, raw_b in pairs:
-        c, b = _finite(raw_c, "candidate loss"), _finite(raw_b, "baseline loss")
+        c, b = _quantile_number(raw_c, "candidate loss"), _quantile_number(raw_b, "baseline loss")
         if c < 0 or b < 0:
             raise ValueError("losses must be nonnegative")
-        maximum = max(maximum, c, b)
+        cn, cd = c.as_integer_ratio()
+        bn, bd = b.as_integer_ratio()
+        cp, bp = cd.bit_length() - 1, bd.bit_length() - 1
+        exponent = max(exponent, cp, bp)
         adverse += c > b
-        rows.append((c, b))
+        ratios.append((cn, cp, bn, bp))
 
-    max_count = max(end - start for start, end in zip((0, *stops), stops))
-    # Keep ordinary input in the fast fsum path; for extreme finite inputs
-    # exact ratios avoid overflowing a group/draw sum before division.
-    exact = maximum > float_info.max / (2 * max_positions * max_count)
-    if exact:
-        rows = [(Fraction.from_float(c), Fraction.from_float(b)) for c, b in rows]
-    total = sum if exact else math.fsum
+    # Binary64 denominators are powers of two. One common denominator
+    # leaves only integer sums in the block/draw hot path.
+    scale = 1 << exponent
     blocks = []
     start = 0
     for end in stops:
-        block = rows[start:end]
-        blocks.append((end - start, total(c - b for c, b in block), total(b for _, b in block)))
+        diff = baseline = 0
+        for i in range(start, end):
+            cn, cp, bn, bp = ratios[i]
+            b = bn << (exponent - bp)
+            diff += (cn << (exponent - cp)) - b
+            baseline += b
+        blocks.append((end - start, diff, baseline))
         start = end
 
     def measure(sample):
-        count = sum(group[0] for group in sample)
-        diff = total(group[1] for group in sample)
-        baseline = total(group[2] for group in sample)
-        return diff / count, diff, baseline
+        count = diff = baseline = 0
+        for group_count, group_diff, group_baseline in sample:
+            count += group_count
+            diff += group_diff
+            baseline += group_baseline
+        return count, diff, baseline
 
     def output(value, name):
         try:
@@ -312,7 +315,7 @@ def paired_block_bootstrap(candidate_losses, baseline_losses, *, block_length,
             raise ValueError(f"{name} outside finite float range") from exc
         return 0.0 if result == 0 else result
 
-    difference, point_diff_total, point_baseline = measure(blocks)
+    point_count, point_diff_total, point_baseline = measure(blocks)
     chunks = tuple(blocks[i:i + block_length] for i in range(0, positions, block_length)) if method == "partition" else ()
     rng = Random(seed)
     differences = []
@@ -328,23 +331,34 @@ def paired_block_bootstrap(candidate_losses, baseline_losses, *, block_length,
                 start = rng.randrange(positions)
                 sample.extend(blocks[(start + j) % positions]
                               for j in range(min(block_length, positions - offset)))
-        difference_draw, diff, baseline = measure(sample)
-        differences.append(output(difference_draw, "loss difference"))
+        count, diff, baseline = measure(sample)
+        differences.append(Fraction(diff, count * scale))
         if baseline:
             relative_parts.append((diff, baseline))
         else:
             zero_count += 1
 
-    def relative(diff, baseline):
-        return output(-diff / baseline, "relative improvement")
+    def interval(values, name):
+        return tuple(output(endpoint, name) for endpoint in _percentile_interval(values))
+
+    relative_draws = []
+    if not zero_count:
+        for diff, baseline in relative_parts:
+            ratio = Fraction(-diff, baseline)
+            # Reject nonrepresentable defined draws instead of clipping or
+            # silently dropping them. Sort/interpolate the exact ratios.
+            output(ratio, "relative improvement")
+            relative_draws.append(ratio)
 
     return {"observations": n, "groups": positions, "block_length": block_length,
             "blocks_per_replicate": draws, "method": method,
-            "replicates": replicates, "loss_difference": output(difference, "loss difference"),
-            "loss_difference_ci95": _percentile_interval(differences),
-            "relative_improvement": relative(point_diff_total, point_baseline) if point_baseline else None,
+            "replicates": replicates,
+            "loss_difference": output(Fraction(point_diff_total, point_count * scale), "loss difference"),
+            "loss_difference_ci95": interval(differences, "loss difference"),
+            "relative_improvement": (output(Fraction(-point_diff_total, point_baseline), "relative improvement")
+                                     if point_baseline else None),
             "relative_improvement_ci95": (None if zero_count else
-                                          _percentile_interval([relative(d, b) for d, b in relative_parts])),
+                                          interval(relative_draws, "relative improvement")),
             "zero_baseline_replicates": zero_count, "adverse_count": adverse}
 
 

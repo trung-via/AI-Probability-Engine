@@ -1,11 +1,12 @@
 """Deterministic AUD-02 reducer witnesses, no datasets or fitting."""
+from fractions import Fraction
 import math
 from random import Random
 import sys
 import unittest
 
 from ape.mathematics import (
-    brier_decomposition, holm_bonferroni, paired_block_bootstrap, wilson_interval,
+    _percentile_interval, brier_decomposition, holm_bonferroni, paired_block_bootstrap, wilson_interval,
 )
 
 
@@ -66,6 +67,31 @@ class DependenceMetricsTests(unittest.TestCase):
         p = [2, 0, 1, 4, 3, 5, 6]
         self.assertEqual(report, paired_block_bootstrap([c[i] for i in p], [b[i] for i in p], **options))
         self.assertAlmostEqual(report["loss_difference"], -6 / 7)
+
+    def test_bootstrap_avoids_cancellation_before_group_and_draw_means(self):
+        options = dict(block_length=1, replicates=2, seed=0)
+        for large, small in ((1e16, 1.), (1., 2**-54)):
+            with self.subTest(large=large, small=small):
+                report = paired_block_bootstrap([large, 0.], [small, large], **options)
+                self.assertEqual(report["loss_difference"], -small / 2)
+                relative = Fraction.from_float(small) / (Fraction.from_float(large) + Fraction.from_float(small))
+                self.assertEqual(report["relative_improvement"], float(relative))
+                self.assertLess(report["loss_difference_ci95"][1], 0.)
+                self.assertGreater(report["relative_improvement_ci95"][0], 0.)
+        with self.assertRaisesRegex(ValueError, "exact binary64"):
+            paired_block_bootstrap([2**53 + 1, 0.], [0., 1.], **options)
+
+    def test_bootstrap_percentile_interpolates_exactly_across_zero(self):
+        lo, hi = -10_000_000_000_000_002, 390_000_000_000_000_064
+        expected = Fraction(-7, 20)
+        self.assertEqual(_percentile_interval([Fraction(lo), Fraction(hi)])[0], expected)
+        self.assertEqual(float(lo) * .975 + float(hi) * .025, 0.)
+        # Seed 3 gives two draws of the lower row, then two of the upper row.
+        report = paired_block_bootstrap([0., hi], [-lo, 0.], block_length=1,
+                                       replicates=2, seed=3)
+        self.assertEqual(report["loss_difference_ci95"][0], float(expected))
+        self.assertEqual(report["zero_baseline_replicates"], 1)
+        self.assertIsNone(report["relative_improvement_ci95"])
 
     def test_bootstrap_zero_baseline_and_extreme_finite_means(self):
         options = dict(block_length=1, replicates=100, seed=3)
