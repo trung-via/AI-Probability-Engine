@@ -199,3 +199,245 @@ def quantile_forecast_metrics(predictions, outcomes, *, quantiles):
             "outer_interval_coverage": covered / count,
             "outer_interval_mean_width": _nonnegative_mean(widths, count, "interval width"),
             "outer_interval_nominal_mass": levels[-1] - levels[0]}
+
+
+_MAX_EVALUATOR_ROWS = 100_000
+_MAX_BOOTSTRAP_WORK = 20_000_000
+_MAX_BOOTSTRAP_REPLICATES = 10_000
+
+
+def _percentile_interval(values):
+    """Central 95% equal-tail interval, linear interpolation of order statistics."""
+    values = sorted(values)
+
+    def percentile(q):
+        i, weight = divmod((len(values) - 1) * q, 40)
+        if not weight:
+            return values[i]
+        lo, hi = values[i:i + 2]
+        return ((40 - weight) * lo + weight * hi) / 40
+
+    return percentile(1), percentile(39)
+
+
+def paired_block_bootstrap(candidate_losses, baseline_losses, *, block_length,
+                           replicates=2000, seed, groups=None, method="circular"):
+    """Paired circular moving-block percentile interval on ordered proper losses.
+
+    Without groups, a position is a single observation. Otherwise each
+    position is a complete ISO-date group; dates must be nondecreasing and
+    each draw retains all rows, weighting by observations, not group means.
+    In the default circular method blocks wrap and the last draw is truncated
+    to the original position count. The opt-in partition method resamples
+    consecutive fixed chunks with replacement, retaining a short last chunk
+    as-is; the total rows drawn may vary. Difference is candidate minus baseline; negative is better.
+    Point relative skill is undefined at zero point baseline; if any draw
+    has zero baseline, its relative interval is undefined (no dropped draws).
+    Losses use finite binary64 semantics, with only exactly representable
+    integers accepted. Group totals sum exact dyadic ratios, so cancellation
+    is preserved through percentile interpolation; rounding is at output.
+    Returns descriptive uncertainty, not an independence or acceptance claim.
+    """
+    from datetime import date
+    from random import Random
+
+    if type(method) is not str or method not in {"circular", "partition"}:
+        raise ValueError("unsupported bootstrap method")
+    _integer(seed, "seed", 0, 2**64 - 1)
+    _integer(replicates, "replicates", 2, _MAX_BOOTSTRAP_REPLICATES)
+    pairs = _paired(candidate_losses, baseline_losses)
+    n = _integer(len(candidate_losses), "observations", 2, _MAX_EVALUATOR_ROWS)
+    if groups is None:
+        stops = range(1, n + 1)
+    else:
+        labels = _sequence(groups, "groups")
+        if len(labels) != n:
+            raise ValueError("group length differs from losses")
+        stops = []
+        previous = None
+        for i, label in enumerate(labels):
+            if type(label) is not str or date.fromisoformat(label).isoformat() != label:
+                raise ValueError("groups must be canonical ISO dates")
+            if previous is not None:
+                if label < previous:
+                    raise ValueError("groups must be chronologically ordered and contiguous")
+                if label != previous:
+                    stops.append(i)
+            previous = label
+        stops.append(n)
+    positions = len(stops)
+    _integer(block_length, "block length", 1, positions // 2)
+    draws = (positions + block_length - 1) // block_length
+    max_positions = positions if method == "circular" else draws * block_length
+    if max_positions * replicates > _MAX_BOOTSTRAP_WORK:
+        raise ValueError("bootstrap work limit exceeded")
+
+    ratios = []
+    adverse = exponent = 0
+    for raw_c, raw_b in pairs:
+        c, b = _quantile_number(raw_c, "candidate loss"), _quantile_number(raw_b, "baseline loss")
+        if c < 0 or b < 0:
+            raise ValueError("losses must be nonnegative")
+        cn, cd = c.as_integer_ratio()
+        bn, bd = b.as_integer_ratio()
+        cp, bp = cd.bit_length() - 1, bd.bit_length() - 1
+        exponent = max(exponent, cp, bp)
+        adverse += c > b
+        ratios.append((cn, cp, bn, bp))
+
+    # Binary64 denominators are powers of two. One common denominator
+    # leaves only integer sums in the block/draw hot path.
+    scale = 1 << exponent
+    blocks = []
+    start = 0
+    for end in stops:
+        diff = baseline = 0
+        for i in range(start, end):
+            cn, cp, bn, bp = ratios[i]
+            b = bn << (exponent - bp)
+            diff += (cn << (exponent - cp)) - b
+            baseline += b
+        blocks.append((end - start, diff, baseline))
+        start = end
+
+    def measure(sample):
+        count = diff = baseline = 0
+        for group_count, group_diff, group_baseline in sample:
+            count += group_count
+            diff += group_diff
+            baseline += group_baseline
+        return count, diff, baseline
+
+    def output(value, name):
+        try:
+            result = _finite(float(value), name)
+        except OverflowError as exc:
+            raise ValueError(f"{name} outside finite float range") from exc
+        return 0.0 if result == 0 else result
+
+    point_count, point_diff_total, point_baseline = measure(blocks)
+    chunks = tuple(blocks[i:i + block_length] for i in range(0, positions, block_length)) if method == "partition" else ()
+    rng = Random(seed)
+    differences = []
+    relative_parts = []
+    zero_count = 0
+    for _ in range(replicates):
+        sample = []
+        if chunks:
+            for _ in range(draws):
+                sample.extend(chunks[rng.randrange(draws)])
+        else:
+            for offset in range(0, positions, block_length):
+                start = rng.randrange(positions)
+                sample.extend(blocks[(start + j) % positions]
+                              for j in range(min(block_length, positions - offset)))
+        count, diff, baseline = measure(sample)
+        differences.append(Fraction(diff, count * scale))
+        if baseline:
+            relative_parts.append((diff, baseline))
+        else:
+            zero_count += 1
+
+    def interval(values, name):
+        return tuple(output(endpoint, name) for endpoint in _percentile_interval(values))
+
+    relative_draws = []
+    if not zero_count:
+        for diff, baseline in relative_parts:
+            ratio = Fraction(-diff, baseline)
+            # Reject nonrepresentable defined draws instead of clipping or
+            # silently dropping them. Sort/interpolate the exact ratios.
+            output(ratio, "relative improvement")
+            relative_draws.append(ratio)
+
+    return {"observations": n, "groups": positions, "block_length": block_length,
+            "blocks_per_replicate": draws, "method": method,
+            "replicates": replicates,
+            "loss_difference": output(Fraction(point_diff_total, point_count * scale), "loss difference"),
+            "loss_difference_ci95": interval(differences, "loss difference"),
+            "relative_improvement": (output(Fraction(-point_diff_total, point_baseline), "relative improvement")
+                                     if point_baseline else None),
+            "relative_improvement_ci95": (None if zero_count else
+                                          interval(relative_draws, "relative improvement")),
+            "zero_baseline_replicates": zero_count, "adverse_count": adverse}
+
+
+def brier_decomposition(predictions, outcomes, *, bins=10):
+    """Tie-preserving equal-frequency reliability and grouped Murphy components.
+
+    Equal predictions go to the same bin, assigned by the tied group's
+    midpoint rank; empty rank bins are omitted. This can collapse bins or
+    make sizes unequal. The Murphy identity describes the grouped forecast
+    (each prediction replaced by its bin mean), not generally the raw Brier.
+    """
+    from itertools import groupby
+
+    _integer(bins, "bins", 1, 100)
+    pairs = _paired(predictions, outcomes)
+    n = _integer(len(predictions), "observations", 1, _MAX_EVALUATOR_ROWS)
+    rows = sorted((_probability(p), _integer(y, "outcome", 0, 1)) for p, y in pairs)
+    by_rank = [[] for _ in range(bins)]
+    offset = 0
+    for _, items in groupby(rows, key=lambda row: row[0]):
+        tied = list(items)
+        end = offset + len(tied)
+        by_rank[(offset + end) * bins // (2 * n)].extend(tied)
+        offset = end
+
+    overall = sum(y for _, y in rows) / n
+    reliability_terms, resolution_terms, ece_terms, grouped_terms = [], [], [], []
+    details = []
+    for items in by_rank:
+        if not items:
+            continue
+        count = len(items)
+        weight = count / n
+        mean_p = math.fsum(p for p, _ in items) / count
+        hits = sum(y for _, y in items)
+        rate = hits / count
+        gap = abs(mean_p - rate)
+        details.append({"count": count, "mean_prediction": mean_p, "observed_rate": rate,
+                        "min_prediction": items[0][0], "max_prediction": items[-1][0]})
+        reliability_terms.append(weight * gap**2)
+        resolution_terms.append(weight * (rate - overall)**2)
+        ece_terms.append(weight * gap)
+        grouped_terms.append((hits * (1 - mean_p)**2 + (count - hits) * mean_p**2) / n)
+    raw = math.fsum((p - y)**2 for p, y in rows) / n
+    grouped = math.fsum(grouped_terms)
+    return {"observations": n, "requested_bins": bins, "effective_bins": len(details),
+            "bins": tuple(details), "ece": math.fsum(ece_terms),
+            "mce": max(abs(row["mean_prediction"] - row["observed_rate"]) for row in details),
+            "small_sample_warning": len(details) != bins or any(row["count"] < 100 for row in details),
+            "reliability": math.fsum(reliability_terms), "resolution": math.fsum(resolution_terms),
+            "uncertainty": overall * (1 - overall), "raw_brier": raw, "grouped_brier": grouped,
+            "raw_minus_grouped": raw - grouped}
+
+
+def holm_bonferroni(p_values, *, alpha=0.05):
+    """Holm step-down adjusted probabilities and rejection flags in input order."""
+    alpha = _probability(alpha)
+    if not 0 < alpha < 1:
+        raise ValueError("alpha must be inside (0, 1)")
+    values = _sequence(p_values, "p values")
+    size = _integer(len(values), "p value count", 1, _MAX_EVALUATOR_ROWS)
+    ps = tuple(_probability(p) for p in values)
+    adjusted = [0.0] * size
+    previous = 0.0
+    for rank, i in enumerate(sorted(range(size), key=ps.__getitem__)):
+        previous = max(previous, min(1.0, (size - rank) * ps[i]))
+        adjusted[i] = previous
+    return {"adjusted_p_values": tuple(adjusted), "reject": tuple(p <= alpha for p in adjusted)}
+
+
+def wilson_interval(successes, n):
+    """Two-sided 95% Wilson score interval for exact integer binomial counts."""
+    _integer(n, "observations", 1, 2**53 - 1)
+    _integer(successes, "successes", 0, n)
+    z = 1.959963984540054
+    p = successes / n
+    correction = z * z / n
+    denom = 1 + correction
+    center = (p + correction / 2) / denom
+    half = z * math.sqrt((p * (1 - p) + correction / 4) / n) / denom
+    return (0.0 if successes == 0 else max(0.0, center - half),
+            1.0 if successes == n else min(1.0, center + half))
