@@ -48,7 +48,10 @@ def load_config(path):
     return value
 
 def code_fingerprint():
-    """Fingerprint the R1 runtime modules (not a claim about every dependency)."""
+    """Fingerprint flat R1 modules and schemas, not every dependency.
+
+    Future subpackages need a new versioned scope; do not change R1 discovery.
+    """
     return fingerprint({p.relative_to(ROOT).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
                         for p in sorted([*pathlib.Path(__file__).parent.glob("*.py"), *(ROOT / "contracts").glob("*.json")])})
 
@@ -60,8 +63,10 @@ def timestamp(v):
     return t
 
 def check(kind, data):
+    if type(kind) is not str or kind not in {"dataset", "decision", "experiment", "prediction"}:
+        raise ValueError("unsupported contract kind")
     if not isinstance(data, dict): raise ValueError("expected object")
-    schema = json.loads((ROOT / "contracts" / f"{kind}.schema.json").read_text())
+    schema = json.loads((ROOT / "contracts" / f"{kind}.schema.json").read_text(encoding="utf-8"))
     if set(data) != set(schema["required"]): raise ValueError("field set")
     for key, rule in schema["properties"].items():
         v = data[key]

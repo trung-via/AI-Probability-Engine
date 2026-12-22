@@ -3,15 +3,21 @@ import hashlib
 from pathlib import Path
 from .core import check, parse_json, timestamp, finite_number
 
+# Match the existing bounded JSONL bundle intake (2 MiB).
+MAX_BYTES = 2_097_152
+
 def verify_dataset(manifest, path):
     check("dataset", manifest)
     if manifest["license_status"] not in ("SYNTHETIC", "VERIFIED"):
         raise ValueError("dataset usage not authorized")
-    raw = Path(path).read_bytes()
+    with Path(path).open("rb") as source:
+        raw = source.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        raise ValueError("dataset exceeds byte limit")
     digest = hashlib.sha256(raw).hexdigest()
     if digest != manifest["sha256"]:
         raise ValueError("dataset hash mismatch")
-    lines = raw.decode("utf-8").splitlines()
+    lines = raw.decode("utf-8").removesuffix("\n").split("\n")
     if len(lines) != manifest["row_count"]:
         raise ValueError("dataset row count mismatch")
     seen = set()
