@@ -1,10 +1,11 @@
 import math
+import sys
 import unittest
 from fractions import Fraction
 
 from ape.mathematics import (
     choose_count, subset_marginal, overlap_pmf, binary_brier,
-    multiclass_brier, binary_log_loss, brier_skill,
+    multiclass_brier, binary_log_loss, brier_skill, quantile_forecast_metrics,
 )
 
 
@@ -90,3 +91,116 @@ class MathematicsTests(unittest.TestCase):
                      (float("inf"), 1), (1, float("nan")), (1e308, 1e-308)):
             with self.subTest(a=a, b=b), self.assertRaises(ValueError):
                 brier_skill(a, b)
+
+
+    def test_quantile_metrics_analytic(self):
+        result = quantile_forecast_metrics([[-1, 1], [0, 2]], [-1, 3],
+                                           quantiles=[.25, .75])
+        self.assertEqual(result, {
+            "count": 2, "quantiles": (.25, .75), "mean_pinball": .5,
+            "by_quantile_pinball": (.375, .625),
+            "quantile_observed": (.5, .5),
+            "outer_interval_coverage": .5,
+            "outer_interval_mean_width": 2.0,
+            "outer_interval_nominal_mass": .5,
+        })
+        result = quantile_forecast_metrics(((-3, -1, 1),), (-2,),
+                                           quantiles=(.1, .5, .8))
+        self.assertAlmostEqual(result["mean_pinball"], (.1 + .5 + .6) / 3)
+        for actual, expected in zip(result["by_quantile_pinball"], (.1, .5, .6)):
+            self.assertAlmostEqual(actual, expected)
+        self.assertEqual(result["quantile_observed"], (0., 1., 1.))
+        self.assertEqual(result["outer_interval_coverage"], 1.)
+        self.assertEqual(result["outer_interval_mean_width"], 4.)
+        self.assertAlmostEqual(result["outer_interval_nominal_mass"], .7)
+
+    def test_quantile_ties_and_inclusive_interval(self):
+        result = quantile_forecast_metrics([(2, 2), (1, 3), (1, 3)],
+                                           [2, 1, 3], quantiles=[.25, .75])
+        self.assertEqual(result["outer_interval_coverage"], 1.)
+        self.assertAlmostEqual(result["outer_interval_mean_width"], 4 / 3)
+        self.assertEqual(result["quantile_observed"], (2 / 3, 1.))
+        self.assertAlmostEqual(result["mean_pinball"], 1 / 6)
+        zero = quantile_forecast_metrics([[2, 2]], [2], quantiles=[.25, .75])
+        self.assertEqual(zero["mean_pinball"], 0.)
+        self.assertEqual(zero["outer_interval_mean_width"], 0.)
+        self.assertEqual(zero["quantile_observed"], (1., 1.))
+
+    def test_quantile_invalid_levels(self):
+        for q in (None, [], (), [.5], [0, .5], [.5, 1], [-1, .5],
+                  [.8, .2], [.5, .5], [.2, True], [.2, "0.8"],
+                  [.2, float("nan")], [.2, float("inf")], [.2, 10**1000],
+                  {0.2, 0.8}, ".2,.8", [[.2], .8]):
+            with self.subTest(q=q), self.assertRaises(ValueError):
+                quantile_forecast_metrics([[0, 1]], [0], quantiles=q)
+
+    def test_quantile_invalid_rows_and_outcomes(self):
+        for ps, ys in (([], []), ([[0, 1]], []), ([], [0]),
+                       ([[0, 1]], [0, 1]), ([[0, 1], [0]], [0, 1]),
+                       ([[0, 1, 2]], [0]), ([[]], [0]), ([.5], [0]),
+                       ([{0, 1}], [0]), ([[1, 0]], [0]),
+                       ([[True, 1]], [0]), ([[0, float("nan")]], [0]),
+                       ([[0, float("inf")]], [0]), ([[-float("inf"), 0]], [0]),
+                       ([[0, 10**1000]], [0]), ([[0, "1"]], [0]),
+                       ([[0, 1]], [True]), ([[0, 1]], [float("nan")]),
+                       ([[0, 1]], [float("inf")]), ([[0, 1]], [10**1000]),
+                       ([[0, 1]], ["0"]), ([[0, 1]], [[0]]),
+                       (None, [0]), ([[0, 1]], None)):
+            with self.subTest(ps=ps, ys=ys), self.assertRaises(ValueError):
+                quantile_forecast_metrics(ps, ys, quantiles=[.25, .75])
+
+    def test_quantile_overflow_finite_mean_and_nonrepresentable_outputs(self):
+        # A single width or unweighted residual can overflow binary64 while
+        # the requested weighted loss / average width is still finite.
+        report = quantile_forecast_metrics([[-1e308, 1e308], [0, 0]], [0, 0],
+                                           quantiles=[.25, .75])
+        self.assertEqual(report["outer_interval_mean_width"], 1e308)
+        self.assertEqual(report["mean_pinball"], 1.25e307)
+        report = quantile_forecast_metrics([[-1e308, -1e308]] * 3, [1e308] * 3,
+                                           quantiles=[.25, .5])
+        self.assertTrue(math.isclose(report["mean_pinball"], 7.5e307, rel_tol=1e-15))
+        self.assertEqual(report["outer_interval_mean_width"], 0.)
+        for ps, ys, q in (([[-1e308, 1e308]], [0], [.25, .75]),
+                          ([[-1e308, -1e308]], [1e308], [.25, .95])):
+            with self.subTest(ps=ps, ys=ys, q=q), self.assertRaises(ValueError):
+                quantile_forecast_metrics(ps, ys, quantiles=q)
+
+
+    def test_quantile_exact_binary64_integer_inputs(self):
+        # Non-representable integers must not round a crossing into a tie.
+        for ps, ys in (([(2**53 + 1, 2**53)], [0]),
+                       ([(2**53, 2**53 + 1)], [0]),
+                       ([(0, 1)], [2**53 + 1]),
+                       ([(-2**53 - 1, 0)], [0]),
+                       ([(0, 1)], [-2**53 - 1])):
+            with self.subTest(ps=ps, ys=ys), self.assertRaisesRegex(ValueError, "exact binary64"):
+                quantile_forecast_metrics(ps, ys, quantiles=(.25, .75))
+        report = quantile_forecast_metrics([(2**53, 2**53 + 2)], [2**53],
+                                           quantiles=(.25, .75))
+        self.assertEqual(report["outer_interval_mean_width"], 2.)
+        self.assertEqual(report["outer_interval_coverage"], 1.)
+        self.assertEqual(report["quantile_observed"], (1., 1.))
+        report = quantile_forecast_metrics([(2**100, 2**100)], [2**100],
+                                           quantiles=(.25, .75))
+        self.assertEqual(report["mean_pinball"], 0.)
+        self.assertEqual(report["outer_interval_mean_width"], 0.)
+
+    def test_quantile_exact_maximum_mean_without_scaling_overflow(self):
+        maximum = sys.float_info.max
+        for count in (3, 6, 7, 9):
+            with self.subTest(count=count):
+                report = quantile_forecast_metrics([(0, maximum)] * count,
+                                                   [0] * count, quantiles=(.25, .75))
+                self.assertEqual(report["outer_interval_mean_width"], maximum)
+                self.assertEqual(report["mean_pinball"], maximum / 8)
+                # Both width and weighted opposing-sign residuals use the
+                # same mean helper; the latter can also be exactly maximum.
+                report = quantile_forecast_metrics([(-maximum, -maximum)] * count,
+                                                   [maximum] * count, quantiles=(.25, .5))
+                self.assertEqual(report["by_quantile_pinball"], (maximum / 2, maximum))
+                self.assertEqual(report["outer_interval_mean_width"], 0.)
+        # Genuine output overflow must still fail, not saturate to maximum.
+        for ps, ys, levels in (([(-maximum, maximum)], [0], (.25, .75)),
+                               ([(-maximum, -maximum)], [maximum], (.25, .75))):
+            with self.subTest(ps=ps, ys=ys), self.assertRaises(ValueError):
+                quantile_forecast_metrics(ps, ys, quantiles=levels)
