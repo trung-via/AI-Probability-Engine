@@ -109,6 +109,86 @@ def chronological_split(samples, *, calibration_start, test_start):
 
 
 @dataclass(frozen=True, slots=True)
+class RollingOriginFold:
+    """Canonical retained/purged split plus embargoed sample metadata."""
+    split: Split
+    embargoed: tuple
+
+
+def rolling_origin_splits(samples, *, train_origins, calibration_origins, test_origins,
+                          step_origins=None, expanding=True, embargo_origins=0,
+                          embargo_duration=None):
+    """Yield chronological folds measured in distinct UTC sample origins.
+
+    All equal origins stay together. Expanding train uses the first origin;
+    sliding train keeps the specified width. Cal/test widths are fixed raw
+    windows; step defaults to test width and cannot create test overlap.
+    Before both cal and test, count embargo starts at the first of the last
+    k raw predecessor origins; duration embargo starts that duration before
+    the next raw origin. Use the earliest active cutoff, and exclude all
+    predecessor origins and labels available at or after it. Record these
+    removals as embargoed, including any that would also be purged. Without
+    embargo the original label-availability purge is unchanged. Fixed raw
+    windows never shift; a degenerate scheduled fold raises.
+    """
+    from datetime import timedelta
+
+    samples = _ordered_samples(samples)
+    origins = []
+    boundaries = []
+    for i, sample in enumerate(samples):
+        if not origins or origins[-1] != sample.origin:
+            origins.append(sample.origin)
+            boundaries.append(i)
+    boundaries.append(len(samples))
+    count = len(origins)
+    for name, value in (("train origins", train_origins), ("calibration origins", calibration_origins),
+                        ("test origins", test_origins)):
+        _integer(value, name, 1, count)
+    if type(expanding) is not bool:
+        raise ValueError("expanding must be a bool")
+    total_width = train_origins + calibration_origins + test_origins
+    if total_width > count:
+        raise ValueError("not enough distinct origins for one rolling fold")
+    step = test_origins if step_origins is None else _integer(step_origins, "step origins", test_origins, count)
+    _integer(embargo_origins, "embargo origins", 0, min(train_origins, calibration_origins) - 1)
+    if embargo_duration is not None and (type(embargo_duration) is not timedelta or embargo_duration < timedelta(0)):
+        raise ValueError("embargo duration must be a nonnegative timedelta")
+    times = [timestamp(origin) for origin in origins] if embargo_duration else ()
+    availability = [timestamp(s.label_available_at) for s in samples] if times else ()
+
+    def predecessor(start, end):
+        first, stop = boundaries[start], boundaries[end]
+        count_cutoff = origins[end - embargo_origins] if embargo_origins else None
+        if count_cutoff is None and not times:
+            return samples[first:stop], ()
+        kept, embargoed = [], []
+        for i in range(first, stop):
+            row = samples[i]
+            # Sample requires label availability strictly after origin, so
+            # this also excludes each origin inside the embargo gap. Time
+            # differences avoid datetime underflow for very long durations.
+            blocked = ((count_cutoff is not None and row.label_available_at >= count_cutoff)
+                       or (times and times[end] - availability[i] <= embargo_duration))
+            (embargoed if blocked else kept).append(row)
+        if not kept:
+            raise ValueError("embargo empties a rolling predecessor fold")
+        return tuple(kept), tuple(embargoed)
+
+    for offset in range(0, count - total_width + 1, step):
+        start = 0 if expanding else offset
+        cal = offset + train_origins
+        test = cal + calibration_origins
+        end = test + test_origins
+        train, embargo_train = predecessor(start, cal)
+        calibration, embargo_calibration = predecessor(cal, test)
+        chosen = train + calibration + samples[boundaries[test]:boundaries[end]]
+        yield RollingOriginFold(chronological_split(chosen, calibration_start=origins[cal],
+                                                    test_start=origins[test]),
+                                embargo_train + embargo_calibration)
+
+
+@dataclass(frozen=True, slots=True)
 class FeatureRevision:
     entity: str
     feature: str
@@ -129,27 +209,39 @@ class FeatureRevision:
         return self.entity, self.feature, self.event_at
 
 
-def audit_features(sample, selected, revision_catalog):
+def audit_features(sample, selected, revision_catalog, *, shared_entities=()):
     """Validate selected feature revision metadata against supplied catalog.
 
     Future revisions may exist in catalog but may not enter selected features.
     Latest publication at cutoff wins, with equal-time ambiguity rejected.
+    Explicit shared entities have identical as-of checks; there is no wildcard.
     No assertion of source/catalog completeness, ingestion time or feature values.
     """
     if type(sample) is not Sample:
         raise ValueError("Sample required")
+    if (type(shared_entities) is not tuple or len(shared_entities) > 64 or
+            any(type(e) is not str or not e or e != e.strip() or "*" in e or len(e) > 256
+                for e in shared_entities) or len(set(shared_entities)) != len(shared_entities)):
+        raise ValueError("shared_entities must be a bounded tuple of distinct explicit entity IDs")
     catalog, selected = tuple(revision_catalog), tuple(selected)
+    # Check every object's type before structural error precedence, as before.
     if not all(type(r) is FeatureRevision for r in catalog + selected):
         raise ValueError("FeatureRevision required")
-    ids = [(r.key, r.revision_id) for r in catalog]
-    if len(ids) != len(set(ids)):
-        raise ValueError("duplicate revision key")
-    if len({r.key for r in selected}) != len(selected):
+    by_key = {}
+    for revision in catalog:
+        revisions = by_key.setdefault(revision.key, {})
+        if revision.revision_id in revisions:
+            raise ValueError("duplicate revision key")
+        revisions[revision.revision_id] = revision
+    keys = tuple(r.key for r in selected)
+    if len(set(keys)) != len(selected):
         raise ValueError("duplicate feature selection")
-    for row in selected:
-        if row.entity != sample.entity or row.available_at > sample.origin:
+    allowed = frozenset(shared_entities)
+    for row, key in zip(selected, keys):
+        if ((row.entity != sample.entity and (not allowed or row.entity not in allowed))
+                or row.available_at > sample.origin):
             raise ValueError("future or wrong-entity feature")
-        eligible = [r for r in catalog if r.key == row.key and r.available_at <= sample.origin]
+        eligible = [r for r in by_key.get(key, {}).values() if r.available_at <= sample.origin]
         if not eligible or row not in eligible:
             raise ValueError("selected revision absent from as-of catalog")
         latest_time = max(r.available_at for r in eligible)

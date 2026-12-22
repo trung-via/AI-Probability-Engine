@@ -1,7 +1,9 @@
 import dataclasses
+from datetime import timedelta
 import unittest
+from unittest.mock import patch
 
-from ape.validation import (Sample, Split, chronological_split,
+from ape.validation import (Sample, Split, chronological_split, rolling_origin_splits,
                             FeatureRevision, audit_features,
                             SyntheticHoldoutCustodian)
 
@@ -139,3 +141,134 @@ class ValidationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class Audit04Tests(unittest.TestCase):
+    def test_opt_in_shared_entity_is_exact_and_still_as_of(self):
+        observed = sample("s", 8, 9, entity="STOCK")
+        old = FeatureRevision("INDEX", "close", day(6), day(6), "old")
+        current = FeatureRevision("INDEX", "close", day(6), day(7), "new")
+        future = FeatureRevision("INDEX", "close", day(6), day(9), "future")
+        same_time = FeatureRevision("INDEX", "close", day(6), day(7), "tie")
+        catalog = (old, current, future)
+        with self.assertRaisesRegex(ValueError, "future or wrong-entity"):
+            audit_features(observed, [current], catalog)
+        fingerprint = audit_features(observed, [current], catalog, shared_entities=("INDEX",))
+        self.assertEqual(fingerprint, audit_features(observed, [current], reversed(catalog), shared_entities=("INDEX",)))
+        for selected, revisions, cause in ((future, catalog, "future or wrong-entity"),
+                                            (current, (*catalog, same_time), "stale or ambiguous"),
+                                            (old, catalog, "stale or ambiguous"),
+                                            (current, [old, future], "absent")):
+            with self.subTest(cause=cause), self.assertRaisesRegex(ValueError, cause):
+                audit_features(observed, [selected], revisions, shared_entities=("INDEX",))
+        for shared in (["INDEX"], ("*",), ("IN*",), ("INDEX", "INDEX"), ("",), (True,),
+                       tuple(str(i) for i in range(65))):
+            with self.subTest(shared=shared), self.assertRaisesRegex(ValueError, "shared_entities"):
+                audit_features(observed, [current], catalog, shared_entities=shared)
+        with self.assertRaisesRegex(ValueError, "wrong-entity"):
+            audit_features(observed, [current], catalog, shared_entities=("INDEX2",))
+
+    def test_audit_50_by_10000_key_visits_bound(self):
+        observed = sample("s", 8, 9)
+        catalog = [FeatureRevision("A", f"f{i}", day(6), day(7), "new") for i in range(10_000)]
+        selected = catalog[::200]
+        key = FeatureRevision.key.fget
+        visited = 0
+
+        def count(revision):
+            nonlocal visited
+            visited += 1
+            return key(revision)
+
+        with patch.object(FeatureRevision, "key", property(count)):
+            result = audit_features(observed, selected, catalog)
+        self.assertEqual(visited, len(catalog) + len(selected))
+        self.assertEqual(result, audit_features(observed, reversed(selected), reversed(catalog)))
+
+    @staticmethod
+    def rows():
+        # Labels are complete before the next UTC origin unless a test changes them.
+        return tuple(Sample(str(i), "A", day(i), f"2025-01-{i:02d}T12:00:00Z",
+                            f"2025-01-{i:02d}T12:00:00Z") for i in range(1, 15))
+
+    def test_rolling_expanding_sliding_zero_embargo_exact_split(self):
+        rows = self.rows()
+        tied = Sample("tie5", "B", "2025-01-05T07:00:00+07:00",
+                      "2025-01-05T12:00:00Z", "2025-01-05T12:00:00Z")
+        rows = rows + (tied,)
+        params = dict(train_origins=4, calibration_origins=2, test_origins=2)
+        expanding = tuple(rolling_origin_splits(reversed(rows), **params))
+        sliding = tuple(rolling_origin_splits(rows, expanding=False, **params))
+        self.assertEqual(len(expanding), 4)
+        self.assertEqual(expanding[0], sliding[0])
+        for k, (e, s) in enumerate(zip(expanding, sliding)):
+            offset = 2 * k
+            end = day(9 + offset)
+            for fold, start in ((e, day(1)), (s, day(1 + offset))):
+                expected = chronological_split([r for r in rows
+                                                 if start[:10] <= r.origin[:10] < end[:10]],
+                                               calibration_start=day(5 + offset), test_start=day(7 + offset))
+                self.assertEqual(fold.split, expected)
+                self.assertEqual(fold.embargoed, ())
+            self.assertEqual(e.split.test, s.split.test)
+        ids = [r.sample_id for f in expanding for r in f.split.test]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual([r.sample_id for r in expanding[0].split.calibration], ["5", "tie5", "6"])
+        stepped = tuple(rolling_origin_splits(rows, step_origins=3, **params))
+        self.assertEqual([[r.sample_id for r in f.split.test] for f in stepped],
+                         [["7", "8"], ["10", "11"], ["13", "14"]])
+
+    def test_count_and_duration_embargo_are_earliest_label_cutoffs(self):
+        rows = list(self.rows())
+        # Available exactly at the count cutoff, with origins before the gap.
+        rows[1] = dataclasses.replace(rows[1], label_available_at=day(5))
+        rows[6] = dataclasses.replace(rows[6], label_available_at=day(9))
+        rows.append(Sample("tie5", "B", day(5), day(6), day(6)))
+        params = dict(train_origins=5, calibration_origins=4, test_origins=2)
+        raw = next(rolling_origin_splits(rows, **params))
+        self.assertEqual([s.sample_id for s in raw.split.purged], ["tie5"])
+        self.assertEqual(raw.embargoed, ())
+        count = next(rolling_origin_splits(rows, embargo_origins=1, **params))
+        self.assertEqual([s.sample_id for s in count.embargoed], ["2", "5", "tie5", "7", "9"])
+        self.assertEqual([s.sample_id for s in count.split.train], ["1", "3", "4"])
+        self.assertEqual([s.sample_id for s in count.split.calibration], ["6", "8"])
+        duration = next(rolling_origin_splits(rows, embargo_duration=timedelta(hours=36), **params))
+        self.assertEqual([s.sample_id for s in duration.embargoed], ["2", "4", "5", "tie5", "7", "8", "9"])
+        combined = next(rolling_origin_splits(rows, embargo_origins=1,
+                                              embargo_duration=timedelta(hours=36), **params))
+        self.assertEqual(combined, duration)
+        count_tighter = next(rolling_origin_splits(rows, embargo_origins=1,
+                                                   embargo_duration=timedelta(hours=6), **params))
+        self.assertEqual(count_tighter, count)
+        self.assertEqual(combined.split.calibration_start, raw.split.calibration_start)
+        self.assertEqual(combined.split.test_start, raw.split.test_start)
+        self.assertEqual(combined.split.test, raw.split.test)
+
+    def test_removed_earliest_calibration_group_never_moves_training_cutoff(self):
+        rows = list(self.rows())
+        rows[0] = dataclasses.replace(rows[0], label_available_at=day(6))
+        rows[5] = dataclasses.replace(rows[5], label_available_at=day(9))
+        fold = next(rolling_origin_splits(rows, train_origins=5, calibration_origins=4,
+                                         test_origins=2, embargo_origins=1))
+        self.assertEqual([s.sample_id for s in fold.embargoed], ["1", "5", "6", "9"])
+        self.assertEqual([s.sample_id for s in fold.split.train], ["2", "3", "4"])
+        self.assertEqual([s.sample_id for s in fold.split.calibration], ["7", "8"])
+        self.assertEqual(fold.split.calibration_start, "2025-01-06T00:00:00.000000Z")
+
+    def test_rolling_rejects_overlap_bad_types_and_degenerate_folds(self):
+        rows = self.rows()
+        params = dict(train_origins=5, calibration_origins=4, test_origins=2)
+        for override in ({"step_origins": 1}, {"step_origins": True}, {"train_origins": 0},
+                         {"calibration_origins": 10}, {"test_origins": True}, {"expanding": 1},
+                         {"embargo_origins": 4}, {"embargo_origins": True}, {"embargo_duration": 0},
+                         {"embargo_duration": timedelta(days=-1)}, {"embargo_duration": timedelta(days=999999999)}):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                tuple(rolling_origin_splits(rows, **dict(params, **override)))
+        for bad in ([], [rows[0]], [*rows, rows[0]], [*rows[:-1], object()]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                tuple(rolling_origin_splits(bad, **params))
+        all_late = [dataclasses.replace(s, label_available_at=day(7))
+                    if int(s.sample_id) < 6 else s for s in rows]
+        with self.assertRaisesRegex(ValueError, "retained folds"):
+            tuple(rolling_origin_splits(all_late, **params))
