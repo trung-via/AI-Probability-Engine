@@ -201,6 +201,81 @@ def quantile_forecast_metrics(predictions, outcomes, *, quantiles):
             "outer_interval_nominal_mass": levels[-1] - levels[0]}
 
 
+def weighted_interval_score(predictions, outcomes, *, quantiles):
+    """Mean proper WIS for symmetric central intervals and median (lower better).
+
+    Bracher et al. (2021), doi:10.1371/journal.pcbi.1008618, Eq. (4):
+    WIS = twice the mean pinball loss over the supplied 2*K+1 levels.
+    Equivalently each central interval contributes alpha/2 times its
+    Winkler interval score, and the median contributes half its absolute
+    error, divided by K+1/2. This is not the unweighted interval score
+    or the full-distribution CRPS.
+
+    Require at least one central pair plus the median, strictly increasing
+    levels, and upper == 1.0 - lower in binary64 (e.g. 0.1/0.9).
+    Evaluate the supplied binary64 level weights, preserving the existing
+    pinball convention even when their exact real sum differs from one
+    by rounding. Predictions may tie but not cross. Return a finite
+    scalar mean; overflow of an intermediate sum or interval width alone
+    is not grounds for rejecting a representable WIS. If a nonzero
+    weighted term or the final mean enters the subnormal range, recompute
+    from exact input ratios and round once to avoid premature underflow.
+    """
+    levels = tuple(_quantile_number(q, "quantile level")
+                   for q in _sequence(quantiles, "quantiles"))
+    pairs = len(levels) // 2
+    if (len(levels) < 3 or len(levels) % 2 == 0
+            or not all(0 < q < 1 for q in levels)
+            or any(a >= b for a, b in zip(levels, levels[1:]))
+            or levels[pairs] != 0.5
+            or any(levels[-1 - i] != 1.0 - levels[i] for i in range(pairs))):
+        raise ValueError("symmetric central quantile pairs and median required")
+    terms = []
+    subnormal_term = False
+    min_normal = float.fromhex("0x1.0p-1022")
+    count = 0
+    for row, outcome in _paired(predictions, outcomes):
+        row = _sequence(row, "quantile predictions")
+        if len(row) != len(levels):
+            raise ValueError("prediction row must match quantile levels")
+        values = tuple(_quantile_number(value, "quantile prediction") for value in row)
+        y = _quantile_number(outcome, "outcome")
+        if any(a > b for a, b in zip(values, values[1:])):
+            raise ValueError("quantile predictions must be nondecreasing")
+        for q, value in zip(levels, values):
+            if y >= value:
+                weight, high, low = q, y, value
+            else:
+                weight, high, low = 1 - q, value, y
+            for difference in _difference_terms(high, low):
+                term = weight * difference
+                subnormal_term |= difference != 0 and term < min_normal
+                terms.append(term)
+        count += 1
+    # Divide by half the number of quantile losses directly. A Fraction
+    # denominator preserves exact division in _nonnegative_mean's fallback.
+    denominator = Fraction(count * len(levels), 2)
+    if not subnormal_term:
+        score = _nonnegative_mean(terms, denominator, "weighted interval score")
+        if score >= min_normal or not any(terms):
+            return score
+
+    # All input rows have already been validated. Revisit only on a rare
+    # underflow-sensitive path; using exact products and differences avoids
+    # both early subnormal rounding and cancellation in extreme subtraction.
+    total = Fraction(0)
+    exact_levels = tuple(Fraction.from_float(q) for q in levels)
+    for row, outcome in _paired(predictions, outcomes):
+        y = Fraction.from_float(_quantile_number(outcome, "outcome"))
+        for q, value in zip(exact_levels, row):
+            value = Fraction.from_float(_quantile_number(value, "quantile prediction"))
+            total += q * (y - value) if y >= value else (1 - q) * (value - y)
+    try:
+        return _finite(float(total / denominator), "weighted interval score")
+    except OverflowError as exc:
+        raise ValueError("weighted interval score outside finite float range") from exc
+
+
 _MAX_EVALUATOR_ROWS = 100_000
 _MAX_BOOTSTRAP_WORK = 20_000_000
 _MAX_BOOTSTRAP_REPLICATES = 10_000
