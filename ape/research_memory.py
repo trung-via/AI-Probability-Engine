@@ -193,3 +193,97 @@ def summarize_public_binary_cohorts(series, cohorts):
     body = {"version": "APE.PublicBinaryCohorts.v1", "evidence_type": "PUBLIC_RETROSPECTIVE_AGGREGATES_UNVERIFIED",
             "series_sha256": series_sha256, "cohorts": rows}
     return {**body, "summary_sha256": fingerprint(body)}
+
+
+_EXPLORATORY_DISPOSITIONS = frozenset({
+    "PROMISING_EXPLORATORY", "PROMISING_UNCERTAIN", "RETAIN_BASE_STOP",
+    "REJECT_TRANSFER", "INSUFFICIENT_DATA", "PROSPECTIVE_PILOT_ACCUMULATING",
+})
+
+
+def seal_exploratory_receipt(payload):
+    """Normalize, validate and fingerprint an exploratory aggregate (not a gate).
+
+    Scores are matched baseline/candidate metrics. The optional paired bootstrap
+    interval is for candidate minus baseline mean Brier or mean pinball loss
+    (negative favors the candidate); null explicitly means unavailable. Trial
+    count refers to attempted hypotheses, not forecast pairs. Zero paired rows
+    can record incomplete/accumulating evidence with null scores and interval.
+    Digests bind supplied references, not proof of their provenance or time.
+    """
+    def fields(value, required):
+        if (type(value) is not dict or any(type(key) is not str for key in value)
+                or set(value) != set(required.split())):
+            raise ValueError("unexpected exploratory receipt fields")
+
+    def digest(value):
+        if (type(value) is not str or len(value) != 64
+                or any(c not in "0123456789abcdef" for c in value)):
+            raise ValueError("invalid exploratory digest")
+
+    def number(value, low=-math.inf, high=math.inf):
+        if not finite_number(value) or not low <= value <= high:
+            raise ValueError("invalid exploratory score or interval")
+        return 0.0 if type(value) is float and value == 0.0 else value
+
+    fields(payload, "kind protocol_sha256 source_sha256 model_sha256 baseline_sha256 "
+           "scores paired_bootstrap_ci paired_count adverse_count trial_count "
+           "disposition formal_gate_advanced")
+    for key in ("protocol_sha256", "source_sha256", "model_sha256", "baseline_sha256"):
+        digest(payload[key])
+    kind = payload["kind"]
+    if type(kind) is not str or kind not in ("binary", "quantile"):
+        raise ValueError("unknown exploratory score family")
+    disposition = payload["disposition"]
+    if type(disposition) is not str or disposition not in _EXPLORATORY_DISPOSITIONS:
+        raise ValueError("invalid exploratory disposition")
+    if payload["formal_gate_advanced"] is not False:
+        raise ValueError("exploratory receipts cannot advance formal gates")
+    paired, adverse, trials = (payload[k] for k in ("paired_count", "adverse_count", "trial_count"))
+    if (any(type(v) is not int or v < 0 for v in (paired, adverse, trials))
+            or adverse > paired or (paired and not trials)):
+        raise ValueError("invalid exploratory counts")
+    scores, interval = payload["scores"], payload["paired_bootstrap_ci"]
+    if not paired:
+        if (scores is not None or interval is not None
+                or disposition not in ("INSUFFICIENT_DATA", "PROSPECTIVE_PILOT_ACCUMULATING")):
+            raise ValueError("empty paired evidence must remain explicitly unscored")
+    else:
+        fields(scores, "baseline candidate")
+        metric_fields = ("brier log_loss" if kind == "binary" else
+                         "mean_pinball wis outer_interval_coverage outer_interval_mean_width")
+        if kind == "binary" and type(scores["baseline"]) is dict and "ece" in scores["baseline"]:
+            metric_fields += " ece"
+        for arm in scores.values():
+            fields(arm, metric_fields)
+        bounded = {"brier", "ece", "outer_interval_coverage"}
+        scores = {arm: {key: number(value, 0, 1 if key in bounded else math.inf)
+                        for key, value in metrics.items()}
+                  for arm, metrics in scores.items()}
+        if interval is not None:
+            if type(interval) is not list or len(interval) != 2:
+                raise ValueError("paired interval must have two endpoints or be null")
+            interval = [number(v, -1, 1) if kind == "binary" else number(v) for v in interval]
+            if interval[0] > interval[1]:
+                raise ValueError("reversed paired interval")
+    body = {"version": "APE.ExploratoryReceipt.v1",
+            **payload, "scores": scores, "paired_bootstrap_ci": interval}
+    # Round-trip only validated primitive JSON leaves, so caller-owned objects
+    # cannot mutate the returned receipt. Hash is content integrity, not custody.
+    return {**parse_json(canonical_json(body)), "receipt_sha256": fingerprint(body)}
+
+
+def verify_exploratory_receipt(receipt):
+    """Rebuild and verify the canonical receipt without changing Registry."""
+    if (type(receipt) is not dict or
+            type(receipt.get("version")) is not str or
+            receipt.get("version") != "APE.ExploratoryReceipt.v1"):
+        raise ValueError("unsupported exploratory receipt")
+    if type(receipt.get("receipt_sha256")) is not str:
+        raise ValueError("missing or invalid exploratory receipt digest")
+    payload = {k: v for k, v in receipt.items() if k not in ("version", "receipt_sha256")}
+    rebuilt = seal_exploratory_receipt(payload)
+    if (receipt["receipt_sha256"] != rebuilt["receipt_sha256"] or
+            canonical_json(receipt) != canonical_json(rebuilt)):
+        raise ValueError("exploratory receipt content or digest mismatch")
+    return rebuilt
