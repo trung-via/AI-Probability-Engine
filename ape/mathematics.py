@@ -275,6 +275,103 @@ def pooled_empirical_quantiles(local, donors, *, quantiles):
     return tuple(result)
 
 
+
+def weighted_empirical_quantiles(local, donors, *, quantiles, local_weight,
+                                 preserve_local_median=False):
+    """Opt-in type-7 quantiles over a minimally replicated empirical pool.
+
+    Convert the finite binary64 local_weight, strictly between 0 and 1,
+    to its exact rational value. Every donor gets equal total mass; values
+    within each series get equal mass. The smallest common denominator
+    of the per-observation masses defines virtual integer multiplicities.
+    General ranks use exact dyadic level positions; no copies are allocated.
+    The uncentered equal-length 50:50 special case delegates the legacy
+    implementation, preserving its binary64 interpolation convention.
+
+    With preserve_local_median, subtract each series' exact median before
+    pooling, then translate the pool's exact median to the local median.
+    Exact translation is invariant to donor shifts that preserve the
+    represented differences; rounded input shifts may change the shape.
+    Round only the final general-case result; reject values beyond the
+    finite binary64 range. Input level order is retained, zero is positive.
+    Caller owns residual provenance and scale; no default model is changed.
+    """
+    local = _sequence(local, "local residuals")
+    donors = _sequence(donors, "donor residuals")
+    quantiles = _sequence(quantiles, "quantiles")
+    if type(preserve_local_median) is not bool:
+        raise ValueError("preserve_local_median must be bool")
+    weight = _quantile_number(local_weight, "local weight")
+    if not 0 < weight < 1:
+        raise ValueError("local weight must be strictly between zero and one")
+    n = _integer(len(local), "local residual count", 1, _MAX_EVALUATOR_ROWS)
+    k = _integer(len(donors), "donor count", 1, _MAX_EVALUATOR_ROWS)
+    sizes = tuple(_integer(len(_sequence(d, "donor series")),
+                           "donor residual count", 1, _MAX_EVALUATOR_ROWS)
+                  for d in donors)
+    _integer(n + sum(sizes), "residual count", 1, _MAX_EVALUATOR_ROWS)
+    _integer(len(quantiles), "quantile count", 1, _MAX_EVALUATOR_ROWS)
+    levels = tuple(_quantile_number(q, "quantile level") for q in quantiles)
+    if not all(0 <= q <= 1 for q in levels):
+        raise ValueError("quantile levels must be inside [0, 1]")
+    if not preserve_local_median and weight == 0.5 and all(s == n for s in sizes):
+        return pooled_empirical_quantiles(local, donors, quantiles=levels)
+
+    def series(values):
+        return tuple(Fraction.from_float(_quantile_number(v, "residual"))
+                     for v in values)
+
+    def median(values):
+        values = sorted(values)
+        mid = len(values) // 2
+        return values[mid] if len(values) % 2 else (values[mid - 1] + values[mid]) / 2
+
+    own = series(local)
+    peers = tuple(series(donor) for donor in donors)
+    own_mass = Fraction.from_float(weight) / n
+    peer_masses = tuple((1 - Fraction.from_float(weight)) / (k * s) for s in sizes)
+    total = math.lcm(own_mass.denominator, *(m.denominator for m in peer_masses))
+
+    def points(values, mass):
+        multiplicity = mass.numerator * (total // mass.denominator)
+        center = median(values) if preserve_local_median else 0
+        return ((v - center, multiplicity) for v in values)
+
+    samples = list(points(own, own_mass))
+    for peer, mass in zip(peers, peer_masses):
+        samples.extend(points(peer, mass))
+    samples.sort()
+    requested = levels + (0.5,) if preserve_local_median else levels
+    positions = []
+    for q in requested:
+        numerator, denominator = q.as_integer_ratio()
+        rank, remainder = divmod((total - 1) * numerator, denominator)
+        positions.append((rank, rank + bool(remainder), remainder, denominator))
+    ranks = sorted({rank for lo, hi, _, _ in positions for rank in (lo, hi)})
+    values = {}
+    index = end = 0
+    for rank in ranks:
+        while end <= rank:
+            value, count = samples[index]
+            index += 1
+            end += count
+        values[rank] = value
+    result = [values[lo] + Fraction(r, d) * (values[hi] - values[lo])
+              for lo, hi, r, d in positions]
+    if preserve_local_median:
+        offset = median(own) - result.pop()
+    else:
+        offset = 0
+    limit = Fraction.from_float(float.fromhex("0x1.fffffffffffffp+1023"))
+    output = []
+    for value in result:
+        shifted = value + offset
+        if abs(shifted) > limit:
+            raise ValueError("anchored quantile exceeds finite binary64 range")
+        rounded = float(shifted)
+        output.append(0.0 if rounded == 0 else rounded)
+    return tuple(output)
+
 def _percentile_interval(values):
     """Central 95% equal-tail interval, linear interpolation of order statistics."""
     values = sorted(values)
