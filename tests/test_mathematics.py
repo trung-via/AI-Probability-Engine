@@ -6,6 +6,7 @@ from fractions import Fraction
 from ape.mathematics import (
     choose_count, subset_marginal, overlap_pmf, binary_brier,
     multiclass_brier, binary_log_loss, brier_skill, quantile_forecast_metrics,
+    pooled_empirical_quantiles,
 )
 
 
@@ -204,3 +205,82 @@ class MathematicsTests(unittest.TestCase):
                                ([(-maximum, -maximum)], [maximum], (.25, .75))):
             with self.subTest(ps=ps, ys=ys), self.assertRaises(ValueError):
                 quantile_forecast_metrics(ps, ys, quantiles=levels)
+
+    def test_pooled_quantiles_multiplicity_and_order(self):
+        self.assertEqual(pooled_empirical_quantiles(
+            [0, 10], [[2, 4], [6, 8]], quantiles=[.75, 0, .25, 1, .5, .25]),
+            (8.5, 0., 1.5, 10., 5., 1.5))
+        self.assertEqual(pooled_empirical_quantiles(
+            (0,), ((10,),), quantiles=(.25, .5)), (2.5, 5.))
+        self.assertEqual(pooled_empirical_quantiles(
+            [0], [[10], [10]], quantiles=(.25, .5)), (0., 5.))
+        self.assertEqual(pooled_empirical_quantiles(
+            [2, 2], [[2, 2], [2, 2]], quantiles=(0, .4, 1)), (2., 2., 2.))
+
+    def test_pooled_quantiles_materialized_binary64_reference(self):
+        from random import Random
+        rng = Random(3902)
+        for n in (1, 2, 5, 16):
+            for k in (1, 2, 3, 19):
+                for _ in range(9):
+                    local = [rng.choice((-3., 1.7, rng.uniform(-50, 50)))
+                             for _ in range(n)]
+                    donors = [[rng.choice((-3., 1.7, rng.uniform(-50, 50)))
+                               for _ in range(n)] for _ in range(k)]
+                    levels = [1., math.nextafter(1., 0.), 0.,
+                              math.nextafter(0., 1.), .1, .5, .9, .5,
+                              rng.random(), rng.random()]
+                    sample = sorted(local * k + [v for d in donors for v in d])
+                    before = (local[:], [d[:] for d in donors], levels[:])
+                    expected = []
+                    for q in levels:
+                        p = (len(sample) - 1) * q
+                        i = int(p)
+                        value = (sample[i] if i == len(sample) - 1 else
+                                 sample[i] + (p - i) * (sample[i+1] - sample[i]))
+                        expected.append(0. if value == 0 else value)
+                    actual = pooled_empirical_quantiles(local, donors, quantiles=levels)
+                    self.assertEqual(tuple(v.hex() for v in actual),
+                                     tuple(v.hex() for v in expected))
+                    self.assertEqual((local, donors, levels), before)
+
+    def test_pooled_quantiles_extremes_and_signed_zero(self):
+        maximum = sys.float_info.max
+        self.assertEqual(pooled_empirical_quantiles(
+            [-maximum], [[maximum]], quantiles=(0., .25, .5, .75, 1.)),
+            (-maximum, -maximum/2, 0., maximum/2, maximum))
+        self.assertEqual(pooled_empirical_quantiles(
+            [maximum], [[maximum]], quantiles=(0., .5, 1.)),
+            (maximum,) * 3)
+        for own, peer in (([-0.], [[0.]]), ([0.], [[-0.]]), ([-0.], [[-0.]])):
+            actual = pooled_empirical_quantiles(own, peer, quantiles=(0., .5, 1.))
+            self.assertEqual(tuple(v.hex() for v in actual), (0.0.hex(),) * 3)
+        self.assertEqual(pooled_empirical_quantiles(
+            [2**53], [[2**53+2]], quantiles=(0, 1)), (float(2**53), float(2**53+2)))
+
+    def test_pooled_quantiles_invalid_inputs(self):
+        for own, peers in ((None, [[1]]), ([], [[1]]), ({1}, [[1]]),
+                           ([1], []), ([1], None), ([1], [1]), ([1], [[]]),
+                           ([1], [[1, 2]]), ([1, 2], [[1, 2], [0]]),
+                           ([1], [[1], "bad"]), ([1], [[1], {1}])):
+            with self.subTest(own=own, peers=peers), self.assertRaises(ValueError):
+                pooled_empirical_quantiles(own, peers, quantiles=[.5])
+        for bad in (True, "1", None, float("nan"), float("inf"),
+                    -float("inf"), 2**53 + 1, 10**1000):
+            for own, peers, qs in (([bad], [[1]], [.5]), ([1], [[bad]], [.5]),
+                                   ([1], [[1]], [bad])):
+                with self.subTest(own=own, peers=peers, qs=qs), self.assertRaises(ValueError):
+                    pooled_empirical_quantiles(own, peers, quantiles=qs)
+        for qs in (None, [], set(), ".5", [-.01], [1.01], [[.5]]):
+            with self.subTest(qs=qs), self.assertRaises(ValueError):
+                pooled_empirical_quantiles([1], [[1]], quantiles=qs)
+
+    def test_pooled_quantiles_input_bounds(self):
+        local = [0.] * 50_000
+        self.assertEqual(pooled_empirical_quantiles(local, [local], quantiles=[.5]), (0.,))
+        with self.assertRaisesRegex(ValueError, "residual count"):
+            pooled_empirical_quantiles(local, [local, local], quantiles=[.5])
+        with self.assertRaisesRegex(ValueError, "quantile count"):
+            pooled_empirical_quantiles([0], [[0]], quantiles=[.5] * 100_001)
+        self.assertEqual(pooled_empirical_quantiles(
+            [0], [[1]], quantiles=[.5] * 100_000), (.5,) * 100_000)

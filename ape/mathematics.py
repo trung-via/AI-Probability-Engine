@@ -206,6 +206,75 @@ _MAX_BOOTSTRAP_WORK = 20_000_000
 _MAX_BOOTSTRAP_REPLICATES = 10_000
 
 
+def pooled_empirical_quantiles(local, donors, *, quantiles):
+    """Optional 50:50 empirical residual pool, with type-7 interpolation.
+
+    Given n local values and K equally long donor series, the virtual
+    sorted multiset contains K copies of each local value and one copy
+    of every donor value (2*n*K total). Donor identity, scale and
+    calibration are the caller's responsibility. Duplicate values and
+    donor series retain their multiplicity; this is not an inverse ECDF.
+
+    Return one finite binary64 value per level in [0, 1], in input order.
+    Ordinary ranks and interpolation use binary64 arithmetic. An overflow
+    in interpolation uses the exact convex combination at the computed
+    binary64 fraction; zero outputs are canonical positive zero.
+    Actual input values and level counts are bounded by the existing
+    evaluator row limit; the repeated local sample is never allocated.
+    """
+    local = _sequence(local, "local residuals")
+    donors = _sequence(donors, "donor residuals")
+    quantiles = _sequence(quantiles, "quantiles")
+    n, k = len(local), len(donors)
+    _integer(n * (k + 1), "residual count", 1, _MAX_EVALUATOR_ROWS)
+    _integer(len(quantiles), "quantile count", 1, _MAX_EVALUATOR_ROWS)
+    for donor in donors:
+        if len(_sequence(donor, "donor series")) != n:
+            raise ValueError("donor series length differs from local residuals")
+    levels = tuple(_quantile_number(q, "quantile level") for q in quantiles)
+    if not all(0 <= q <= 1 for q in levels):
+        raise ValueError("quantile levels must be inside [0, 1]")
+
+    own = sorted(_quantile_number(v, "local residual") for v in local)
+    peer = sorted(_quantile_number(v, "donor residual")
+                  for donor in donors for v in donor)
+    last = 2 * n * k - 1
+    positions = tuple(last * q for q in levels)
+    # Sorted requested ranks can share one weighted traversal. Keep only
+    # actual samples and requested rank values, never own * k.
+    ranks = sorted({rank for p in positions for rank in (int(p), math.ceil(p))})
+    values = {}
+    i = j = end = 0
+    for rank in ranks:
+        while end <= rank:
+            if i < n and (j == len(peer) or own[i] <= peer[j]):
+                value = own[i]
+                i += 1
+                end += k
+            else:
+                value = peer[j]
+                j += 1
+                end += 1
+        values[rank] = value
+
+    result = []
+    for p in positions:
+        low = int(p)
+        lo = values[low]
+        fraction = p - low
+        if not fraction:
+            value = lo
+        else:
+            hi = values[low + 1]
+            value = lo + fraction * (hi - lo)
+            if not math.isfinite(value):
+                weight = Fraction.from_float(fraction)
+                value = float((1 - weight) * Fraction.from_float(lo)
+                              + weight * Fraction.from_float(hi))
+        result.append(0.0 if value == 0 else value)
+    return tuple(result)
+
+
 def _percentile_interval(values):
     """Central 95% equal-tail interval, linear interpolation of order statistics."""
     values = sorted(values)
