@@ -284,3 +284,81 @@ class MathematicsTests(unittest.TestCase):
             pooled_empirical_quantiles([0], [[0]], quantiles=[.5] * 100_001)
         self.assertEqual(pooled_empirical_quantiles(
             [0], [[1]], quantiles=[.5] * 100_000), (.5,) * 100_000)
+
+
+class WeightedEmpiricalQuantileTests(unittest.TestCase):
+    def test_equal_length_raw_is_legacy_bit_exact(self):
+        import struct
+        from ape.mathematics import pooled_empirical_quantiles, weighted_empirical_quantiles
+        from sys import float_info
+
+        local = [-float_info.max, -0.0, 1.0]
+        donors = [[float_info.max, 2.0, 4.0], [0.0, -2.0, 3.0]]
+        levels = [1.0, 0.1, 0.5, 0.0, 0.3333333333333333, 0.1]
+        old = pooled_empirical_quantiles(local, donors, quantiles=levels)
+        new = weighted_empirical_quantiles(local, donors, quantiles=levels, local_weight=0.5)
+        self.assertEqual([struct.pack(">d", x) for x in old],
+                         [struct.pack(">d", x) for x in new])
+
+    def test_unequal_equal_donor_mass_matches_expanded_reference(self):
+        from fractions import Fraction
+        from ape.mathematics import weighted_empirical_quantiles
+
+        # Minimal virtual masses: 4 for each local value, 6 for the
+        # one-point donor, 3 for each of the two entries in the other.
+        expanded = sorted([0]*4 + [1]*4 + [2]*4 + [9]*6 + [3]*3 + [4]*3)
+        levels = [0.0, 0.1, 0.25, 0.5, 0.75, 1.0]
+        expected = []
+        for q in levels:
+            position = Fraction.from_float(q) * (len(expanded) - 1)
+            lo = int(position)
+            hi = min(lo + 1, len(expanded) - 1)
+            expected.append(float(expanded[lo] + (position - lo) *
+                                  (expanded[hi] - expanded[lo])))
+        actual = weighted_empirical_quantiles(
+            [0, 1, 2], [[9], [3, 4]], quantiles=levels, local_weight=0.5)
+        self.assertEqual(actual, tuple(expected))
+        self.assertEqual(actual, tuple(sorted(actual)))
+        self.assertEqual(weighted_empirical_quantiles(
+            [0], [[4]], quantiles=[0.5], local_weight=0.75), (0.0,))
+
+    def test_exact_anchor_positive_zero_translation_and_overflow(self):
+        import math
+        from ape.mathematics import weighted_empirical_quantiles
+        from sys import float_info
+
+        def f(local, donors, levels=(0.0, 0.25, 0.5, 0.75, 1.0)):
+            return weighted_empirical_quantiles(
+                local, donors, quantiles=levels, local_weight=0.5,
+                preserve_local_median=True)
+
+        result = f([0, 2, 8, 12], [[-32, -30], [1, 2, 5]])
+        self.assertEqual(result, f([0, 2, 8, 12], [[96, 98], [-63, -62, -59]]))
+        self.assertEqual(result[2], 5.0)
+        self.assertEqual(result, tuple(sorted(result)))
+        limit = float_info.max
+        self.assertEqual(f([-limit, limit], [[-limit, limit]], (0.0, 0.5, 1.0)),
+                         (-limit, 0.0, limit))
+        self.assertEqual(math.copysign(1.0, f([-0.0], [[0]], (0.5,))[0]), 1.0)
+        with self.assertRaisesRegex(ValueError, "finite binary64 range"):
+            f([limit, limit], [[-limit, limit]], (1.0,))
+
+    def test_subnormal_weight_and_bad_inputs(self):
+        from ape.mathematics import weighted_empirical_quantiles
+
+        sub = float.fromhex("0x0.0000000000001p-1022")
+        self.assertEqual(weighted_empirical_quantiles(
+            [-1], [[0, 2]], quantiles=[0.0, 0.5, 1.0], local_weight=sub),
+            (-1.0, 0.0, 2.0))
+        defaults = dict(local=[0], donors=[[1, 2]], quantiles=[0.5], local_weight=0.5)
+        for key, alternatives in {
+            "local": ([], [True], [float("inf")], [2**60+1]),
+            "donors": ([], [[]], [[float("nan")]], [True]),
+            "quantiles": ([], [True], [-0.1], [1.1], [float("inf")]),
+            "local_weight": (0, 1, -0.1, 1.1, True, float("nan"), float("inf")),
+            "preserve_local_median": (1, None, "yes"),
+        }.items():
+            for alternative in alternatives:
+                with self.subTest(key=key, alternative=alternative):
+                    with self.assertRaises(ValueError):
+                        weighted_empirical_quantiles(**(defaults | {key: alternative}))
