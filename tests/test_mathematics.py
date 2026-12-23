@@ -11,6 +11,104 @@ from ape.mathematics import (
 
 
 class MathematicsTests(unittest.TestCase):
+
+    def test_weighted_interval_score_exact_analytic(self):
+        from ape.mathematics import weighted_interval_score
+        q = (0.125, 0.5, 0.875)
+        f = [[0, 2, 4]]
+        # Central 75% interval, width 4, alpha=1/4.
+        # At median: (1/8*4 + 1/2*0)/(3/2) = 1/3.
+        self.assertEqual(weighted_interval_score(f, [2], quantiles=q), 1/3)
+        for y in (-2, 6):
+            self.assertEqual(weighted_interval_score(f, [y], quantiles=q), 3)
+        for y in (0, 4):
+            self.assertEqual(weighted_interval_score(f, [y], quantiles=q), 1)
+        self.assertEqual(weighted_interval_score([[2, 2, 2]], [2], quantiles=q), 0)
+        self.assertEqual(weighted_interval_score(f * 3, [2, -2, 6], quantiles=q), 19/9)
+
+    def test_weighted_interval_score_pinball_and_winkler(self):
+        from ape.mathematics import weighted_interval_score
+        q = (0.0625, 0.25, 0.5, 0.75, 0.9375)
+        f = [(-4, -1, 2, 3, 7), (-8, -2, 0, 4, 16), (1, 1, 1, 1, 1)]
+        y = [-9, 19, 1]
+        # Independent exact interval-penalty expression (all dyadic data).
+        terms = []
+        for row, value in zip(f, y):
+            total = Fraction(abs(value - row[2]), 2)
+            for i in range(2):
+                lower, upper = row[i], row[-1-i]
+                total += Fraction(q[i]) * (upper-lower)
+                total += max(lower-value, 0) + max(value-upper, 0)
+            terms.append(total)
+        expected = float(sum(terms) / Fraction(len(f)*5, 2))
+        self.assertEqual(weighted_interval_score(f, y, quantiles=q), expected)
+        pinball = quantile_forecast_metrics(f, y, quantiles=q)["mean_pinball"]
+        self.assertAlmostEqual(weighted_interval_score(f, y, quantiles=q), 2*pinball)
+        # Common decimal complement uses binary64 levels, not exact decimal.
+        q = (0.1, 0.5, 0.9)
+        f = [[0, 2, 4]]
+        self.assertAlmostEqual(weighted_interval_score(f, [-2], quantiles=q),
+                               2*quantile_forecast_metrics(f, [-2], quantiles=q)["mean_pinball"])
+
+    def test_weighted_interval_score_overflow(self):
+        from ape.mathematics import weighted_interval_score
+        maximum = sys.float_info.max
+        q = (0.125, 0.5, 0.875)
+        # Interval width alone exceeds binary64, WIS is still representable.
+        self.assertEqual(weighted_interval_score([[-maximum, 0, maximum]], [0], quantiles=q),
+                         maximum/6)
+        # Multiple finite per-case terms overflow fsum; exact mean is finite.
+        self.assertEqual(weighted_interval_score([[0, 0, 0]]*4, [maximum]*4, quantiles=q),
+                         maximum)
+        # The WIS itself is beyond the finite binary64 range.
+        with self.assertRaises(ValueError):
+            weighted_interval_score([[-maximum]*3], [maximum], quantiles=q)
+
+    def test_weighted_interval_score_subnormal_round_once(self):
+        from ape.mathematics import weighted_interval_score
+        tiny = math.ulp(0.0)
+        q = (0.4, 0.5, 0.6)
+        # Each of the two nonzero products individually rounds to zero,
+        # but their weighted mean is representable as the least subnormal.
+        self.assertEqual(weighted_interval_score([[0, tiny, tiny]], [0], quantiles=q),
+                         tiny)
+        # Exact reference across subnormal, signed subnormal, adjacent
+        # huge binary64 values, and overflow-prone differences in a batch.
+        maximum = sys.float_info.max
+        before = math.nextafter(maximum, 0.0)
+        for f, y in (
+            ([[0, tiny, tiny], [-tiny, -tiny, 0]], [0, 0]),
+            ([[-tiny, 0, tiny]], [0]),
+            ([[0, tiny, tiny], [before, maximum, maximum]], [0, before]),
+            ([[0, tiny, tiny], [-maximum, 0, maximum]], [0, 0]),
+            ([[0, tiny, tiny], [0, 0, 0]], [0, maximum]),
+        ):
+            exact = Fraction(0)
+            for row, label in zip(f, y):
+                for level, prediction in zip(q, row):
+                    tau = Fraction(level)
+                    error = Fraction(label) - Fraction(prediction)
+                    exact += max(tau*error, (tau-1)*error)
+            self.assertEqual(weighted_interval_score(f, y, quantiles=q),
+                             float(exact / Fraction(3*len(f), 2)))
+        # A nonzero weighted term can round to a zero final mean correctly.
+        self.assertEqual(weighted_interval_score([[0, 0, tiny]], [0], quantiles=q), 0)
+
+    def test_weighted_interval_score_rejects_bad_input(self):
+        from ape.mathematics import weighted_interval_score
+        q = (0.125, 0.5, 0.875)
+        for levels in ((), (0.5,), (0.1, 0.9), (0.1, 0.5, 0.8),
+                       (0.1, 0.4, 0.9), (0.5, 0.5, 0.5), (0, 0.5, 1),
+                       (0.125, 0.5, math.nan), (False, 0.5, 0.875)):
+            with self.subTest(levels=levels), self.assertRaises(ValueError):
+                weighted_interval_score([[0, 2, 4]], [2], quantiles=levels)
+        for f, y in (([], []), ([[0, 2, 4]], []), ([[0, 2]], [2]),
+                     ([[2, 1, 4]], [2]), ([[0, 2, math.inf]], [2]),
+                     ([[0, 2, 2**53+1]], [2]), ([[0, 2, 4]], [2**53+1]),
+                     ([[0, 2, 4]], [False]), ([[0, 2, 4]], [math.nan])):
+            with self.subTest(f=f, y=y), self.assertRaises(ValueError):
+                weighted_interval_score(f, y, quantiles=q)
+
     def test_exact_lottery_combinatorics(self):
         self.assertEqual(choose_count(45, 6), 8145060)
         self.assertEqual(subset_marginal(45, 6), Fraction(2, 15))
