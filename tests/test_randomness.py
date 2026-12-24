@@ -118,6 +118,100 @@ class RandomnessTests(unittest.TestCase):
         self.assertEqual(r["consecutive_overlap"]["null_pmf"][998],Fraction(999,1000))
         self.assertEqual(r["p_values"][1],1)
 
+class RandomnessChunkTests(unittest.TestCase):
+    def test_single_and_contiguous_stream_exact_original(self):
+        from ape.randomness import subset_randomness_chunk, combine_randomness_chunks
+        for n, k, rows in ((2, 1, [(1,), (2,)]),
+                           (45, 6, _draws(45, 6, 40, 17)),
+                           (45, 6, [(1,2,3,4,5,6)]*40)):
+            expected = subset_randomness_battery(rows, n=n, k=k, replicates=35, seed=73)
+            single = subset_randomness_chunk(rows, n=n, k=k, replicates=35, seed=73)
+            self.assertEqual(combine_randomness_chunks([single]), expected)
+            pieces = [subset_randomness_chunk(rows, n=n, k=k, replicates=r,
+                        seed=seed, stream_seed=73, stream_offset=offset)
+                      for r, seed, offset in ((7, 101, 0),(9, 102, 7),(19, 103, 16))]
+            self.assertEqual(combine_randomness_chunks(pieces), expected)
+            self.assertEqual(combine_randomness_chunks(reversed(pieces)), expected)
+            self.assertIs(type(single["frequency_score"]), Fraction)
+            self.assertIs(type(single["overlap_score"]), Fraction)
+        # Exact ties: one overlap group and two marginal histories.
+        self.assertEqual(combine_randomness_chunks([
+            subset_randomness_chunk([(1,), (2,)], n=2, k=1,
+                                    replicates=3, seed=1),
+            subset_randomness_chunk([(1,), (2,)], n=2, k=1,
+                                    replicates=4, seed=2)])["p_values"], (1, 1))
+
+    def test_independent_streams_plus_one_and_schema(self):
+        from ape.randomness import subset_randomness_chunk, combine_randomness_chunks
+        from ape.mathematics import holm_bonferroni
+        rows = _draws(45, 6, 50, 29)
+        chunks = [subset_randomness_chunk(rows, n=45, k=6, replicates=r, seed=s)
+                  for r, s in ((5, 12), (13, 23))]
+        expected_parts = [subset_randomness_battery(rows, n=45, k=6,
+                          replicates=r, seed=s) for r, s in ((5, 12), (13, 23))]
+        result = combine_randomness_chunks(chunks)
+        exc = tuple(sum(p["exceedances"][i] for p in expected_parts) for i in range(2))
+        p = tuple((e+1)/19 for e in exc)
+        self.assertEqual(set(result), set(expected_parts[0]))
+        self.assertEqual(result["seed"], (12, 23))
+        self.assertEqual(result["replicates"], 18)
+        self.assertEqual(result["exceedances"], exc)
+        self.assertEqual(result["p_values"], p)
+        for key, value in holm_bonferroni(p).items():
+            self.assertEqual(result[key], value)
+        for key in ("marginal_frequency", "consecutive_overlap",
+                    "formal_gate_advanced", "family", "null"):
+            self.assertEqual(result[key], expected_parts[0][key])
+
+    def test_budget_opt_in_does_not_weaken_existing(self):
+        from unittest.mock import patch
+        from ape.randomness import subset_randomness_chunk, combine_randomness_chunks
+        rows = _draws(45, 6, 100, 42)
+        expected = subset_randomness_battery(rows, n=45, k=6, replicates=20, seed=1)
+        with patch("ape.randomness.MAX_MC_WORK", 6450):
+            with self.assertRaises(ValueError):
+                subset_randomness_battery(rows, n=45, k=6, replicates=20, seed=1)
+            with self.assertRaises(ValueError):
+                subset_randomness_chunk(rows, n=45, k=6, replicates=20, seed=1)
+            self.assertEqual(combine_randomness_chunks([
+                subset_randomness_chunk(rows, n=45, k=6, replicates=10,
+                                        seed=1, stream_seed=1),
+                subset_randomness_chunk(rows, n=45, k=6, replicates=10,
+                                        seed=2, stream_seed=1, stream_offset=10)]),
+                expected)
+
+    def test_digest_and_invalid_combination(self):
+        from ape.randomness import (MAX_CHUNKS, subset_randomness_chunk,
+                                    combine_randomness_chunks)
+        rows = [(1, 2), (2, 3), (3, 4)]
+        get = lambda rows=rows, **kw: subset_randomness_chunk(rows, **{
+                             "n": 4, "k": 2, "replicates": 4, "seed": 5} | kw)
+        first = get()
+        within = get([tuple(reversed(row)) for row in rows], seed=6)
+        self.assertEqual(first["draws_sha256"], within["draws_sha256"])
+        self.assertEqual(combine_randomness_chunks([first, within])["replicates"], 8)
+        reversed_history = get(list(reversed(rows)), seed=6)
+        self.assertNotEqual(first["draws_sha256"], reversed_history["draws_sha256"])
+        for pieces in ([], itertools.repeat(first, MAX_CHUNKS+1),
+                       [first, first], [first, reversed_history],
+                       [first, get(seed=6, n=5)],
+                       [first, get([(1,), (2,), (3,)], k=1, seed=6)],
+                       [first, get(seed=6, stream_seed=5, stream_offset=3)],
+                       [first, get(seed=6, stream_seed=5, stream_offset=5)],
+                       [first, {**within, "exceedances": (5, 0)}],
+                       [first, {**within, "frequency_score": Fraction(999)}],
+                       [first, {**within, "draws_sha256": "bad"}],
+                       [first, {**within, "replicates": 10000}],
+                       [first, {**within, "seed": True}],
+                       [first, {**within, "n": 5}]):
+            with self.subTest(pieces=str(pieces)[:100]):
+                with self.assertRaises(ValueError):
+                    combine_randomness_chunks(pieces)
+        with self.assertRaises(ValueError):
+            get(stream_offset=1)
+        with self.assertRaises(ValueError):
+            get(stream_seed=8, stream_offset=10000)
+
 
 if __name__ == "__main__":
     unittest.main()
