@@ -508,6 +508,24 @@ class EmpiricalEnergyScoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "finite float range"):
             es([[limit, limit]], [0, 0])
 
+    def test_exact_overflow_boundary(self):
+        from ape.mathematics import empirical_energy_score as es
+        limit, ulp = sys.float_info.max, math.ulp(sys.float_info.max)
+        # The exact score is limit - ulp/36. Rounded triangle arithmetic
+        # previously generated a spurious overflow.
+        self.assertEqual(es([[0.0], [ulp/4], [-ulp]], [limit]), limit)
+        self.assertEqual(es([[-ulp/4]], [limit]), limit)
+        with self.assertRaisesRegex(ValueError, "finite float range"):
+            es([[-ulp/2]], [limit])
+        with self.assertRaisesRegex(ValueError, "finite float range"):
+            es([[-ulp]], [limit])
+        # Same counterexample in a genuine multivariate API, plus an
+        # irrational point norm straddling the binary64 overflow midpoint.
+        self.assertEqual(es([[0, 0], [ulp/4, 0], [-ulp, 0]], [limit, 0]), limit)
+        self.assertEqual(es([[limit, 2.0**996]], [0, 0]), limit)
+        with self.assertRaisesRegex(ValueError, "finite float range"):
+            es([[limit, 2.0**998]], [0, 0])
+
     def test_invalid_geometry_coordinates_and_resource_bounds(self):
         from ape.mathematics import empirical_energy_score as es
         for members, y in (

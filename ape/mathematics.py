@@ -1,5 +1,6 @@
 """G03 analytic probability and proper scoring primitives (stdlib only)."""
 import math
+import sys
 from fractions import Fraction
 
 # Protect exact overlap output size and unbounded integer combinatorics.
@@ -281,6 +282,62 @@ _MAX_BOOTSTRAP_WORK = 20_000_000
 _MAX_BOOTSTRAP_REPLICATES = 10_000
 
 
+def _energy_near_limit(vectors, outcome):
+    """Resolve rounding near binary64 overflow with exact coordinate units.
+
+    Every finite binary64 is an integer multiple of 2**-1074. For d=1,
+    a sorted prefix formula gives the exact pairwise sum in O(m log m).
+    Otherwise integer square roots give outward bounds on each distance.
+    The second pass adds 128 fractional bits only if rounding is ambiguous.
+    An unresolved boundary is rejected, not silently clamped or promoted.
+    """
+    def units(value):
+        numerator, denominator = value.as_integer_ratio()
+        return numerator << (1074 - (denominator.bit_length() - 1))
+
+    points = [tuple(map(units, row)) for row in vectors]
+    target = tuple(map(units, outcome))
+    m = len(points)
+
+    def rounded(total, bits):
+        try:
+            return float(Fraction(total, (m * m) << (1074 + bits)))
+        except OverflowError:
+            return math.inf
+
+    if len(target) == 1:
+        ordered = sorted(row[0] for row in points)
+        radial = sum(abs(x - target[0]) for x in ordered)
+        pair = sum((2*i - m + 1) * x for i, x in enumerate(ordered))
+        result = rounded(m * radial - pair, 0)
+        if math.isfinite(result):
+            return result
+        raise ValueError("energy score outside finite float range")
+
+    # Bound m*sum(radial) - sum(pair) before dividing by m**2.
+    for bits in (0, 128):
+        def distance_interval(left, right):
+            square = sum((a - b)**2 for a, b in zip(left, right)) << (2*bits)
+            lower = math.isqrt(square)
+            return lower, lower + (lower*lower != square)
+
+        low = high = 0
+        for j, right in enumerate(points):
+            lo, hi = distance_interval(right, target)
+            low += m * lo
+            high += m * hi
+            for i in range(j):
+                lo, hi = distance_interval(points[i], right)
+                low -= hi
+                high -= lo
+        lower, upper = rounded(low, bits), rounded(high, bits)
+        if lower == upper:
+            if math.isfinite(lower):
+                return lower
+            raise ValueError("energy score outside finite float range")
+    raise ValueError("energy score finite float range boundary unresolved")
+
+
 def empirical_energy_score(ensemble, outcome):
     """Lower-is-better energy score (beta=1) of an equal-weight empirical law.
 
@@ -298,7 +355,8 @@ def empirical_energy_score(ensemble, outcome):
     Subtract finite differences before scaling; when subtraction overflows,
     scale the opposite-sign operands first. The nonnegative triangle
     decomposition avoids subtracting large nearly equal means. Clamp only
-    pairwise triangle roundoff, then restore units; final overflow rejects.
+    pairwise triangle roundoff, then restore units. Near the overflow
+    boundary, exact coordinate units independently resolve the rounding.
     """
     ensemble = _sequence(ensemble, "ensemble")
     outcome = _sequence(outcome, "outcome")
@@ -345,10 +403,18 @@ def empirical_energy_score(ensemble, outcome):
     # sum_i radial_i + sum_{i<j}(radial_i+radial_j-d_ij)
     # equals m*sum_i radial_i - sum_{i<j} d_ij, before division by m^2.
     scaled = math.fsum(triangle_terms()) / (m * m)
+    # A generous relative band covers accumulated binary64 norm/subtraction
+    # uncertainty at the upper boundary; ordinary scores never pay for exact
+    # integer distances. For an ensemble ES >= 0.5*mean(radial), so this
+    # band need not grow with the number of accumulated terms.
+    if exponent >= 1000:
+        boundary = math.ldexp(sys.float_info.max, -exponent)
+        if scaled >= boundary * (1.0 - 2.0**-40):
+            return _energy_near_limit(vectors, y)
     try:
         return _finite(math.ldexp(scaled, exponent), "energy score")
-    except OverflowError as exc:
-        raise ValueError("energy score outside finite float range") from exc
+    except OverflowError:
+        return _energy_near_limit(vectors, y)
 
 
 def pooled_empirical_quantiles(local, donors, *, quantiles):
