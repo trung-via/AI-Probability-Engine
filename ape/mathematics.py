@@ -281,6 +281,76 @@ _MAX_BOOTSTRAP_WORK = 20_000_000
 _MAX_BOOTSTRAP_REPLICATES = 10_000
 
 
+def empirical_energy_score(ensemble, outcome):
+    """Lower-is-better energy score (beta=1) of an equal-weight empirical law.
+
+    For m vectors, ES = mean_i ||x_i-y|| - sum_{i<j} ||x_i-x_j|| / m**2,
+    using Euclidean distance and including the diagonal zero distances of
+    the empirical law (not a fair-score correction). Duplicates retain
+    their mass; m=1 is Euclidean point error and d=1 is empirical CRPS.
+    Coordinate units, scaling and scenario provenance belong to the caller.
+    Inputs are finite, aligned exact binary64 values; no model is promoted.
+
+    Reuse the evaluator input and numerical-work bounds for the O(m^2*d)
+    calculation, without allocating a distance matrix. Score in a common
+    power-of-two scale based on coordinate *spans*, not absolute positions:
+    a large common coordinate must not erase a small varying coordinate.
+    Subtract finite differences before scaling; when subtraction overflows,
+    scale the opposite-sign operands first. The nonnegative triangle
+    decomposition avoids subtracting large nearly equal means. Clamp only
+    pairwise triangle roundoff, then restore units; final overflow rejects.
+    """
+    ensemble = _sequence(ensemble, "ensemble")
+    outcome = _sequence(outcome, "outcome")
+    m, dimension = len(ensemble), len(outcome)
+    _integer((m + 1) * dimension, "energy input coordinates", 1,
+             _MAX_EVALUATOR_ROWS)
+    _integer(dimension * (m * (m + 1) // 2), "energy pairwise work", 1,
+             _MAX_BOOTSTRAP_WORK)
+    y = tuple(_quantile_number(v, "energy outcome coordinate") for v in outcome)
+    vectors = []
+    for member in ensemble:
+        member = _sequence(member, "ensemble member")
+        if len(member) != dimension:
+            raise ValueError("ensemble member dimension differs from outcome")
+        vectors.append(tuple(_quantile_number(v, "energy ensemble coordinate")
+                             for v in member))
+
+    span = max(max(column) - min(column) for column in zip(y, *vectors))
+    if span == 0:
+        return 0.0
+    # All finite binary64 coordinates have spans below 2**1025.
+    exponent = math.frexp(span)[1] if math.isfinite(span) else 1025
+
+    def distance(left, right):
+        def scaled_differences():
+            for a, b in zip(left, right):
+                difference = a - b
+                if math.isfinite(difference):
+                    yield math.ldexp(difference, -exponent)
+                else:
+                    yield math.ldexp(a, -exponent) - math.ldexp(b, -exponent)
+        return math.hypot(*scaled_differences())
+
+    radial = [distance(x, y) for x in vectors]
+
+    def triangle_terms():
+        yield from radial
+        for j, right in enumerate(vectors):
+            for i in range(j):
+                # ||x_i-y|| + ||x_j-y|| - ||x_i-x_j|| >= 0.
+                yield max(0.0, math.fsum((radial[i], radial[j],
+                                          -distance(vectors[i], right))))
+
+    # sum_i radial_i + sum_{i<j}(radial_i+radial_j-d_ij)
+    # equals m*sum_i radial_i - sum_{i<j} d_ij, before division by m^2.
+    scaled = math.fsum(triangle_terms()) / (m * m)
+    try:
+        return _finite(math.ldexp(scaled, exponent), "energy score")
+    except OverflowError as exc:
+        raise ValueError("energy score outside finite float range") from exc
+
+
 def pooled_empirical_quantiles(local, donors, *, quantiles):
     """Optional 50:50 empirical residual pool, with type-7 interpolation.
 
