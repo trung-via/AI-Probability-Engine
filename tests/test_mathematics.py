@@ -460,3 +460,96 @@ class WeightedEmpiricalQuantileTests(unittest.TestCase):
                 with self.subTest(key=key, alternative=alternative):
                     with self.assertRaises(ValueError):
                         weighted_empirical_quantiles(**(defaults | {key: alternative}))
+
+
+class EmpiricalEnergyScoreTests(unittest.TestCase):
+    def test_analytic_point_and_two_members(self):
+        from ape.mathematics import empirical_energy_score as es
+        self.assertEqual(es([[3, 4]], [0, 0]), 5.0)
+        self.assertEqual(es(((3, 4), (3, 4)), (3, 4)), 0.0)
+        self.assertEqual(es([[0, 0], [3, 4]], [0, 0]), 1.25)
+        self.assertEqual(es([[3, 0], [0, 4]], [0, 0]), 2.25)
+        # Point error and empirical CRPS in one dimension.
+        self.assertEqual(es([[0], [4]], [2]), 1.0)
+        self.assertEqual(es([[0], [0], [4]], [0]), 4 / 9)
+
+    def test_empirical_multiplicity_order_and_direct_formula(self):
+        from ape.mathematics import empirical_energy_score as es
+        members = [(-2, 3, 4), (1, 1, 3), (2, -4, 2), (1, 1, 3)]
+        y = (1, 0, -2)
+        m = len(members)
+        # Independent full ordered-pair expression, including the diagonal.
+        direct = (sum(math.dist(x, y) for x in members) / m
+                  - sum(math.dist(x, z) for x in members for z in members)
+                  / (2 * m * m))
+        score = es(members, y)
+        self.assertAlmostEqual(score, direct, places=13)
+        self.assertEqual(score, es(list(reversed(members)), y))
+        self.assertAlmostEqual(es(members * 2, y), score, places=13)
+        self.assertNotEqual(es(members[:3], y), score)
+        translated = [tuple(a + 32 for a in x) for x in members]
+        self.assertEqual(es(translated, tuple(a + 32 for a in y)), score)
+        self.assertAlmostEqual(es([tuple(2 * a for a in x) for x in members],
+                                  tuple(2 * a for a in y)), 2 * score, places=13)
+
+    def test_finite_extreme_scores_and_common_coordinate(self):
+        from ape.mathematics import empirical_energy_score as es
+        limit, tiny = sys.float_info.max, math.ulp(0.0)
+        self.assertEqual(es([[limit]], [0]), limit)
+        self.assertEqual(es([[-limit], [limit]], [limit]), limit / 2)
+        self.assertEqual(es([[-limit], [limit]], [0]), limit / 2)
+        # Never normalize based on an irrelevant huge common coordinate.
+        self.assertEqual(es([[limit, tiny]], [limit, 0]), tiny)
+        self.assertEqual(es([[limit, tiny]] * 3 + [[limit, 0]], [limit, 0]), tiny)
+        adjacent = math.nextafter(limit, 0.0)
+        self.assertEqual(es([[limit]], [adjacent]), limit - adjacent)
+        with self.assertRaisesRegex(ValueError, "finite float range"):
+            es([[-limit]], [limit])
+        with self.assertRaisesRegex(ValueError, "finite float range"):
+            es([[limit, limit]], [0, 0])
+
+    def test_exact_overflow_boundary(self):
+        from ape.mathematics import empirical_energy_score as es
+        limit, ulp = sys.float_info.max, math.ulp(sys.float_info.max)
+        # The exact score is limit - ulp/36. Rounded triangle arithmetic
+        # previously generated a spurious overflow.
+        self.assertEqual(es([[0.0], [ulp/4], [-ulp]], [limit]), limit)
+        self.assertEqual(es([[-ulp/4]], [limit]), limit)
+        with self.assertRaisesRegex(ValueError, "finite float range"):
+            es([[-ulp/2]], [limit])
+        with self.assertRaisesRegex(ValueError, "finite float range"):
+            es([[-ulp]], [limit])
+        # Same counterexample in a genuine multivariate API, plus an
+        # irrational point norm straddling the binary64 overflow midpoint.
+        self.assertEqual(es([[0, 0], [ulp/4, 0], [-ulp, 0]], [limit, 0]), limit)
+        self.assertEqual(es([[limit, 2.0**996]], [0, 0]), limit)
+        with self.assertRaisesRegex(ValueError, "finite float range"):
+            es([[limit, 2.0**998]], [0, 0])
+        # Both configurations round to the same intermediate distances in
+        # binary64, and lie infinitesimally on opposite sides of the
+        # overflow midpoint. A tiny lateral separation increases the
+        # subtracted pair distance more than the added radial distance;
+        # a shared lateral displacement increases only radial distances.
+        delta = math.ulp(0.0)
+        self.assertEqual(es([[0.0, 0.0], [2*ulp, delta]], [-limit, 0.0]),
+                         limit)
+        with self.assertRaisesRegex(ValueError, "outside finite float range"):
+            es([[0.0, delta], [2*ulp, delta]], [-limit, 0.0])
+
+    def test_invalid_geometry_coordinates_and_resource_bounds(self):
+        from ape.mathematics import empirical_energy_score as es
+        for members, y in (
+            ([], [0]), ([[0]], []), ([[]], [0]), ([0], [0]),
+            ([[0, 1], [0]], [0, 1]), ([[0]], [0, 1]),
+            ([[True]], [0]), ([[0]], [False]), ([[float("nan")]], [0]),
+            ([[0]], [float("inf")]), ([[2**60 + 1]], [0]),
+            ([[0]], [2**60 + 1]), ([[10**400]], [0]), ([[0]], ["0"]),
+        ):
+            with self.subTest(members=members, outcome=y):
+                with self.assertRaises(ValueError):
+                    es(members, y)
+        # Reject a work-budget overflow before performing any distance work.
+        with self.assertRaisesRegex(ValueError, "energy pairwise work"):
+            es([[0]] * 7000, [0])
+        with self.assertRaisesRegex(ValueError, "energy input coordinates"):
+            es([[0] * 50001], [0] * 50001)

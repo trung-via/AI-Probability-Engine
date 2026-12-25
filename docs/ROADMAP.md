@@ -30,3 +30,5 @@ Delivery order for formal gates uses dependencies, not dates. The 16-week engine
 
 ## First Engineering packet APE-02-R1
 Scope: create ape/core.py (load_config; immutable IDs), ape/data.py (dataset manifest hash and validation), ape/research_memory.py (SQLite experiment registry with idempotency), ape/cli.py (register/run/report), tests for each. Do not create empty prediction or adapter modules. Reuse contracts as starting point; use only stdlib initially. Preserve foundation docs except explicit versioned corrections. Run minimal component checks then all foundation tests. Record command, test output, commit SHA, limitations. Acceptance: sample synthetic experiment metadata registered, same content yields same fingerprint, duplicate registration safe, invalid timestamp and hash rejected, end-to-end report references evidence. APE-02 must not claim validated forecasting.
+
+- Phase 8 exploratory: empirical multivariate Energy Score in ape/mathematics.py; FF38 public hierarchical MinT comparison retained bottom-up, FF39 synthetic dependence comparison retained Energy Score. See RESEARCH_EVIDENCE.md. No default, formal gate, prospective model or schedule change.
