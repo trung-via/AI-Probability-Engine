@@ -7,7 +7,7 @@ does not authenticate values, spec, catalog completeness or actual vintage.
 """
 from dataclasses import dataclass
 import math
-from statistics import mean, median, pstdev
+from statistics import mean, pstdev
 
 from .validation import FeatureRevision, Sample, audit_features, _id, _utc
 
@@ -115,6 +115,14 @@ class FeatureSpec:
             raise ValueError("second offset is only for lag_diff")
 
 
+def _median(values):
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    # statistics.median adds the middle pair in binary64 before division.
+    # mean uses exact-ratio summation and avoids that intermediate overflow.
+    return ordered[mid] if len(ordered) % 2 else mean((ordered[mid-1], ordered[mid]))
+
+
 def build_causal_features(sample, records, spec, *, shared_entities=(), missing="raise"):
     """Return (named values, exact used revisions, audit-compatible digest).
 
@@ -158,7 +166,7 @@ def build_causal_features(sample, records, spec, *, shared_entities=(), missing=
             used = series[-s.offset:]
             values = [v for _, v in used]
             try:
-                value = {"mean": mean, "median": median, "pstdev": pstdev}[s.operation](values)
+                value = {"mean": mean, "median": _median, "pstdev": pstdev}[s.operation](values)
             except OverflowError as exc:
                 raise ValueError("nonfinite derived feature") from exc
         result[s.name] = _binary64(value)

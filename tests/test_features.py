@@ -96,6 +96,32 @@ class FeatureTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_causal_features(self.sample, self.rows, [self.spec[0]]*2)
 
+    def test_median_finite_extreme_and_subnormal(self):
+        tiny = math.ulp(0.0)
+        maximum = float.fromhex("0x1.fffffffffffffp+1023")
+        cases = (
+            ((1e308, 1e308), 1e308),
+            ((-1e308, -1e308), -1e308),
+            ((-maximum, maximum), 0.0),
+            ((maximum, maximum), maximum),
+            ((-maximum, -maximum), -maximum),
+            ((tiny, tiny), tiny),
+            ((-tiny, -tiny), -tiny),
+            ((tiny, 0.0), 0.0),
+            ((-tiny, tiny), 0.0),
+            ((maximum, -maximum, tiny), tiny),
+        )
+        for values, expected in cases:
+            with self.subTest(values=values):
+                rows = [record(i+1, i+1, str(i), v) for i, v in enumerate(values)]
+                spec = [FeatureSpec("md", "x", "median", len(values))]
+                features, used, digest = build_causal_features(self.sample, rows, spec)
+                self.assertEqual(features["md"], expected)
+                if expected == 0:
+                    self.assertEqual(math.copysign(1., features["md"]), 1.)
+                self.assertEqual(digest, audit_features(
+                    self.sample, used, [r.revision for r in rows]))
+
     def test_derived_nonfinite_fails(self):
         rows = [record(1, 1, "n", -1e308), record(2, 2, "p", 1e308)]
         with self.assertRaises(ValueError):
