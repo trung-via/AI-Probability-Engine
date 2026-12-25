@@ -420,6 +420,48 @@ def empirical_energy_score(ensemble, outcome):
         return _energy_near_limit(vectors, y)
 
 
+def empirical_crps(ensemble, outcome, *, upper_threshold=None):
+    """Lower-is-better scalar CRPS of an equal-weight empirical law.
+
+    Duplicates retain multiplicity. With upper_threshold supplied, score
+    max(x, threshold) against max(y, threshold) (upper tail-weighted CRPS).
+    Choose the threshold ex ante; never filter dates by realized outcomes.
+    This score targets the transformed law, not the entire original law.
+    All coordinates and the optional threshold must be finite exact
+    binary64 values. Reuse the evaluator row limit for m+1 values.
+
+    Exact binary64 integer units and the sorted unordered-pair identity
+    give O(m log m) work and O(m) storage, with only one final rounding.
+    No ensemble mutation, fair-score adjustment or forecast-model change.
+    """
+    ensemble = _sequence(ensemble, "ensemble")
+    m = len(ensemble)
+    _integer(m + 1, "CRPS input rows", 2, _MAX_EVALUATOR_ROWS)
+    y = _quantile_number(outcome, "CRPS outcome")
+    threshold = (None if upper_threshold is None else
+                 _quantile_number(upper_threshold, "CRPS upper threshold"))
+
+    def units(value):
+        # All finite binary64 numbers are multiples of 2**-1074.
+        numerator, denominator = value.as_integer_ratio()
+        return numerator << (1074 - (denominator.bit_length() - 1))
+
+    def coordinate(value):
+        value = _quantile_number(value, "CRPS ensemble member")
+        return units(value if threshold is None else max(value, threshold))
+
+    values = sorted(coordinate(value) for value in ensemble)
+    target = units(y if threshold is None else max(y, threshold))
+    radial = sum(abs(value - target) for value in values)
+    # Sum_{i<j} |x_i-x_j| = sum_i (2*i-m+1)*x_i for sorted x.
+    pairs = sum((2*i - m + 1) * value for i, value in enumerate(values))
+    exact = Fraction(m * radial - pairs, (m*m) << 1074)
+    try:
+        return _finite(float(exact), "CRPS")
+    except OverflowError as exc:
+        raise ValueError("CRPS outside finite float range") from exc
+
+
 def pooled_empirical_quantiles(local, donors, *, quantiles):
     """Optional 50:50 empirical residual pool, with type-7 interpolation.
 
