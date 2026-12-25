@@ -553,3 +553,74 @@ class EmpiricalEnergyScoreTests(unittest.TestCase):
             es([[0]] * 7000, [0])
         with self.assertRaisesRegex(ValueError, "energy input coordinates"):
             es([[0] * 50001], [0] * 50001)
+
+
+class EmpiricalCRPSTests(unittest.TestCase):
+    def test_analytic_threshold_multiplicity_and_nonmutation(self):
+        from ape.mathematics import empirical_crps as crps
+        xs = [4, 0, 0]
+        self.assertEqual(crps(xs, 0), 4 / 9)
+        self.assertEqual(xs, [4, 0, 0])
+        self.assertEqual(crps(tuple(reversed(xs)), 0), 4 / 9)
+        self.assertEqual(crps(xs * 2, 0), 4 / 9)
+        self.assertEqual(crps([0, 4], 2), 1.0)
+        self.assertEqual(crps([3], 8), 5.0)
+        self.assertEqual(crps([0, 4], 0, upper_threshold=2), 0.5)
+        self.assertEqual(crps([0, 4], 3, upper_threshold=2), 0.5)
+        self.assertEqual(crps([0, 4], 3, upper_threshold=5), 0.0)
+        self.assertEqual(math.copysign(1., crps([-0.], -0.)), 1.)
+
+    def test_exact_independent_cdf_integration_and_legacy_parity(self):
+        from ape.mathematics import empirical_crps as crps, empirical_energy_score
+        import random
+        rng = random.Random(12020261225)
+        for _ in range(80):
+            xs = [rng.randrange(-500, 501) / 8
+                  for _ in range(rng.randint(1, 20))]
+            y = rng.randrange(-500, 501) / 8
+            for threshold in (None, rng.randrange(-200, 201) / 8):
+                a = xs if threshold is None else [max(x, threshold) for x in xs]
+                b = y if threshold is None else max(y, threshold)
+                grid = sorted(set(map(Fraction, a)) | {Fraction(b)})
+                expected = Fraction(0)
+                for left, right in zip(grid, grid[1:]):
+                    cdf = Fraction(sum(x <= left for x in a), len(a))
+                    expected += (cdf - int(left >= b))**2 * (right-left)
+                self.assertEqual(crps(xs, y, upper_threshold=threshold),
+                                 float(expected))
+                self.assertAlmostEqual(crps(xs, y, upper_threshold=threshold),
+                                       empirical_energy_score([[x] for x in a], [b]),
+                                       places=12)
+
+    def test_exact_extreme_and_subnormal_scores(self):
+        from ape.mathematics import empirical_crps as crps
+        limit, tiny = sys.float_info.max, math.ulp(0.)
+        ulp = math.ulp(limit)
+        self.assertEqual(crps([0., ulp/4, -ulp], limit), limit)
+        self.assertEqual(crps([-ulp/4], limit), limit)
+        self.assertEqual(crps([-limit, limit], limit), limit/2)
+        self.assertEqual(crps([limit], math.nextafter(limit, 0)), ulp)
+        self.assertEqual(crps([tiny, tiny, tiny, 0.], 0), tiny)
+        self.assertEqual(crps([tiny, 0.], 0), 0.0)
+        self.assertEqual(crps([-limit], limit, upper_threshold=limit), 0.0)
+        with self.assertRaisesRegex(ValueError, "outside finite float range"):
+            crps([-ulp/2], limit)
+        with self.assertRaisesRegex(ValueError, "outside finite float range"):
+            crps([-limit], limit)
+
+    def test_bound_and_invalid_inputs(self):
+        from ape.mathematics import empirical_crps as crps
+        for args in (
+            ([], 0, None), ([True], 0, None), ([0], False, None),
+            ([float("nan")], 0, None), ([0], float("inf"), None),
+            ([0], 0, float("-inf")), ([0], 0, True),
+            ([2**60+1], 0, None), ([0], 2**60+1, None), ([0], 0, 2**60+1),
+            ({"a": 1}, 0, None), ([[1]], 0, None),
+            ([float("nan")], 0, 100),
+        ):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                crps(args[0], args[1], upper_threshold=args[2])
+        self.assertEqual(crps([0] * 7000, 1), 1.0)
+        self.assertEqual(crps([0] * 99999, 1), 1.0)
+        with self.assertRaisesRegex(ValueError, "CRPS input rows"):
+            crps([0] * 100000, 0)
