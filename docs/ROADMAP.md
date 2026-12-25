@@ -24,6 +24,7 @@ Delivery order for formal gates uses dependencies, not dates. The 16-week engine
 ## Technical implementation status (exploratory only)
 - AUD-01..05 closure and retained experiment evidence are indexed in [RESEARCH_EVIDENCE.md](RESEARCH_EVIDENCE.md) and [#13](https://github.com/trung-via/AI-Probability-Engine/issues/13); formal custody and gate status above are unchanged.
 - M03: finite-population marginal and serial-overlap randomness battery (PR #42); F03: shared quantile metrics, WIS and paired-block bootstrap (PRs #32/#34/#44); F06: exploratory receipt and bounded three-round synthetic loop (PR #46).
+- M04: deterministic as-of feature builder (ape/features.py), explicit observed-rank lag, lag difference and rolling summaries; available-at cutoff and unique latest revision; exact audit_features metadata lineage parity. No value/vintage attestation, forward-fill, hidden custody or formal gate promotion.
 - M14: read-only verified-receipt dashboard and closed SQLite snapshot counts (PR #47).
 - M10/M11: shared binary/quantile prospective manifest and reconciliation (`ape/prospective.py`, P5-01). Deterministic content binding and exact explicit-UNKNOWN matching, not independent timestamp proof or a deployed forecast ledger. Receipts remain exploratory; WIS uses symmetric central pairs plus median, and the existing v1 receipt cannot score a resolved grid without those levels. Existing NEXT-05 and PROSPECTIVE-02 protocol/model/commitments and schedules are unchanged; new contract is for future cycles.
 
