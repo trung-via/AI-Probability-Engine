@@ -525,6 +525,16 @@ class EmpiricalEnergyScoreTests(unittest.TestCase):
         self.assertEqual(es([[limit, 2.0**996]], [0, 0]), limit)
         with self.assertRaisesRegex(ValueError, "finite float range"):
             es([[limit, 2.0**998]], [0, 0])
+        # Both configurations round to the same intermediate distances in
+        # binary64, and lie infinitesimally on opposite sides of the
+        # overflow midpoint. A tiny lateral separation increases the
+        # subtracted pair distance more than the added radial distance;
+        # a shared lateral displacement increases only radial distances.
+        delta = math.ulp(0.0)
+        self.assertEqual(es([[0.0, 0.0], [2*ulp, delta]], [-limit, 0.0]),
+                         limit)
+        with self.assertRaisesRegex(ValueError, "outside finite float range"):
+            es([[0.0, delta], [2*ulp, delta]], [-limit, 0.0])
 
     def test_invalid_geometry_coordinates_and_resource_bounds(self):
         from ape.mathematics import empirical_energy_score as es

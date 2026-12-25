@@ -288,8 +288,11 @@ def _energy_near_limit(vectors, outcome):
     Every finite binary64 is an integer multiple of 2**-1074. For d=1,
     a sorted prefix formula gives the exact pairwise sum in O(m log m).
     Otherwise integer square roots give outward bounds on each distance.
-    The second pass adds 128 fractional bits only if rounding is ambiguous.
-    An unresolved boundary is rejected, not silently clamped or promoted.
+    Only if rounding is ambiguous, refine first by 128 bits, then by
+    2304 bits to distinguish corrections involving even the smallest
+    subnormal coordinate against the largest finite coordinate. This is
+    a bounded numerical refinement, not an exact algebraic solver for
+    arbitrary sums of radicals. Reject an unresolved boundary explicitly.
     """
     def units(value):
         numerator, denominator = value.as_integer_ratio()
@@ -315,7 +318,7 @@ def _energy_near_limit(vectors, outcome):
         raise ValueError("energy score outside finite float range")
 
     # Bound m*sum(radial) - sum(pair) before dividing by m**2.
-    for bits in (0, 128):
+    for bits in (0, 128, 2304):
         def distance_interval(left, right):
             square = sum((a - b)**2 for a, b in zip(left, right)) << (2*bits)
             lower = math.isqrt(square)
