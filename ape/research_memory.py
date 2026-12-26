@@ -287,3 +287,121 @@ def verify_exploratory_receipt(receipt):
             canonical_json(receipt) != canonical_json(rebuilt)):
         raise ValueError("exploratory receipt content or digest mismatch")
     return rebuilt
+
+
+# A separate reference-only contract. Unlike the legacy receipt, each family
+# identifies the forecast target as well as its metric names. Do not treat
+# count NLL or weighted survival losses as binary log loss/Brier.
+_TYPED_FAMILIES = {
+    "binary": (("brier", "binary_log_loss"), ("station_day", "calendar_day", "forecast_pair")),
+    "quantile": (("mean_pinball", "wis"), ("calendar_day", "forecast_pair")),
+    "count": (("count_nll", "event_brier"), ("calendar_day",)),
+    "ordinal": (("normalized_rps", "multiclass_brier", "clipped_multiclass_nll"), ("specimen_row",)),
+    "survival_horizon": (("horizon_brier", "ipcw_horizon_brier"), ("horizon_cell",)),
+}
+_TYPED_UNITS = {
+    "station_day": ("date_group",),
+    "calendar_day": (),
+    "forecast_pair": (),
+    "specimen_row": ("feature_group",),
+    "horizon_cell": ("evaluation_case", "synthetic_world"),
+}
+_TYPED_INTERVALS = {
+    "date_block_bootstrap": "station_day",
+    "calendar_block_bootstrap": "calendar_day",
+    "feature_group_bootstrap": "specimen_row",
+    "synthetic_world_monte_carlo": "horizon_cell",
+    "paired_bootstrap": "forecast_pair",
+}
+_TYPED_VERSION = "APE.TypedEvidenceReference.v1"
+
+
+def seal_typed_evidence(payload):
+    """Seal declared exploratory references, not observed losses or authenticity.
+
+    One attempt per reference. Metric rows identify an ordered comparison and
+    the optional uncertainty method and exact evidence member digest. Counts
+    describe that attempt only. Pre-data failure has no model/data/count/score
+    commitment: its evidence digest identifies the original failure receipt.
+    """
+    import re
+
+    def fields(value, keys):
+        if type(value) is not dict or set(value) != set(keys.split()):
+            raise ValueError("unexpected typed evidence fields")
+
+    def token(value):
+        # A short machine label, safe for the Markdown table as well as JSON.
+        if type(value) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", value):
+            raise ValueError("invalid typed evidence label")
+
+    def digest(value):
+        if type(value) is not str or not re.fullmatch(r"[0-9a-f]{64}", value):
+            raise ValueError("invalid typed evidence digest")
+
+    fields(payload, "attempt_id family cohort status protocol_sha256 archive_sha256 "
+           "evidence_sha256 evaluation_unit counts comparisons failure_reason formal_gate_advanced")
+    for key in ("attempt_id", "family", "cohort", "status"):
+        token(payload[key])
+    for key in ("protocol_sha256", "archive_sha256", "evidence_sha256"):
+        digest(payload[key])
+    if payload["formal_gate_advanced"] is not False:
+        raise ValueError("typed evidence cannot advance formal gates")
+    family, lane, status = (payload[k] for k in ("family", "cohort", "status"))
+    if family not in _TYPED_FAMILIES:
+        raise ValueError("unknown typed metric family")
+    metrics, units = _TYPED_FAMILIES[family]
+    unit, counts, comparisons = (payload[k] for k in ("evaluation_unit", "counts", "comparisons"))
+    if status == "PRE_DATA_NO_SCORE":
+        if (lane != "PRE_DATA_SOURCE_FAILURE" or unit is not None or counts is not None
+                or type(comparisons) is not list or comparisons
+                or payload["failure_reason"] is None):
+            raise ValueError("pre-data failure must have no evaluation or comparison")
+        token(payload["failure_reason"])
+    elif status == "EVALUATED_REFERENCE":
+        if (lane not in ("PUBLIC_RETROSPECTIVE", "PUBLIC_RETROSPECTIVE_NON_TEMPORAL", "SYNTHETIC")
+                or (family == "survival_horizon" and lane != "SYNTHETIC")
+                or payload["failure_reason"] is not None
+                or type(unit) is not str or unit not in units):
+            raise ValueError("inconsistent typed evaluation family, unit or lane")
+        extras = _TYPED_UNITS[unit]
+        fields(counts, " ".join((unit, *extras)))
+        if (any(type(v) is not int or not 0 < v <= 10**15 for v in counts.values())
+                or any(counts[a] < counts[b] for a, b in zip((unit, *extras), extras))):
+            raise ValueError("invalid typed evaluation counts")
+        if type(comparisons) is not list or not 1 <= len(comparisons) <= 64:
+            raise ValueError("expected bounded typed comparison references")
+        seen = set()
+        for item in comparisons:
+            fields(item, "metric_id candidate comparator interval")
+            for key in ("metric_id", "candidate", "comparator"):
+                token(item[key])
+            metric, candidate, comparator = (item[k] for k in ("metric_id", "candidate", "comparator"))
+            identity = (metric, candidate, comparator)
+            if metric not in metrics or candidate == comparator or identity in seen:
+                raise ValueError("inconsistent or duplicate typed comparison")
+            seen.add(identity)
+            interval = item["interval"]
+            if interval is not None:
+                fields(interval, "method evidence_sha256 member_key")
+                token(interval["method"])
+                token(interval["member_key"])
+                digest(interval["evidence_sha256"])
+                if _TYPED_INTERVALS.get(interval["method"]) != unit:
+                    raise ValueError("interval method inconsistent with evaluation unit")
+    else:
+        raise ValueError("unknown typed evidence status")
+    body = {"version": _TYPED_VERSION, **payload}
+    return {**parse_json(canonical_json(body)), "reference_sha256": fingerprint(body)}
+
+
+def verify_typed_evidence(reference):
+    """Reject inconsistent metadata even if caller recomputed its digest."""
+    if (type(reference) is not dict or reference.get("version") != _TYPED_VERSION
+            or type(reference.get("reference_sha256")) is not str):
+        raise ValueError("unsupported typed evidence reference")
+    rebuilt = seal_typed_evidence({k: v for k, v in reference.items()
+                                   if k not in ("version", "reference_sha256")})
+    if canonical_json(reference) != canonical_json(rebuilt):
+        raise ValueError("typed evidence content or digest mismatch")
+    return rebuilt

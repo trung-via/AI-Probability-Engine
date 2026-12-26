@@ -7,8 +7,9 @@ import sqlite3
 import stat
 import sys
 
-from .core import fingerprint, parse_json
-from .research_memory import _EXPLORATORY_DISPOSITIONS, verify_exploratory_receipt
+from .core import canonical_json, fingerprint, parse_json
+from .research_memory import (_EXPLORATORY_DISPOSITIONS, verify_exploratory_receipt,
+                              verify_typed_evidence)
 
 MAX_RECEIPTS = 128
 MAX_RECEIPT_BYTES = 64 * 1024
@@ -112,6 +113,57 @@ def render_markdown(report):
     return "\n".join(lines)
 
 
+def summarize_typed_evidence(references):
+    """Index declared attempt references without summing losses or sample sizes."""
+    if type(references) not in (list, tuple) or not 1 <= len(references) <= MAX_RECEIPTS:
+        raise ValueError("expected bounded nonempty typed evidence sequence")
+    rows = [verify_typed_evidence(reference) for reference in references]
+    for key in ("attempt_id", "reference_sha256", "evidence_sha256"):
+        if len({row[key] for row in rows}) != len(rows):
+            raise ValueError("duplicate typed evidence attempt or source")
+    body = {"version": "APE.TypedEvidenceDashboard.v1", "attempt_count": len(rows),
+            "attempts": sorted(rows, key=lambda row: row["attempt_id"]),
+            "formal_gates_advanced": False}
+    return {**body, "report_sha256": fingerprint(body)}
+
+
+def render_typed_evidence(report):
+    """Render canonical reference metadata with no raw paths or pooled counts."""
+    if (type(report) is not dict or "attempts" not in report
+            or canonical_json(report) != canonical_json(summarize_typed_evidence(report["attempts"]))):
+        raise ValueError("invalid typed evidence dashboard report")
+    lines = ["# APE typed exploratory evidence index", "",
+             "**Declared references only; digest integrity is not authentication,",
+             "scientific validation, prospective proof or a formal gate.**",
+             "Counts and comparisons are per attempt, not independent totals or pooled scores.", "",
+             f"Attempts: {report['attempt_count']}", ""]
+    for row in report["attempts"]:
+        lines.extend([f"## {row['attempt_id']} - {row['status']}", "",
+                      f"Family: {row['family']}; cohort: {row['cohort']}",
+                      f"Protocol SHA-256: `{row['protocol_sha256']}`",
+                      f"Archive SHA-256: `{row['archive_sha256']}`",
+                      f"Evidence member SHA-256: `{row['evidence_sha256']}`",
+                      f"Reference SHA-256: `{row['reference_sha256']}`"])
+        if row["status"] == "PRE_DATA_NO_SCORE":
+            lines.extend([f"Failure reason: {row['failure_reason']}",
+                          "No evaluation, model/data commitment or score asserted.", ""])
+            continue
+        lines.extend([f"Evaluation unit: {row['evaluation_unit']}",
+                      "Counts: " + ", ".join(f"{key}={value}" for key, value in sorted(row["counts"].items())),
+                      "", "| Metric | Candidate | Comparator | Interval provenance |",
+                      "|---|---|---|---|"])
+        for comparison in row["comparisons"]:
+            interval = comparison["interval"]
+            provenance = ("not declared" if interval is None else
+                          f"{interval['method']} / {interval['member_key']} / `{interval['evidence_sha256']}`")
+            lines.append(f"| {comparison['metric_id']} | {comparison['candidate']} | "
+                         f"{comparison['comparator']} | {provenance} |")
+        lines.append("")
+    lines.extend(["Formal gates advanced: **False**", "",
+                  f"Report SHA-256: `{report['report_sha256']}`"])
+    return "\n".join(lines)
+
+
 def _regular_size(path, cap):
     st = path.stat()
     if not stat.S_ISREG(st.st_mode) or st.st_size > cap:
@@ -191,6 +243,26 @@ def summarize_registry(path):
 
 
 def main(argv=None):
+    arguments = sys.argv[1:] if argv is None else argv
+    if any(arg == "--typed-evidence" or arg.startswith("--typed-evidence=") for arg in arguments):
+        # A separate input lane prevents accidental v1/typed double-counting.
+        # Do not alter v1 parsing, usage, error or output contracts.
+        class TypedParser(argparse.ArgumentParser):
+            def error(self, message):
+                raise ValueError("invalid typed evidence arguments")
+
+        parser = TypedParser(description="Read-only typed exploratory evidence index")
+        parser.add_argument("--typed-evidence", nargs="+", action="append", required=True, metavar="FILE")
+        try:
+            args = parser.parse_args(arguments)
+            if len(args.typed_evidence) != 1:
+                raise ValueError("specify the typed evidence input list once")
+            markdown = render_typed_evidence(summarize_typed_evidence(read_receipts(args.typed_evidence[0])))
+        except (OSError, ValueError, RecursionError, TypeError):
+            print("APE dashboard refused invalid or unavailable input.", file=sys.stderr)
+            return 2
+        print(markdown)
+        return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--receipts", nargs="+", required=True, metavar="FILE")
     parser.add_argument("--registry", metavar="DB")
