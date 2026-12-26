@@ -71,6 +71,61 @@ class TypedEvidenceTests(unittest.TestCase):
         self.assertNotIn("model_sha256", md)
         self.assertEqual(before, canonical_json(refs))
 
+    def test_additive_typed_world_audit_and_sensor_profiles(self):
+        nominal = ref("nominal", "nominal_multiclass", "synthetic_world",
+                      {"synthetic_world": 1400, "held_case": 560000, "arm_evaluation": 2800000},
+                      "multiclass_brier", "SYNTHETIC", "world_paired_brier_normal_ci")
+        audit = ref("audit", "target_label_audit", "synthetic_world",
+                    {"synthetic_world": 1800, "held_case": 720000, "unique_audit_label": 460800},
+                    "selection_regret", "SYNTHETIC", None)
+        # Separate samples: audit labels can be more numerous than held cases.
+        larger_audit = ref("bigaudit", "target_label_audit", "synthetic_world",
+                           {"synthetic_world": 2, "held_case": 4, "unique_audit_label": 12},
+                           "multiclass_brier", "SYNTHETIC", "world_paired_brier_normal_ci")
+        sensor = ref("sensor", "binary_sensor_decision", "sensor_row",
+                     {"sensor_row": 9752, "clock_hour_group": 164, "clock_date_group": 8},
+                     "illustrative_paid_reject_cost", "PUBLIC_RETROSPECTIVE",
+                     "clock_hour_1h_block_cost_bootstrap")
+        sensor["comparisons"].append({"metric_id": "brier", "candidate": "C_Platt",
+                                      "comparator": "A_raw", "interval": None})
+        rehash(sensor)
+        rows = [nominal, audit, larger_audit, sensor]
+        self.assertTrue(all(verify_typed_evidence(r) == r for r in rows))
+        report = summarize_typed_evidence(rows)
+        self.assertEqual(report, summarize_typed_evidence(list(reversed(rows))))
+        md = render_typed_evidence(report)
+        for label in ("nominal_multiclass", "target_label_audit", "binary_sensor_decision",
+                      "illustrative_paid_reject_cost", "clock_hour_1h_block_cost_bootstrap",
+                      "selection_regret", "unique_audit_label=460800"):
+            self.assertIn(label, md)
+        self.assertNotIn("paired_count", report)
+
+        variants = [
+            dict(nominal, family="ordinal"), dict(nominal, cohort="PUBLIC_RETROSPECTIVE"),
+            dict(nominal, counts={"synthetic_world": 2, "held_case": 1, "arm_evaluation": 5}),
+            dict(nominal, counts={"synthetic_world": 2, "held_case": 5, "arm_evaluation": 4}),
+            dict(audit, counts={"synthetic_world": 3, "held_case": 6, "unique_audit_label": 2}),
+            dict(audit, counts={"synthetic_world": 3, "held_case": 6, "unique_audit_label": True}),
+            dict(audit, counts={"synthetic_world": 3, "held_case": 6, "arm_evaluation": 12}),
+            dict(sensor, cohort="SYNTHETIC"),
+            dict(sensor, counts={"sensor_row": 20, "clock_hour_group": 21, "clock_date_group": 1}),
+            dict(sensor, counts={"sensor_row": 20, "clock_hour_group": 5, "clock_date_group": 6}),
+        ]
+        for original, metric in ((sensor, "binary_log_loss"), (sensor, "brier"),
+                                 (nominal, "clipped_multiclass_nll"), (nominal, "normalized_rps")):
+            candidate = copy.deepcopy(original)
+            candidate["comparisons"][0]["metric_id"] = metric
+            variants.append(candidate)
+        wrong = copy.deepcopy(audit)
+        wrong["comparisons"][0]["interval"] = nominal["comparisons"][0]["interval"]
+        variants.append(wrong)
+        wrong = copy.deepcopy(sensor)
+        wrong["comparisons"][0]["interval"]["method"] = "paired_bootstrap"
+        variants.append(wrong)
+        for variant in variants:
+            with self.subTest(variant=variant), self.assertRaises(ValueError):
+                verify_typed_evidence(rehash(variant))
+
     def test_rehashed_invalid_family_unit_metric_and_lane(self):
         base = ref()
         variants = [dict(base, family="count"), dict(base, evaluation_unit="specimen_row"),
