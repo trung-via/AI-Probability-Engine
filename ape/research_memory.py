@@ -298,6 +298,12 @@ _TYPED_FAMILIES = {
     "count": (("count_nll", "event_brier"), ("calendar_day",)),
     "ordinal": (("normalized_rps", "multiclass_brier", "clipped_multiclass_nll"), ("specimen_row",)),
     "survival_horizon": (("horizon_brier", "ipcw_horizon_brier"), ("horizon_cell",)),
+    "nominal_multiclass": (("multiclass_brier", "clipped_multiclass_nll"), ("synthetic_world",)),
+    "target_label_audit": (("multiclass_brier", "clipped_multiclass_nll", "population_brier_risk",
+                            "selection_regret", "false_selection_count", "missed_benefit_count"),
+                           ("synthetic_world",)),
+    "binary_sensor_decision": (("brier", "binary_log_loss", "illustrative_paid_reject_cost"),
+                               ("sensor_row",)),
 }
 _TYPED_UNITS = {
     "station_day": ("date_group",),
@@ -312,6 +318,25 @@ _TYPED_INTERVALS = {
     "feature_group_bootstrap": "specimen_row",
     "synthetic_world_monte_carlo": "horizon_cell",
     "paired_bootstrap": "forecast_pair",
+}
+# Explicit profile-specific count relationships. Audit labels belong to a
+# separate nested audit sample, not the held cases, so never compare those
+# two denominators or sum them. Legacy unit chains remain unchanged.
+_TYPED_PROFILES = {
+    "nominal_multiclass": ("SYNTHETIC", ("synthetic_world", "held_case", "arm_evaluation"),
+                           (("synthetic_world", "held_case"), ("held_case", "arm_evaluation"))),
+    "target_label_audit": ("SYNTHETIC", ("synthetic_world", "held_case", "unique_audit_label"),
+                           (("synthetic_world", "held_case"), ("synthetic_world", "unique_audit_label"))),
+    "binary_sensor_decision": ("PUBLIC_RETROSPECTIVE",
+                               ("sensor_row", "clock_hour_group", "clock_date_group"),
+                               (("clock_date_group", "clock_hour_group"), ("clock_hour_group", "sensor_row"))),
+}
+# New intervals are metric-specific. In particular the clock-hour block
+# cost sensitivity can never be attached to Brier or binary log loss.
+_TYPED_PROFILE_INTERVALS = {
+    "nominal_multiclass": {"world_paired_brier_normal_ci": ("multiclass_brier",)},
+    "target_label_audit": {"world_paired_brier_normal_ci": ("multiclass_brier",)},
+    "binary_sensor_decision": {"clock_hour_1h_block_cost_bootstrap": ("illustrative_paid_reject_cost",)},
 }
 _TYPED_VERSION = "APE.TypedEvidenceReference.v1"
 
@@ -364,10 +389,17 @@ def seal_typed_evidence(payload):
                 or payload["failure_reason"] is not None
                 or type(unit) is not str or unit not in units):
             raise ValueError("inconsistent typed evaluation family, unit or lane")
-        extras = _TYPED_UNITS[unit]
-        fields(counts, " ".join((unit, *extras)))
+        if family in _TYPED_PROFILES:
+            required_lane, count_keys, ordered = _TYPED_PROFILES[family]
+            if lane != required_lane:
+                raise ValueError("inconsistent typed evaluation family, unit or lane")
+        else:
+            extras = _TYPED_UNITS[unit]
+            count_keys = (unit, *extras)
+            ordered = tuple(zip(extras, (unit, *extras)))
+        fields(counts, " ".join(count_keys))
         if (any(type(v) is not int or not 0 < v <= 10**15 for v in counts.values())
-                or any(counts[a] < counts[b] for a, b in zip((unit, *extras), extras))):
+                or any(counts[smaller] > counts[larger] for smaller, larger in ordered)):
             raise ValueError("invalid typed evaluation counts")
         if type(comparisons) is not list or not 1 <= len(comparisons) <= 64:
             raise ValueError("expected bounded typed comparison references")
@@ -387,7 +419,10 @@ def seal_typed_evidence(payload):
                 token(interval["method"])
                 token(interval["member_key"])
                 digest(interval["evidence_sha256"])
-                if _TYPED_INTERVALS.get(interval["method"]) != unit:
+                if family in _TYPED_PROFILES:
+                    if metric not in _TYPED_PROFILE_INTERVALS[family].get(interval["method"], ()):
+                        raise ValueError("interval method inconsistent with evaluation unit or metric")
+                elif _TYPED_INTERVALS.get(interval["method"]) != unit:
                     raise ValueError("interval method inconsistent with evaluation unit")
     else:
         raise ValueError("unknown typed evidence status")
