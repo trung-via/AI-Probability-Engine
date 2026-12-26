@@ -310,6 +310,19 @@ _TYPED_FAMILIES = {
                                       "diagnostic_coverage_80", "diagnostic_count_width_80",
                                       "diagnostic_signed_share_bias", "diagnostic_absolute_share_error"),
                                      ("calendar_day",)),
+    "joint_count_calendar": (("joint_count_nll", "marginal_total_count_nll", "conditional_component_count_nll",
+                              "marginal_total_interval_score_80", "conditional_component_interval_score_80",
+                              "diagnostic_marginal_total_coverage_80", "diagnostic_conditional_component_coverage_80"),
+                             ("calendar_day",)),
+    "joint_count_synthetic_world": (("joint_count_nll", "marginal_total_count_nll",
+                                     "conditional_component_count_nll"), ("synthetic_world",)),
+    "count_item_month": (("count_nll", "zero_event_brier"), ("item_series",)),
+    "count_synthetic_series": (("count_nll", "zero_event_brier"), ("synthetic_series",)),
+    "discrete_pit_diagnostic": (("diagnostic_sample_raw_pit_tv", "diagnostic_sample_randomized_pit_tv",
+                                 "diagnostic_sample_fractional_pit_tv", "diagnostic_exact_raw_pit_tv",
+                                 "diagnostic_exact_randomized_pit_tv", "diagnostic_group_exact_randomized_pit_tv",
+                                 "diagnostic_lag_observed_correlation", "diagnostic_lag_randomized_pit_correlation"),
+                                ("synthetic_world",)),
 }
 _TYPED_UNITS = {
     "station_day": ("date_group",),
@@ -336,6 +349,19 @@ _TYPED_PROFILES = {
     "binary_synthetic_world": ("SYNTHETIC", ("synthetic_world", "held_case", "arm_evaluation"),
                               (("synthetic_world", "held_case"), ("held_case", "arm_evaluation"))),
     "conditional_count_observed_N": ("PUBLIC_RETROSPECTIVE", ("calendar_day",), ()),
+    "joint_count_calendar": ("PUBLIC_RETROSPECTIVE", ("calendar_day", "train_calendar_day", "arm_evaluation"),
+                             (("calendar_day", "arm_evaluation"),)),
+    "joint_count_synthetic_world": ("SYNTHETIC", ("synthetic_world", "train_case", "held_case", "arm_evaluation"),
+                                    (("synthetic_world", "train_case"), ("synthetic_world", "held_case"),
+                                     ("held_case", "arm_evaluation"))),
+    "count_item_month": ("PUBLIC_RETROSPECTIVE", ("item_series", "shared_month", "held_cell"),
+                         (("item_series", "held_cell"), ("shared_month", "held_cell"))),
+    "count_synthetic_series": ("SYNTHETIC", ("synthetic_series", "regime_budget_cell", "held_cell"),
+                               (("regime_budget_cell", "synthetic_series"), ("synthetic_series", "held_cell"))),
+    # Counts belong to the simulated portion; exact population PIT uses no
+    # simulated denominator. These are diagnostic references, never scores.
+    "discrete_pit_diagnostic": ("SYNTHETIC", ("synthetic_world", "simulated_count"),
+                               (("synthetic_world", "simulated_count"),)),
     "binary_sensor_decision": ("PUBLIC_RETROSPECTIVE",
                                ("sensor_row", "clock_hour_group", "clock_date_group"),
                                (("clock_date_group", "clock_hour_group"), ("clock_hour_group", "sensor_row"))),
@@ -351,6 +377,16 @@ _TYPED_PROFILE_INTERVALS = {
     "conditional_count_observed_N": {"calendar_block_bootstrap": ("conditional_count_nll",
                                       "conditional_count_interval_score_80",
                                       "conditional_share_interval_score_80")},
+    "joint_count_calendar": {"calendar_block_bootstrap": ("joint_count_nll", "marginal_total_count_nll",
+                               "conditional_component_count_nll", "marginal_total_interval_score_80",
+                               "conditional_component_interval_score_80")},
+    "joint_count_synthetic_world": {"world_paired_joint_nll_normal_ci": ("joint_count_nll",),
+                                    "world_paired_marginal_nll_normal_ci": ("marginal_total_count_nll",),
+                                    "world_paired_conditional_nll_normal_ci": ("conditional_component_count_nll",)},
+    "count_item_month": {"item_series_cluster_bootstrap": ("count_nll", "zero_event_brier"),
+                         "synchronized_month_block_bootstrap": ("count_nll", "zero_event_brier")},
+    "count_synthetic_series": {"synthetic_series_paired_nll_bootstrap": ("count_nll",)},
+    "discrete_pit_diagnostic": {},
 }
 _TYPED_VERSION = "APE.TypedEvidenceReference.v1"
 
@@ -419,7 +455,8 @@ def seal_typed_evidence(payload):
             ordered = tuple(zip(extras, (unit, *extras)))
         fields(counts, " ".join(count_keys))
         if (any(type(v) is not int or not 0 < v <= 10**15 for v in counts.values())
-                or any(counts[smaller] > counts[larger] for smaller, larger in ordered)):
+                or any(counts[smaller] > counts[larger] for smaller, larger in ordered)
+                or (family == "count_item_month" and counts["held_cell"] > counts["item_series"] * counts["shared_month"])):
             raise ValueError("invalid typed evaluation counts")
         if type(comparisons) is not list or not 1 <= len(comparisons) <= 64:
             raise ValueError("expected bounded typed comparison references")

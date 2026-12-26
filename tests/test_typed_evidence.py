@@ -188,6 +188,70 @@ class TypedEvidenceTests(unittest.TestCase):
             with self.subTest(variant=variant), self.assertRaises(ValueError):
                 verify_typed_evidence(rehash(variant))
 
+    def test_joint_count_series_and_discrete_pit_profiles(self):
+        real_joint = ref("real_joint", "joint_count_calendar", "calendar_day",
+                         {"calendar_day": 366, "train_calendar_day": 365, "arm_evaluation": 1098},
+                         "joint_count_nll", "PUBLIC_RETROSPECTIVE", "calendar_block_bootstrap")
+        synth_joint = ref("synth_joint", "joint_count_synthetic_world", "synthetic_world",
+                          {"synthetic_world": 1200, "train_case": 288000,
+                           "held_case": 360000, "arm_evaluation": 1080000},
+                          "conditional_component_count_nll", "SYNTHETIC",
+                          "world_paired_conditional_nll_normal_ci")
+        item = ref("item_month", "count_item_month", "item_series",
+                   {"item_series": 2509, "shared_month": 12, "held_cell": 30108},
+                   "zero_event_brier", "PUBLIC_RETROSPECTIVE", "synchronized_month_block_bootstrap")
+        synthetic = ref("count_series", "count_synthetic_series", "synthetic_series",
+                        {"synthetic_series": 2240, "regime_budget_cell": 14, "held_cell": 215040},
+                        "count_nll", "SYNTHETIC", "synthetic_series_paired_nll_bootstrap")
+        pit = ref("pit", "discrete_pit_diagnostic", "synthetic_world",
+                  {"synthetic_world": 1600, "simulated_count": 409600},
+                  "diagnostic_exact_randomized_pit_tv", "SYNTHETIC", None)
+        for metric in ("diagnostic_sample_raw_pit_tv", "diagnostic_sample_randomized_pit_tv",
+                       "diagnostic_sample_fractional_pit_tv", "diagnostic_exact_raw_pit_tv",
+                       "diagnostic_group_exact_randomized_pit_tv",
+                       "diagnostic_lag_observed_correlation", "diagnostic_lag_randomized_pit_correlation"):
+            pit["comparisons"].append({"metric_id": metric, "candidate": "C", "comparator": "B", "interval": None})
+        rehash(pit)
+        rows = [real_joint, synth_joint, item, synthetic, pit]
+        self.assertTrue(all(verify_typed_evidence(r) == r for r in rows))
+        report = summarize_typed_evidence(rows)
+        self.assertEqual(report, summarize_typed_evidence(list(reversed(rows))))
+        md = render_typed_evidence(report)
+        for value in ("joint_count_nll", "conditional_component_count_nll",
+                      "shared_month=12", "zero_event_brier", "synthetic_series_paired_nll_bootstrap",
+                      "diagnostic_exact_randomized_pit_tv", "diagnostic_sample_fractional_pit_tv"):
+            self.assertIn(value, md)
+        self.assertNotIn("paired_count", report)
+
+        variants = [dict(real_joint, family="conditional_count_observed_N"),
+                    dict(real_joint, counts={"calendar_day": 366, "train_calendar_day": 365, "arm_evaluation": 365}),
+                    dict(synth_joint, cohort="PUBLIC_RETROSPECTIVE"),
+                    dict(synth_joint, counts={"synthetic_world": 3, "train_case": 2, "held_case": 4, "arm_evaluation": 8}),
+                    dict(synth_joint, counts={"synthetic_world": 3, "train_case": 6, "held_case": 2, "arm_evaluation": 8}),
+                    dict(item, family="count"), dict(item, cohort="SYNTHETIC"),
+                    dict(item, counts={"item_series": 2, "shared_month": 3, "held_cell": 7}),
+                    dict(item, counts={"item_series": 2, "shared_month": 3, "held_cell": 1}),
+                    dict(synthetic, counts={"synthetic_series": 2, "regime_budget_cell": 3, "held_cell": 8}),
+                    dict(pit, counts={"synthetic_world": 3, "simulated_count": 2}),
+                    dict(pit, cohort="PUBLIC_RETROSPECTIVE")]
+        for base, metric in ((real_joint, "joint_coverage"), (real_joint, "diagnostic_marginal_total_coverage_80"),
+                             (synth_joint, "joint_count_nll"), (synth_joint, "marginal_total_count_nll"),
+                             (item, "conditional_majority_event_brier"), (synthetic, "zero_event_brier"),
+                             (synthetic, "oracle_regret"), (pit, "count_nll"), (pit, "brier")):
+            wrong = copy.deepcopy(base)
+            wrong["comparisons"] = [wrong["comparisons"][0]]
+            wrong["comparisons"][0]["metric_id"] = metric
+            variants.append(wrong)
+        wrong = copy.deepcopy(pit)
+        wrong["comparisons"][0]["interval"] = real_joint["comparisons"][0]["interval"]
+        variants.append(wrong)
+        wrong = copy.deepcopy(item)
+        wrong["comparisons"][0]["interval"]["method"] = "calendar_block_bootstrap"
+        variants.append(wrong)
+        for variant in variants:
+            with self.subTest(variant=variant), self.assertRaises(ValueError):
+                verify_typed_evidence(rehash(variant))
+
     def test_rehashed_invalid_family_unit_metric_and_lane(self):
         base = ref()
         variants = [dict(base, family="count"), dict(base, evaluation_unit="specimen_row"),
