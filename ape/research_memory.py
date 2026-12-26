@@ -304,6 +304,12 @@ _TYPED_FAMILIES = {
                            ("synthetic_world",)),
     "binary_sensor_decision": (("brier", "binary_log_loss", "illustrative_paid_reject_cost"),
                                ("sensor_row",)),
+    "binary_synthetic_world": (("brier", "binary_log_loss"), ("synthetic_world",)),
+    "conditional_count_observed_N": (("conditional_count_nll", "conditional_majority_event_brier",
+                                      "conditional_count_interval_score_80", "conditional_share_interval_score_80",
+                                      "diagnostic_coverage_80", "diagnostic_count_width_80",
+                                      "diagnostic_signed_share_bias", "diagnostic_absolute_share_error"),
+                                     ("calendar_day",)),
 }
 _TYPED_UNITS = {
     "station_day": ("date_group",),
@@ -327,6 +333,9 @@ _TYPED_PROFILES = {
                            (("synthetic_world", "held_case"), ("held_case", "arm_evaluation"))),
     "target_label_audit": ("SYNTHETIC", ("synthetic_world", "held_case", "unique_audit_label"),
                            (("synthetic_world", "held_case"), ("synthetic_world", "unique_audit_label"))),
+    "binary_synthetic_world": ("SYNTHETIC", ("synthetic_world", "held_case", "arm_evaluation"),
+                              (("synthetic_world", "held_case"), ("held_case", "arm_evaluation"))),
+    "conditional_count_observed_N": ("PUBLIC_RETROSPECTIVE", ("calendar_day",), ()),
     "binary_sensor_decision": ("PUBLIC_RETROSPECTIVE",
                                ("sensor_row", "clock_hour_group", "clock_date_group"),
                                (("clock_date_group", "clock_hour_group"), ("clock_hour_group", "sensor_row"))),
@@ -337,6 +346,11 @@ _TYPED_PROFILE_INTERVALS = {
     "nominal_multiclass": {"world_paired_brier_normal_ci": ("multiclass_brier",)},
     "target_label_audit": {"world_paired_brier_normal_ci": ("multiclass_brier",)},
     "binary_sensor_decision": {"clock_hour_1h_block_cost_bootstrap": ("illustrative_paid_reject_cost",)},
+    "binary_synthetic_world": {"world_paired_binary_brier_normal_ci": ("brier",),
+                               "world_paired_binary_log_loss_normal_ci": ("binary_log_loss",)},
+    "conditional_count_observed_N": {"calendar_block_bootstrap": ("conditional_count_nll",
+                                      "conditional_count_interval_score_80",
+                                      "conditional_share_interval_score_80")},
 }
 _TYPED_VERSION = "APE.TypedEvidenceReference.v1"
 
@@ -391,6 +405,12 @@ def seal_typed_evidence(payload):
             raise ValueError("inconsistent typed evaluation family, unit or lane")
         if family in _TYPED_PROFILES:
             required_lane, count_keys, ordered = _TYPED_PROFILES[family]
+            # Optional distinct gold sensor calibration sample, never part of
+            # held cases or logical arm evaluations. Both exact key sets are
+            # supported; a non-gold experiment need not invent zero pairs.
+            if family == "binary_synthetic_world" and type(counts) is dict and "gold_calibration_pair" in counts:
+                count_keys += ("gold_calibration_pair",)
+                ordered += (("synthetic_world", "gold_calibration_pair"),)
             if lane != required_lane:
                 raise ValueError("inconsistent typed evaluation family, unit or lane")
         else:

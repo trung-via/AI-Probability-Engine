@@ -126,6 +126,68 @@ class TypedEvidenceTests(unittest.TestCase):
             with self.subTest(variant=variant), self.assertRaises(ValueError):
                 verify_typed_evidence(rehash(variant))
 
+    def test_binary_synthetic_world_and_observed_N_profiles(self):
+        binary = ref("binary_world", "binary_synthetic_world", "synthetic_world",
+                     {"synthetic_world": 1500, "held_case": 900000, "arm_evaluation": 1800000},
+                     "brier", "SYNTHETIC", "world_paired_binary_brier_normal_ci")
+        gold = ref("gold_world", "binary_synthetic_world", "synthetic_world",
+                   {"synthetic_world": 1440, "held_case": 576000, "arm_evaluation": 2880000,
+                    "gold_calibration_pair": 184320},
+                   "binary_log_loss", "SYNTHETIC", "world_paired_binary_log_loss_normal_ci")
+        more_gold = ref("more_gold", "binary_synthetic_world", "synthetic_world",
+                        {"synthetic_world": 2, "held_case": 4, "arm_evaluation": 8,
+                         "gold_calibration_pair": 12}, "brier", "SYNTHETIC", None)
+        count = ref("composition", "conditional_count_observed_N", "calendar_day",
+                    {"calendar_day": 366}, "conditional_count_nll",
+                    "PUBLIC_RETROSPECTIVE", "calendar_block_bootstrap")
+        for metric in ("conditional_majority_event_brier", "conditional_count_interval_score_80",
+                       "conditional_share_interval_score_80", "diagnostic_coverage_80",
+                       "diagnostic_count_width_80", "diagnostic_signed_share_bias",
+                       "diagnostic_absolute_share_error"):
+            count["comparisons"].append({"metric_id": metric, "candidate": "C", "comparator": "B",
+                                         "interval": None})
+        rehash(count)
+        rows = [binary, gold, more_gold, count]
+        self.assertTrue(all(verify_typed_evidence(r) == r for r in rows))
+        report = summarize_typed_evidence(rows)
+        self.assertEqual(report, summarize_typed_evidence(list(reversed(rows))))
+        md = render_typed_evidence(report)
+        for value in ("binary_synthetic_world", "gold_calibration_pair=184320",
+                      "conditional_count_observed_N", "conditional_majority_event_brier",
+                      "diagnostic_coverage_80", "diagnostic_count_width_80"):
+            self.assertIn(value, md)
+        self.assertNotIn("paired_count", report)
+
+        variants = [dict(binary, family="nominal_multiclass"), dict(binary, cohort="PUBLIC_RETROSPECTIVE"),
+                    dict(binary, counts={"synthetic_world": 3, "held_case": 2, "arm_evaluation": 8}),
+                    dict(binary, counts={"synthetic_world": 3, "held_case": 4, "arm_evaluation": 2}),
+                    dict(gold, counts={"synthetic_world": 3, "held_case": 4, "arm_evaluation": 8,
+                                       "gold_calibration_pair": 2}),
+                    dict(gold, counts={"synthetic_world": 3, "held_case": 4, "arm_evaluation": 8,
+                                       "gold_calibration_pair": True}),
+                    dict(gold, counts={"synthetic_world": 3, "held_case": 4, "arm_evaluation": 8,
+                                       "unique_audit_label": 12}),
+                    dict(count, cohort="SYNTHETIC"), dict(count, family="count"),
+                    dict(count, counts={"calendar_day": 366, "total_visits": 762801})]
+        for base, metric in ((binary, "weighted_source_proxy"), (binary, "effective_sample_size"),
+                             (binary, "multiclass_brier"), (binary, "binary_log_loss"),
+                             (gold, "brier"), (count, "conditional_majority_event_brier"),
+                             (count, "diagnostic_coverage_80"), (count, "diagnostic_count_width_80"),
+                             (count, "diagnostic_signed_share_bias"), (count, "count_nll")):
+            wrong = copy.deepcopy(base)
+            if base is count and metric != "count_nll":
+                # Replace the other rows to isolate the invalid interval-metric
+                # binding rather than fail on the duplicate comparison identity.
+                wrong["comparisons"] = [wrong["comparisons"][0]]
+            wrong["comparisons"][0]["metric_id"] = metric
+            variants.append(wrong)
+        wrong = copy.deepcopy(count)
+        wrong["comparisons"][0]["interval"]["method"] = "paired_bootstrap"
+        variants.append(wrong)
+        for variant in variants:
+            with self.subTest(variant=variant), self.assertRaises(ValueError):
+                verify_typed_evidence(rehash(variant))
+
     def test_rehashed_invalid_family_unit_metric_and_lane(self):
         base = ref()
         variants = [dict(base, family="count"), dict(base, evaluation_unit="specimen_row"),
