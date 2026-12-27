@@ -85,9 +85,17 @@ def assess_shadow(value, *, expected_sha256, as_of, observations):
     labels = [{'target_id':r['target_id'], 'label':latest.get(r['target_id'],{}).get('label')} for r in m['targets']]
     outcome_source = fingerprint({'mode':MODE,'as_of':now_text,'admitted':admitted})
     rec = reconcile_manifest(m, {'reconciled_at':now_text,'source_sha256':outcome_source,'targets':labels})
+    # Keep the incumbent score calculation, but never export its native pilot
+    # receipt: a detached receipt would be admitted to the actual M12 dashboard.
+    native = rec['receipt']
+    projection = {'mode':MODE, 'native_reconciliation_sha256':rec['reconciliation_sha256'],
+                  'native_receipt_sha256':native['receipt_sha256'],
+                  'resolved_count':rec['resolved_count'], 'unknown_count':rec['unknown_count'],
+                  'paired_count':native['paired_count'], 'adverse_count':native['adverse_count'],
+                  'scores':native['scores'], 'paired_bootstrap_ci':native['paired_bootstrap_ci']}
     body = {'mode':MODE,'shadow_sha256':expected_sha256,'as_of':now_text,
             'state':'RECONCILED_FIXTURE','resolved_count':rec['resolved_count'],
-            'unknown_count':rec['unknown_count'],'admitted':admitted,'reconciliation':rec}
+            'unknown_count':rec['unknown_count'],'admitted':admitted,'reconciliation':projection}
     return {**body,'assessment_sha256':fingerprint(body)}
 
 
@@ -108,3 +116,4 @@ def compare_shadows(v2,v3,*,v2_sha256,v3_sha256,as_of,observations):
         raise ValueError('incompatible assessment cohorts')
     body={'mode':MODE,'v2':ra,'v3':rb,'disposition':'OFFLINE_FIXTURE_ONLY_NO_PROMOTION'}
     return {**body,'comparison_sha256':fingerprint(body)}
+

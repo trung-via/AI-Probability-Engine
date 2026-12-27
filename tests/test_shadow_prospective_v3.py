@@ -43,9 +43,15 @@ class ShadowTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.assess(now='2027-01-01T00:00:00Z')
         with self.assertRaises(ValueError):self.assess([dict(self.rows[0],available_at='2027-01-02T23:59:59Z')])
         with self.assertRaises(ValueError):self.assess([dict(self.rows[0],target_id='unknown')])
+    def test_shadow_projection_is_not_native_dashboard_receipt(self):
+        from ape.dashboard import summarize_receipts
+        r=self.assess(); p=r['reconciliation'];self.assertEqual(p['mode'],MODE)
+        self.assertNotIn('receipt',p);self.assertNotIn('disposition',p)
+        self.assertEqual(len(p['native_receipt_sha256']),64)
+        with self.assertRaises(ValueError):summarize_receipts([p])
     def test_matched_compared_separate_models(self):
         r=self.compare();self.assertEqual(r['v2']['resolved_count'],2);self.assertEqual(r['v3']['resolved_count'],2)
-        self.assertNotEqual(r['v2']['reconciliation']['receipt']['scores']['candidate'],r['v3']['reconciliation']['receipt']['scores']['candidate'])
+        self.assertNotEqual(r['v2']['reconciliation']['scores']['candidate'],r['v3']['reconciliation']['scores']['candidate'])
         self.assertEqual(r,self.compare())
         p=payload();p['targets'][0]['baseline']=.2;p['model_sha256']='9'*64
         c=freeze_shadow('V3',seal_forecast_manifest(p),simulated_observed_at='2027-01-01T01:01:00Z')
@@ -54,3 +60,4 @@ class ShadowTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.compare(c)
 
 if __name__=='__main__': unittest.main()
+
