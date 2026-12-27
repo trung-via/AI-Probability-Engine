@@ -1,0 +1,26 @@
+# P156–159 / P173–174: offline source registry and transparent routing
+
+Additive research capability only; no incumbent scorer, candidate, default, V3 CLI, protocol, prospective commitment, schedule, or formal gate change. No network, automatic recovery, independently verified rights/time or learned meta-model.
+
+## Registry / recovery
+ape.source_registry_v1.seal_source(record) takes exact fields:
+- semantics: source_family, dataset_id, cohort_id, target_definition, units, timezone, revision_policy, availability_basis, frequency, transformation_id. These explicit declared semantic identities are not inferred from names.
+- source_url (credential-free HTTPS), license, snapshot_sha256, snapshot_bytes, format, adapter, published_at (UTC or null), availability_verification (DOCUMENTED_AS_PUBLISHED, RETROSPECTIVE_PROXY, UNKNOWN), availability_evidence_ref or null, retention (ALLOWED, UNKNOWN, PROHIBITED). Declared as-published availability requires a reference, not authenticated by registry. Unknown rights cannot assert permitted retention.
+- Distinct record_sha256 and semantic_sha256 (includes availability level). verify_snapshot checks actual raw bytes and size/digest, not source authenticity. registry deduplicates exact records, groups semantic matches, flags same bytes with conflicting semantics; never asserts independent cohorts.
+
+classify_recovery(before, after, transport, before_raw=..., after_raw=...) checks bounded observed status chain, redirect continuity, terminal success and no continuation after access denial. No network. Actual identical readback plus declared same semantic/format/adapter, unchanged schema and permitted retention yields only EXACT_BYTES_DECLARED_SEMANTICS_MATCH. Changed schema meaning is separate study; normalization or differing raw bytes requires independent canonical adapter comparison. No equivalence from names, URL, self-reported meaning or row count. Reported receipt classification is not transport authentication.
+
+## Train-only route
+ape.routing_profile_v1.route(payload,target_id,source_record) accepts native V3 payload with exact provenance matching sealed record. route_all handles scheduled roster. Existing origin folds and _admit enforce strict train cutoff (development_start); only same series/definition/horizon/shape, purged overlap and available labels enter. Held/future revision labels are not read; full snapshot hash is excluded from decision. Valid future perturbation cannot modify an earlier decision. Hash is not independently evidenced time. Missing and unreleased remain indistinguishable, not zero. Source with unknown release basis cannot be treated as known-admissible.
+
+Profile: train requested/admitted/excluded, scalar distribution and normalized half-shift, class counts, binary rarity and count-zero rate, component summaries, exact lag pairs/phase matches, release delay. Lag/adjacent difference is descriptive, not validated seasonality. Compatibility reasons include kind/domain/seasonal availability and basic train conditions, not successful fit. Development-selected model excluded from train-only routing.
+
+Frozen transparent P159 comparator (not tuned/learned): if no empirical fit possible abstain; train <8 empirical. If >=3 exact seasonal lag pairs and normalized lag/adjacent absolute difference ratio <=.75: eligible seasonal naive quantile then phase empirical. Otherwise if absolute half-shift normalized by max magnitude >=.25: exponential smoothing then recent. Next declared fixed trials beta-binomial; declared fixed composition Dirichlet-multinomial; bounded count high zero >=.5 hurdle only if positive history, else compatible NB/Poisson/mixture. Otherwise empirical. Binary rare descriptor min(p,1-p)<=.1 is not learned trigger. Existing V3 options; no estimated loss or uncertainty emitted as if trained.
+
+evaluate_routing(payload,source_record,fixed_candidate) freezes route decisions before native run, then joins baseline, selected and fixed loss on exact common roster. compare_routing(decisions,existing_report,source_record,fixed_candidate) avoids replay: verifies report/protocol digest, exact native issued train fingerprint and recomputes profile/compatibility/selection from native admitted rows; no authenticity claim from re-sealable report. Retain raw and prior decision separately. No pooling heterogeneous shapes/horizons/series; groups report requested, common paired, unknown, actual state, average paired deltas and adverse counts. Fixed comparator recent declared before target source outcomes. Benchmark still executes declared models, not production efficient selector. Meta-learning and external-domain scientific edge unestablished.
+
+## Reproduce
+- python -m unittest discover -s tests -p test_source_registry_v1.py -v
+- python -m unittest discover -s tests -p test_routing_profile_v1.py -v
+
+Tests include future unreadable outcome sentinel, future snapshot change, changed admitted train, exact release boundary, unknown versus zero, declared shape and source mismatch, native loss/common coverage, re-sealed forged profile/choice, exact bytes and duplicate/conflicting semantics, temporary errors/redirects, schema mutation, retention and denial. Source transfers are separately pinned in private research evidence; no data checked into repository.
