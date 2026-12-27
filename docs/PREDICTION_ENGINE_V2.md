@@ -115,7 +115,10 @@ P92 historical feature workflow remains separate. The new V2 command does
 not replace it. V2 is a bounded comparison consumer, not an autonomous
 selection/deployment service.
 
-Pair table reports only matched known outcomes with finite scores; explicit
+Each issued target must contain the full declared candidate roster and
+one baseline, even if some arms abstain, fall back or the outcome is unknown.
+The pair table contains one row for each declared candidate and issued target,
+with scores only for matched known outcomes with finite scores; explicit
 unavailable score, abstention, fallback and unknown counts. The reporting
 groups are representation, target definition, series, horizon and metric;
 same-cohort candidate means and adverse counts use the intersection where

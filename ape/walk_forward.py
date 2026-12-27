@@ -36,11 +36,16 @@ def config(value):
     c["recent_sizes"] = [integer(v, 1, MAX_TARGETS) for v in c["recent_sizes"]]
     if len(set(c["recent_sizes"])) != len(c["recent_sizes"]):
         raise ValueError("duplicate development candidate size")
-    if type(c["candidates"]) is not list or not 1 <= len(c["candidates"]) <= len(CANDIDATES):
-        raise ValueError("nonempty supported candidate list required")
-    if any(type(x) is not str or x not in CANDIDATES for x in c["candidates"]) or len(set(c["candidates"])) != len(c["candidates"]):
-        raise ValueError("duplicate or unknown candidate ID")
+    c["candidates"] = _candidate_roster(c["candidates"])
     return c
+
+
+def _candidate_roster(candidates):
+    if type(candidates) is not list or not 1 <= len(candidates) <= len(CANDIDATES):
+        raise ValueError("nonempty supported candidate list required")
+    if any(type(x) is not str or x not in CANDIDATES for x in candidates) or len(set(candidates)) != len(candidates):
+        raise ValueError("duplicate or unknown candidate ID")
+    return list(candidates)
 
 
 def _key(t):
@@ -313,13 +318,16 @@ def _verify_model(wrapper, p, source):
         raise ValueError("fitted model has no admitted training labels")
 
 
-def reconcile_issued(issuances, revisions, *, reconciled_at, verify_fit_catalog=True):
+def reconcile_issued(issuances, revisions, *, reconciled_at, verify_fit_catalog=True, declared_candidates=None):
     """Reconcile without fitting. Default checks admitted rows against the
     supplied revision catalog at their actual fit boundaries. Detached
     report verification has only paired outcomes, not that catalog, and
     explicitly opts out of catalog checks; structural checks still apply.
+    A declared roster binds the complete per-target comparison, including
+    fallback, abstention and unknown outcomes.
     """
     cutoff = _utc(reconciled_at)
+    roster = None if declared_candidates is None else {BASELINE, *_candidate_roster(declared_candidates)}
     unique, targets_seen, logical_seen, pairs = {}, set(), set(), []
     registered_ids, registered_logical = {}, {}
     for issuance in issuances:
@@ -353,6 +361,8 @@ def reconcile_issued(issuances, revisions, *, reconciled_at, verify_fit_catalog=
             _verify_model(wrapper,p,issuance["source"])
             forecasts[p["candidate_id"]] = p
             wrappers[p["candidate_id"]] = wrapper
+        if roster is not None and set(forecasts) != roster:
+            raise ValueError("incomplete or unexpected declared candidate roster")
         if BASELINE not in forecasts:
             raise ValueError("baseline prediction missing")
         base = forecasts[BASELINE]
@@ -450,7 +460,8 @@ def run(payload):
     provenance={k:identifier(v) for k,v in provenance.items()}
     ts, revisions=dataset(payload["targets"],payload["observations"])
     protocol, issuances=issue_forecasts(ts,revisions,c,provenance)
-    pairs=reconcile_issued(issuances,revisions,reconciled_at=payload["reconciled_at"])
+    pairs=reconcile_issued(issuances,revisions,reconciled_at=payload["reconciled_at"],
+                           declared_candidates=c["candidates"])
     body={"version":VERSION,"evidence_lane":"HISTORICAL_ONLY","formal_gate_advanced":False,
           "protocol":protocol,"protocol_sha256":fingerprint(protocol),
           "snapshot_sha256":fingerprint({"targets":ts,"observations":[r for ident in sorted(revisions) for r in revisions[ident]]}),

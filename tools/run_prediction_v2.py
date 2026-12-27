@@ -50,7 +50,8 @@ def verify_report(report):
         if issuance["source"]["provenance"] != report["protocol"]["provenance"]:
             raise ValueError("source provenance mismatch")
     pairs = reconcile_issued(report["issuances"],rmap,reconciled_at=report["reconciled_at"],
-                             verify_fit_catalog=False)
+                             verify_fit_catalog=False,
+                             declared_candidates=report["protocol"]["config"]["candidates"])
     if pairs != report["paired_rows"] or summarize_pairs(pairs,report["protocol"]["config"]["candidates"]) != report["comparison_groups"]:
         raise ValueError("historical V2 pair/summary mismatch")
     ids = {i["source"]["target"]["target_id"] for i in report["issuances"]}

@@ -257,6 +257,32 @@ class WalkForwardTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"revision catalog"):
             reconcile_issued([a],amended,reconciled_at=x["reconciled_at"])
 
+    def test_mutated_candidate_roster_cannot_hide_issued_cases(self):
+        from tools.run_prediction_v2 import verify_report
+        x=fixture();r=run(x);_,revs=dataset(x["targets"],x["observations"])
+        roster=x["config"]["candidates"]
+        self.assertEqual(verify_report(r),r["run_sha256"])
+        self.assertEqual(len(reconcile_issued(r["issuances"],revs,reconciled_at=x["reconciled_at"],
+                                             declared_candidates=roster)),56*len(roster))
+        for drop_all in (True,False):
+            forged=copy.deepcopy(r)
+            issue=forged["issuances"][0];tid=issue["source"]["target"]["target_id"]
+            dropped={w["prediction"]["candidate_id"] for w in issue["forecasts"][1:]} if drop_all else {roster[0]}
+            issue["forecasts"]=[w for w in issue["forecasts"] if w["prediction"]["candidate_id"] not in dropped]
+            with_hash(issue,"issuance_sha256")
+            forged["paired_rows"]=[row for row in forged["paired_rows"] if row["target_id"]!=tid or row["candidate_id"] not in dropped]
+            if drop_all:
+                forged["comparison_groups"]=summarize_pairs(forged["paired_rows"],roster)
+            with_hash(forged,"run_sha256")
+            self.assertEqual(forged["issued_target_count"],56)
+            with self.assertRaisesRegex(ValueError,"declared candidate roster"):
+                verify_report(forged)
+            with self.assertRaisesRegex(ValueError,"declared candidate roster"):
+                reconcile_issued([issue],revs,reconciled_at=x["reconciled_at"],declared_candidates=roster)
+        missing=copy.deepcopy(r);missing["paired_rows"].pop(0);with_hash(missing,"run_sha256")
+        with self.assertRaises(ValueError):
+            verify_report(missing)
+
     def test_different_coverage_not_used_for_common_candidate_comparison(self):
         report=run(fixture())
         rows=[copy.deepcopy(x) for x in report["paired_rows"] if x["series_id"]=="binary_constant"]
