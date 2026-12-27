@@ -20,8 +20,10 @@ from .validation import _utc
 from .routing_profile_v1 import _verify_native_report
 from .model_registry import BASELINE
 from .research_memory import verify_research_memory
+from . import research_benchmark_jobs_v1 as tech
 
 VERSION="APE.ResearchSupervisor.v2"
+AMEND_VERSION="APE.ResearchSupervisor.v2.amendable.v1"
 JOBS=("G1_BENCHMARK","G2_HYPOTHESIS","G3_BENCHMARK","MEMORY")
 MAX_FITS=20000
 MAX_SECONDS=600
@@ -73,11 +75,15 @@ def _check_coverage(payload,t):
             r["label"] is not None and (r["available_at"] is None or _date(r["available_at"])!=_date(target["target_end"])+timedelta(seconds=t["availability_lag_seconds"]))):
             raise ValueError("revision availability differs from declared convention")
 
-def prepare(payload,source,memory,*,transfer,budget,job_seconds):
+def prepare(payload,source,memory,*,transfer,budget,job_seconds,allow_transform_amendment=False):
+    if type(allow_transform_amendment) is not bool:raise ValueError("bool amendment policy required")
     _binding(payload,source);c,ts,cap,shapes=_shape(payload)
     if len(c["candidates"])<2:raise ValueError("G1 needs competing candidates")
     verify_research_memory(memory)
-    _fields(transfer,"source_url definition shapes series_id expected_semantics origin_start target_end target_count origin_step_seconds target_start_offset_seconds target_width_seconds availability_lag_seconds revision_id preregistration_ref minimum_pairs min_improvement")
+    _fields(transfer,"source_url definition shapes series_id expected_semantics origin_start target_end target_count origin_step_seconds target_start_offset_seconds target_width_seconds availability_lag_seconds revision_id preregistration_ref minimum_pairs min_improvement"+(" expected_source_license expected_availability_verification" if allow_transform_amendment else ""))
+    if allow_transform_amendment:
+        _text(transfer["expected_source_license"]);_digest(transfer["expected_semantics"]["transformation_id"])
+        if transfer["expected_availability_verification"] not in ("RETROSPECTIVE_PROXY","DOCUMENTED_AS_PUBLISHED"):raise ValueError("amendable source requires explicit availability convention")
     for key in ("source_url","definition","series_id","preregistration_ref"):_text(transfer[key])
     _int(transfer["target_count"],1,MAX_TARGETS)
     _int(transfer["origin_step_seconds"],1,366*86400)
@@ -101,17 +107,31 @@ def prepare(payload,source,memory,*,transfer,budget,job_seconds):
     _int(budget["jobs"],1,10);_int(budget["fits"],1,MAX_FITS);_int(budget["seconds"],1,MAX_SECONDS)
     _fields(job_seconds," ".join(JOBS))
     for v in job_seconds.values():_int(v,1,MAX_SECONDS)
-    body={"version":VERSION,"payload":payload,"source":source,"memory":memory,"transfer":transfer,
+    body={"version":AMEND_VERSION if allow_transform_amendment else VERSION,"payload":payload,"source":source,"memory":memory,"transfer":transfer,
           "budget":budget,"job_seconds":job_seconds,"code_sha256":code_fingerprint(),"fit_reservation":cap,
           "evidence_lane":"HISTORICAL_DEVELOPMENT_AND_TRANSFER_ONLY","formal_gate_advanced":False}
     if len(canonical_json(body).encode())>MAX_PLAN_BYTES:raise ValueError("plan too large")
     return {**parse_json(canonical_json(body)),"batch_sha256":fingerprint(body)}
 
-def initialize(path,payload,source,memory,*,transfer,budget,job_seconds,raw_path):
+def initialize(path,payload,source,memory,*,transfer,budget,job_seconds,raw_path,allow_transform_amendment=False):
     if _hash_bytes(raw_path)!=(source["raw_sha256"],source["raw_size"]):raise ValueError("A raw differs")
-    p=prepare(payload,source,memory,transfer=transfer,budget=budget,job_seconds=job_seconds)
+    p=prepare(payload,source,memory,transfer=transfer,budget=budget,job_seconds=job_seconds,allow_transform_amendment=allow_transform_amendment)
     path=Path(path).absolute()
     fd=os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600);os.close(fd)
+    with closing(_connect_existing(path)) as conn,conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("CREATE TABLE loop_manifest (id INTEGER PRIMARY KEY, payload TEXT NOT NULL, digest TEXT NOT NULL)")
+        conn.execute("CREATE TABLE loop_events (seq INTEGER PRIMARY KEY, payload TEXT NOT NULL, digest TEXT NOT NULL)")
+        conn.execute("INSERT INTO loop_manifest VALUES (1,?,?)",(canonical_json(p),p["batch_sha256"]))
+    return read_checkpoint(path)
+
+def initialize_technical(path,items,budget,*,raw_paths):
+    """Fresh technical batch, same ledger schema and one lease, never old migration."""
+    p=tech.prepare_jobs(items,budget)
+    if set(raw_paths)!={x["name"] for x in items}:raise ValueError("raw input mapping mismatch")
+    for x in items:
+        if _hash_bytes(raw_paths[x["name"]])!=(x["source"]["raw_sha256"],x["source"]["raw_size"]):raise ValueError("technical raw differs")
+    path=Path(path).absolute();fd=os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600);os.close(fd)
     with closing(_connect_existing(path)) as conn,conn:
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("CREATE TABLE loop_manifest (id INTEGER PRIMARY KEY, payload TEXT NOT NULL, digest TEXT NOT NULL)")
@@ -175,14 +195,48 @@ def _hypothesis(p,report):
             "minimum_pairs":p["transfer"]["minimum_pairs"],"min_improvement":p["transfer"]["min_improvement"],
             "decision":"WAIT_DATA" if winner else "REJECTED_NO_DEVELOPMENT_GAIN"}
 
+def _amendment(p,s,value):
+    if p["version"]!=AMEND_VERSION or s["active"] or s["transfer"] or s.get("amendment") or _status(s)!="WAIT_DATA":
+        raise ValueError("only fresh amendable manifest before transfer attachment")
+    _fields(value,"original_raw_sha256 old_transform_id new_transform_id corrected_source_sha256 corrected_payload_sha256 freeze_checkpoint_sha256 hypothesis_sha256 equivalence_witness_sha256 equivalence_witness_ref amendment_ref")
+    for k in ("original_raw_sha256","old_transform_id","new_transform_id","corrected_source_sha256","corrected_payload_sha256",
+              "freeze_checkpoint_sha256","hypothesis_sha256","equivalence_witness_sha256"):_digest(value[k])
+    for k in ("equivalence_witness_ref","amendment_ref"):
+        _text(value[k])
+        if not value[k].startswith("https://github.com/") or "#issuecomment-" not in value[k]:raise ValueError("explicit external amendment/witness receipts required")
+    h=s["receipts"]["G2_HYPOTHESIS"]["result"]
+    if (value["old_transform_id"]!=p["transfer"]["expected_semantics"]["transformation_id"] or value["new_transform_id"]==value["old_transform_id"]
+        or value["hypothesis_sha256"]!=fingerprint(h) or value["freeze_checkpoint_sha256"]!=_checkpoint(p,s)["checkpoint_sha256"]):
+        raise ValueError("amendment must bind exact frozen transfer and transform-only change")
+    return value
+
+def amend_transfer(path,amendment,*,expected_checkpoint_sha256):
+    """Record caller-provided independent equivalence witness; not proof of equivalence.
+
+    No old-ledger migration, no raw acquisition, no source or score invocation.
+    The exact original raw, corrected payload/source and hypothesis are pinned.
+    """
+    with closing(_connect_existing(path)) as conn,conn:
+        conn.execute("BEGIN IMMEDIATE");p,s=_state(conn);_pin(p,s,expected_checkpoint_sha256)
+        x=_amendment(p,s,amendment);_append(conn,p,s,p["batch_sha256"],"AMEND_TRANSFER",x)
+    return read_checkpoint(path)
+
 def _transfer(p,s,payload,source,freeze_ref,freeze_checkpoint_sha256,freeze_hypothesis_sha256):
     _text(freeze_ref);_digest(freeze_checkpoint_sha256);_digest(freeze_hypothesis_sha256)
     if not freeze_ref.startswith("https://github.com/") or "#issuecomment-" not in freeze_ref:raise ValueError("explicit external freeze receipt reference required")
-    if freeze_checkpoint_sha256!=_checkpoint(p,s)["checkpoint_sha256"]:raise ValueError("frozen G2 checkpoint differs")
+    amend=s.get("amendment")
+    expected_freeze=amend["freeze_checkpoint_sha256"] if amend else _checkpoint(p,s)["checkpoint_sha256"]
+    if freeze_checkpoint_sha256!=expected_freeze:raise ValueError("frozen G2 checkpoint differs")
+    semantics=p["transfer"]["expected_semantics"]
+    if p["version"]==AMEND_VERSION and (source["license"]!=p["transfer"]["expected_source_license"] or source["registry_record"]["availability_verification"]!=p["transfer"]["expected_availability_verification"]):raise ValueError("amendable source rights/availability drift")
+    if amend:
+        semantics={**semantics,"transformation_id":amend["new_transform_id"]}
+        if (source["raw_sha256"]!=amend["original_raw_sha256"] or fingerprint(source)!=amend["corrected_source_sha256"]
+            or fingerprint(payload)!=amend["corrected_payload_sha256"]):raise ValueError("amended source or payload pin differs")
     _binding(payload,source);c,ts,cap,shapes=_shape(payload)
     h=s["receipts"]["G2_HYPOTHESIS"]["result"]
     _check_coverage(payload,p["transfer"])
-    if (freeze_hypothesis_sha256!=fingerprint(h) or source["registry_record"]["semantics"]!=p["transfer"]["expected_semantics"]
+    if (freeze_hypothesis_sha256!=fingerprint(h) or source["registry_record"]["semantics"]!=semantics
         or len(ts)!=p["transfer"]["target_count"] or any(t["series_id"]!=p["transfer"]["series_id"] for t in ts)
         or any(datetime.fromisoformat(t["origin"].replace("Z","+00:00"))!=datetime.fromisoformat(_utc(p["transfer"]["origin_start"]).replace("Z","+00:00"))+timedelta(seconds=j*p["transfer"]["origin_step_seconds"]) for j,t in enumerate(ts))
         or min(t["origin"] for t in ts)!=_utc(p["transfer"]["origin_start"]) or max(t["target_end"] for t in ts)!=_utc(p["transfer"]["target_end"])
@@ -226,16 +280,21 @@ def _state(conn):
     _schema_check(conn)
     m=conn.execute("SELECT id,payload,digest FROM loop_manifest").fetchall()
     if len(m)!=1 or m[0][0]!=1:raise ValueError("invalid manifest")
-    p=parse_json(m[0][1]);expected=prepare(p["payload"],p["source"],p["memory"],transfer=p["transfer"],budget=p["budget"],job_seconds=p["job_seconds"])
+    p=parse_json(m[0][1]);is_tech=p["version"]==tech.VERSION
+    expected=tech.prepare_jobs(p["items"],p["budget"]) if is_tech else prepare(p["payload"],p["source"],p["memory"],transfer=p["transfer"],budget=p["budget"],job_seconds=p["job_seconds"],allow_transform_amendment=p["version"]==AMEND_VERSION)
     if p!=expected or m[0][2]!=p["batch_sha256"]:raise ValueError("changed manifest/code")
     s={"last":p["batch_sha256"],"event_count":0,"receipts":{},"active":None,"paused":False,"terminal":None,
        "transfer":None,"jobs":0,"fits":0,"seconds":0,"actual_fits":0,"elapsed_ms":0}
+    if is_tech:s=tech.state(p)
+    elif p["version"]==AMEND_VERSION:s["amendment"]=None
     for seq,raw,digest in conn.execute("SELECT seq,payload,digest FROM loop_events ORDER BY seq"):
         e=parse_json(raw);_fields(e,"seq batch_sha256 hypothesis_id kind data previous_sha256")
         if seq!=s["event_count"]+1 or e["seq"]!=seq or e["batch_sha256"]!=p["batch_sha256"] or e["previous_sha256"]!=s["last"] or fingerprint(e)!=digest:raise ValueError("event chain mismatch")
+        if is_tech:
+            tech.apply_event(p,s,e);s["last"]=digest;s["event_count"]=seq;continue
         k=e["kind"];d=e["data"]
         if s["terminal"]:raise ValueError("terminal mutation")
-        if k in ("ATTACH","PAUSE","RESUME") and e["hypothesis_id"]!=p["batch_sha256"]:raise ValueError("control identity")
+        if k in ("ATTACH","AMEND_TRANSFER","PAUSE","RESUME") and e["hypothesis_id"]!=p["batch_sha256"]:raise ValueError("control identity")
         if k=="UNKNOWN" and (not s["active"] or e["hypothesis_id"]!=s["active"]["job"]["job_id"]):raise ValueError("unknown identity")
         if k=="START":
             nxt=_next(s)
@@ -258,6 +317,9 @@ def _state(conn):
             s["receipts"][kind]=d;s["active"]=None;s["elapsed_ms"]+=d["elapsed_ms"]
             if kind=="G2_HYPOTHESIS" and not r["candidate"]:s["terminal"]="REJECTED"
             if kind=="MEMORY":s["terminal"]="COMPLETE"
+        elif k=="AMEND_TRANSFER":
+            if d!=_amendment(p,s,d):raise ValueError("bad amendment")
+            s["amendment"]=d
         elif k=="ATTACH":
             if _status(s)!="WAIT_DATA" or s["active"] or s["transfer"]:raise ValueError("not waiting for B")
             if d!=_transfer(p,s,d["payload"],d["source"],d["freeze_ref"],d["freeze_checkpoint_sha256"],d["hypothesis_sha256"]):raise ValueError("B mismatch")
@@ -283,12 +345,14 @@ def _budget(p,s,j):
     b=p["budget"];return s["jobs"]+1<=b["jobs"] and s["fits"]+j["fits"]<=b["fits"] and s["seconds"]+j["seconds"]<=b["seconds"]
 
 def _checkpoint(p,s):
-    body={"version":VERSION,"batch_sha256":p["batch_sha256"],"status":_status(s),"event_count":s["event_count"],"last_event":s["last"],
+    if p["version"]==tech.VERSION:return tech.checkpoint(p,s)
+    body={"version":p["version"],"batch_sha256":p["batch_sha256"],"status":_status(s),"event_count":s["event_count"],"last_event":s["last"],
           "reserved_jobs":s["jobs"],"reserved_fits":s["fits"],"reserved_seconds":s["seconds"],"actual_fits_completed":s["actual_fits"],
           "elapsed_ms_completed":s["elapsed_ms"],"active_job":s["active"],"next_job":_next(s),
           "receipts":{k:r["receipt_id"] for k,r in s["receipts"].items()},
           "hypothesis":s["receipts"].get("G2_HYPOTHESIS",{}).get("result"),
           "transfer_attached":s["transfer"] is not None,"formal_gate_advanced":False}
+    if p["version"]==AMEND_VERSION:body["transfer_amendment"]=s["amendment"]
     return {**body,"checkpoint_sha256":fingerprint(body)}
 
 def _pin(p,s,expected):
@@ -300,18 +364,18 @@ def read_receipts(path):
     with closing(_connect_existing(path)) as conn,conn:
         conn.execute("BEGIN");return _state(conn)[1]["receipts"]
 
-def attach_transfer(path,payload,source,*,raw_path,freeze_ref,freeze_hypothesis_sha256,expected_checkpoint_sha256):
+def attach_transfer(path,payload,source,*,raw_path,freeze_ref,freeze_hypothesis_sha256,expected_checkpoint_sha256,freeze_checkpoint_sha256=None):
     if _hash_bytes(raw_path)!=(source["raw_sha256"],source["raw_size"]):raise ValueError("B raw differs")
     with closing(_connect_existing(path)) as conn,conn:
         conn.execute("BEGIN IMMEDIATE");p,s=_state(conn);_pin(p,s,expected_checkpoint_sha256)
-        if _status(s)!="WAIT_DATA":raise ValueError("not waiting")
-        data=_transfer(p,s,payload,source,freeze_ref,expected_checkpoint_sha256,freeze_hypothesis_sha256);_append(conn,p,s,p["batch_sha256"],"ATTACH",data)
+        if p["version"]==tech.VERSION or _status(s)!="WAIT_DATA":raise ValueError("not waiting")
+        data=_transfer(p,s,payload,source,freeze_ref,freeze_checkpoint_sha256 or expected_checkpoint_sha256,freeze_hypothesis_sha256);_append(conn,p,s,p["batch_sha256"],"ATTACH",data)
     return read_checkpoint(path)
 
 def pause(path,*,expected_checkpoint_sha256):
     with closing(_connect_existing(path)) as conn,conn:
         conn.execute("BEGIN IMMEDIATE");p,s=_state(conn);_pin(p,s,expected_checkpoint_sha256)
-        if s["terminal"] or s["paused"]:return _checkpoint(p,s)
+        if s["terminal"] or s["paused"] or (p["version"]==tech.VERSION and tech.status(p,s) in ("COMPLETE","EXHAUSTED","PARTIAL")):return _checkpoint(p,s)
         _append(conn,p,s,p["batch_sha256"],"PAUSE",{})
     return read_checkpoint(path)
 def resume(path,*,expected_checkpoint_sha256):
@@ -324,24 +388,36 @@ def resume(path,*,expected_checkpoint_sha256):
         elif s["paused"]:_append(conn,p,s,p["batch_sha256"],"RESUME",{})
     return read_checkpoint(path)
 
-def run_next(path,*,expected_checkpoint_sha256):
+def run_next(path,*,expected_checkpoint_sha256,resource_observation=None):
     with closing(_connect_existing(path)) as conn,conn:
         conn.execute("BEGIN IMMEDIATE");p,s=_state(conn);_pin(p,s,expected_checkpoint_sha256)
-        nxt=_next(s)
-        if nxt is None:return _checkpoint(p,s)
-        job=_job(p,s,nxt)
+        is_tech=p["version"]==tech.VERSION
+        if is_tech:
+            job=tech.next_ready(p,s)
+            if job is None:return _checkpoint(p,s)
+            if resource_observation is not None and tech.resource(resource_observation)!=s["resource"]:
+                _append(conn,p,s,p["batch_sha256"],"RESOURCE",resource_observation);p,s=_state(conn)
+            if tech.resource_blocked(s["resource"]):return _checkpoint(p,s)
+            nxt="TECH_BENCHMARK"
+        else:
+            if resource_observation is not None:raise ValueError("resource observation only for new technical manifest")
+            nxt=_next(s)
+            if nxt is None:return _checkpoint(p,s)
+            job=_job(p,s,nxt)
         if not _budget(p,s,job):
             _append(conn,p,s,job["job_id"],"EXHAUSTED",{});return _checkpoint(*_state(conn))
         lease=uuid.uuid4().hex;expiry=time.time_ns()+(job["seconds"]+5)*10**9
         _append(conn,p,s,job["job_id"],"START",{"job":job,"lease":lease,"expiry_ns":expiry})
     start=time.monotonic_ns();cpu=time.process_time_ns()
     try:
-        if nxt=="G1_BENCHMARK":result=run_v3(p["payload"])
+        if nxt=="TECH_BENCHMARK":result=run_v3(tech._item(p,job)["payload"])
+        elif nxt=="G1_BENCHMARK":result=run_v3(p["payload"])
         elif nxt=="G2_HYPOTHESIS":result=_hypothesis(p,s["receipts"]["G1_BENCHMARK"]["result"])
         elif nxt=="G3_BENCHMARK":result=run_v3(s["transfer"]["payload"])
         else:result=_memory(p,s)
         elapsed=(time.monotonic_ns()-start)//10**6;cpums=(time.process_time_ns()-cpu)//10**6
         if elapsed>job["seconds"]*1000:raise TimeoutError("cooperative time exhausted")
+        if nxt=="TECH_BENCHMARK":tech.validate_receipt(p,job,result)
         if nxt=="G1_BENCHMARK":_benchmark(p,p["payload"],p["source"],result,job["fits"])
         if nxt=="G3_BENCHMARK":_benchmark(p,s["transfer"]["payload"],s["transfer"]["source"],result,job["fits"])
         receipt={"job":job,"lease":lease,"elapsed_ms":elapsed,"cpu_ms":cpums,"result":result};receipt["receipt_id"]=fingerprint(receipt)
