@@ -1,0 +1,22 @@
+# Prediction Engine V3: real data consumer (P130–133)
+
+This additive historical-only adapter does not replace V2 registry, scoring, forecast contract, old APIs, or prospective schedules.
+
+## Input contract
+
+A raw-byte manifest has version APE.RealDataAdapter.v3, source_url, license, license_url, timezone, availability_mode (ACTUAL_PUBLISHED or RETROSPECTIVE_PROXY), availability_basis, retrieved_at, raw_sha256, raw_size, parser (csv/json/power_daily_json). Source digest and byte count must match actual raw bytes; local integrity is not remote source authentication or actual release proof. CSV header fields series_id,event_at,published_at,available_at,revision_id,value (JSON is an array of the same exact keys). Explicit JSON null or CSV empty represents UNKNOWN; numeric 0 is retained. Missing record is distinct from a present null/tombstone. RFC3339 event/published/available times explicit; keep source timestamps and canonical UTC. Known values require availability and actual-published mode requires explicit published time. Event <= publication <= availability <= retrieval. Latest eligible revision wins including null tombstones; duplicate revision or equal-time eligible ambiguity rejected. IANA zone validated against event wall time + offset if native tzdb exists; fail closed if unavailable (Windows stdlib does not ship tzdb). UTC or explicit-offset mode requires no dependency. Explicit-offset mode distinguishes DST repeated wall times, not a claim of named-zone rules. No hidden or future data, no imputation.
+
+## POWER fixed retrospective consumer
+
+NASA POWER API all-sky downwelling shortwave daily irradiance (kWh/m²/day), grid at 106.7 E/10.8 N, UTC. CC BY4.0 and cite NASA Langley Research Center POWER: https://power.larc.nasa.gov/docs/referencing/ and https://github.com/awslabs/open-data-registry/blob/main/datasets/nasa-power.yaml. Documentation https://power.larc.nasa.gov/docs/services/api/temporal/daily/ and https://power.larc.nasa.gov/docs/services/ (latest archive updates). These are gridded solar estimates, not PV generation, local ground sensor or first historical vintage. Assume available 90 days after daily UTC event end; published_at unknown. This is explicitly retrospective proxy, not actual release evidence. Full weekly mean of seven days only, no fill if absent/unknown; pre 2018-01-01–2023-12-31, held 2024-01-01–2024-12-29. 261 train / 52 development / 52 held weekly targets. One second before weekly start as origin, next Monday as end. V2 issues each held origin independently with fixed preheld train/development universe and strict available-at admission; no held outcomes receive training rights. Native empirical baseline and development_recent suffix-grid 26,52,104. V2 development selection only, no model refit on dev or calibration transform. Causal lag/mean observed-rank diagnostics via existing features.py, not consumed by V2 candidate. Full preheld prepared issuance commitment before held raw acquisition, reconcile then uses existing V2 and research memory receipt. Native mean pinball, WIS, 80% coverage/width, paired 4-week circular bootstrap 2000 seed20261227. No gap-bridging claim, no scientific or prospective superiority. 
+
+## CLI offline reproduction
+python tools/run_real_data_v3.py manifest-power pre pre.json 2026-12-27T00:00:00Z pre_manifest.json
+python tools/run_real_data_v3.py inspect pre.json pre_manifest.json pre_snapshot.json
+python tools/run_real_data_v3.py prepare pre.json pre_manifest.json prepared.json
+# Save exact prepared_sha256 from prepared.json BEFORE fetching held.
+python tools/run_real_data_v3.py manifest-power held held.json 2026-12-27T00:00:00Z held_manifest.json
+python tools/run_real_data_v3.py reconcile prepared.json PREPARED_SHA pre.json pre_manifest.json held.json held_manifest.json result.json
+
+Use actual retrieval times instead of example timestamps and appropriate exact raw receipts. CLI writes canonical immutable output; identical retry reads back existing bytes, conflicting output fails. Source queries are explicit out-of-band, no network calls inside adapter or CLI. Generic CSV/JSON inspect available; POWER example is fixed-scope, not a generic new production pipeline. Result lists requested/eligible/issued/scored and unknown/fallback, paired outcomes and native exploratory receipt. Prepared and reconciliation seals prove only deterministic local content. Do not execute on hidden data or use for real forecasts.
+
