@@ -258,3 +258,47 @@ class ResearchLoopV3Tests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 loop.run_batch(self.path)
             executor.assert_not_called()
+
+    def test_demo_fresh_only_rejects_live_same_intent_without_recovery(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        started, release = Event(), Event()
+        self.init()
+        actual = loop._execute_fixture
+        def blocked(protocol):
+            started.set()
+            if not release.wait(10):
+                raise RuntimeError("fixture test timeout")
+            return actual(protocol)
+        with patch.object(loop, "_execute_fixture", side_effect=blocked) as executor:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                running = pool.submit(loop.run_batch, self.path, step_limit=1)
+                try:
+                    self.assertTrue(started.wait(10))
+                    before = loop.read_checkpoint(self.path)
+                    self.assertEqual(item(before,"demo-negative")["status"],"STARTED")
+                    with self.assertRaises(ValueError):
+                        run_demo(self.path,self.memory)
+                    self.assertEqual(loop.read_checkpoint(self.path),before)
+                    self.assertEqual(executor.call_count,1)
+                finally:
+                    release.set()
+                terminal=running.result(timeout=10)
+            self.assertEqual(executor.call_count,1)
+        self.assertEqual(item(terminal,"demo-negative")["status"],"COMPLETED")
+        self.assertEqual(item(terminal,"demo-negative")["receipt"]["disposition"],"RETAIN_BASE_STOP")
+        self.assertEqual(terminal["event_count"],2)
+
+    def test_demo_requires_fresh_file_even_completed(self):
+        d=run_demo(self.path,self.memory)
+        before=self.path.read_bytes()
+        with patch.object(loop,"_execute_fixture") as executor:
+            with self.assertRaises(ValueError):
+                run_demo(self.path,self.memory)
+            executor.assert_not_called()
+        self.assertEqual(self.path.read_bytes(),before)
+        self.assertEqual(loop.read_checkpoint(self.path),d["resumed"])
+        # Ordinary initialization remains idempotent on this existing batch.
+        self.assertEqual(self.init(),d["resumed"])
+        with self.assertRaises(ValueError):
+            loop.initialize_batch(self.path,self.memory,3,self.tasks,require_new=1)

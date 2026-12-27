@@ -231,13 +231,21 @@ def _schema_check(conn):
             raise ValueError("unexpected queue columns")
 
 
-def initialize_batch(path, memory, batch_budget, tasks):
-    """Create immutable local batch or read back same intent. Never overwrite."""
+def initialize_batch(path, memory, batch_budget, tasks, *, require_new=False):
+    """Create immutable local batch or read back same intent. Never overwrite.
+
+    Fresh-only callers use the same atomic exclusive creation, not a
+    check-then-create test. They never join an existing in-flight batch.
+    """
+    if type(require_new) is not bool:
+        raise ValueError("invalid fresh-only initialization flag")
     plan = prepare_batch(memory, batch_budget, tasks)
     path = Path(path).absolute()
     try:
         fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError:
+        if require_new:
+            raise ValueError("fresh-only demo queue already exists")
         with closing(_connect_existing(path)) as conn:
             existing, _ = _read_state(conn)
             if canonical_json(existing) != canonical_json(plan):

@@ -69,10 +69,10 @@ def demo_tasks(memory):
 
 def run_demo(path, memory):
     tasks = demo_tasks(memory)
-    initial = initialize_batch(path, memory, 3, tasks)
+    initial = initialize_batch(path, memory, 3, tasks, require_new=True)
     one = run_batch(path, step_limit=1)
-    resumed = run_batch(path, recover_interrupted=True)
-    repeated = run_batch(path, recover_interrupted=True)
+    resumed = run_batch(path)
+    repeated = run_batch(path)
     if canonical_json(resumed) != canonical_json(repeated):
         raise ValueError("resumed completed queue changed")
     return {"initial": initial, "checkpoint_after_one": one, "resumed": resumed,

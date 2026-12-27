@@ -82,6 +82,10 @@ python tools/run_research_loop_v3.py resume --queue private.sqlite
 python tools/run_research_loop_v3.py demo --queue demo.sqlite --memory memory.json
 ```
 
+The demo requires a fresh queue file via atomic exclusive creation; it refuses
+any existing queue (including identical intent). It uses ordinary run for
+continuation, never recovery. Only explicit resume marks interrupted starts,
+and only after the operator knows the earlier caller is stopped.
 The demo loads actual supplied memory, identifies an explicit prior replay,
 skips a waiting item and an external refusal, runs negative/positive synthetic
 fixtures separately, preserves adverse evidence, shows one-step checkpoint and
