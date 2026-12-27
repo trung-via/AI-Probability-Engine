@@ -16,7 +16,7 @@ candidate -> REJECTED, no forced transfer. G3 requires an externally retained
 G2 checkpoint pin, predeclared B URL, distinct source bytes, same target
 definition/shape/horizons/options/config, exact selected candidate and
 exact B source-family/dataset/cohort/transform semantics, one predeclared score group,
-full origin grid, count, disjoint period and external freeze reference plus exact
+full origin grid, count, disjoint period, exact target start/width and static revision availability lag and external freeze reference plus exact
 checkpoint and hypothesis digest. G1 may technically score multiple groups; G2
 selects only the predeclared group. Root must record protocol before acquiring B; local digest
 is not timestamp proof. Source B is never present at G1/G2. MEMORY preserves

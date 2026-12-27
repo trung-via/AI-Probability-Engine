@@ -18,7 +18,11 @@ def fixture(root,name,candidates):
     x["observations"]=[r for r in x["observations"] if r["target_id"] in ids]
     x["config"]["candidates"]=candidates
     # Deliberately planted engineering control: stable late regime; not science.
-    for r in x["observations"]:r["label"]=0 if int(r["target_id"].split("-")[-1])<5 else 4
+    x["observations"]=[{"target_id":t["target_id"],"revision_id":"r1","available_at":None,"label":None} for t in x["targets"]]
+    targets={t["target_id"]:t for t in x["targets"]}
+    for r in x["observations"]:
+        r["label"]=0 if int(r["target_id"].split("-")[-1])<5 else 4
+        r["available_at"]=(datetime.fromisoformat(targets[r["target_id"]]["target_end"].replace("Z","+00:00"))+timedelta(days=1)).isoformat().replace("+00:00","Z")
     if name=="B":
         def shift(t):return (datetime.fromisoformat(t.replace("Z","+00:00"))+timedelta(days=365)).isoformat().replace("+00:00","Z")
         for t in x["targets"]:
@@ -47,7 +51,7 @@ class TestV2(unittest.TestCase):
         b,bs,_=fixture(self.root,"B",["recent"])
         self.transfer={"source_url":"https://example.invalid/B","definition":self.a["targets"][0]["target_definition"],
                        "shapes":v._shape(self.a)[3],"series_id":"count","origin_start":b["targets"][0]["origin"],"target_end":b["targets"][-1]["target_end"],
-                       "target_count":len(b["targets"]),"origin_step_seconds":86400,"expected_semantics":bs["registry_record"]["semantics"],
+                       "target_count":len(b["targets"]),"origin_step_seconds":86400,"target_start_offset_seconds":3600,"target_width_seconds":82800,"availability_lag_seconds":86400,"revision_id":"r1","expected_semantics":bs["registry_record"]["semantics"],
                        "preregistration_ref":"synthetic pretest","minimum_pairs":1,"min_improvement":0}
         self.budget={"jobs":4,"fits":20000,"seconds":40};self.seconds={k:10 for k in v.JOBS}
     def tearDown(self):self.tmp.cleanup()
@@ -73,6 +77,14 @@ class TestV2(unittest.TestCase):
             replay=deepcopy(self.a); replay["config"]["candidates"]=[g2["hypothesis"]["candidate"]]; replay["provenance"]=b["provenance"]
             altered=deepcopy(s); altered["payload_sha256"]=fingerprint(replay)
             with self.assertRaises(ValueError):v.attach_transfer(self.q,replay,altered,raw_path=raw,freeze_ref="https://github.com/fixture/repo/issues/1#issuecomment-2",freeze_hypothesis_sha256=fingerprint(g2["hypothesis"]),expected_checkpoint_sha256=g2["checkpoint_sha256"])
+            for mutation in ("start","end","availability"):
+                q=deepcopy(b)
+                if mutation=="availability":q["observations"][0]["available_at"]=q["targets"][0]["target_end"]
+                else:
+                    key="target_start" if mutation=="start" else "target_end"
+                    q["targets"][0][key]=(datetime.fromisoformat(q["targets"][0][key].replace("Z","+00:00"))+timedelta(hours=2)).isoformat().replace("+00:00","Z")
+                altered=deepcopy(s);altered["payload_sha256"]=fingerprint(q)
+                with self.assertRaises(ValueError):v.attach_transfer(self.q,q,altered,raw_path=raw,freeze_ref="https://github.com/fixture/repo/issues/1#issuecomment-2",freeze_hypothesis_sha256=fingerprint(g2["hypothesis"]),expected_checkpoint_sha256=g2["checkpoint_sha256"])
             attached=v.attach_transfer(self.q,b,s,raw_path=raw,freeze_ref="https://github.com/fixture/repo/issues/1#issuecomment-2",freeze_hypothesis_sha256=fingerprint(g2["hypothesis"]),expected_checkpoint_sha256=g2["checkpoint_sha256"])
             end=self.step(self.step(attached))
             self.assertEqual(end["status"],"COMPLETE")

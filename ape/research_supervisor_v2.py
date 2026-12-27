@@ -50,14 +50,39 @@ def _binding(payload,binding):
     if binding["mode"]!="PUBLIC_HISTORICAL_LOCAL_BYTES_CHECKED_AT_INIT_NOT_REMOTE_AUTHENTICATED":
         raise ValueError("public source registry required")
 
+def _date(value):
+    return datetime.fromisoformat(_utc(value).replace("Z","+00:00"))
+
+def _check_coverage(payload,t):
+    # Exact temporal target/revision convention for the predeclared transfer group;
+    # other technical V3 groups do not enter selection.
+    shape=parse_json(t["shapes"][0])
+    group=[x for x in payload["targets"] if x["series_id"]==t["series_id"] and x["horizon_seconds"]==shape["horizon_seconds"] and x["spec"]==shape["spec"]]
+    if not group:raise ValueError("missing transfer score group")
+    ids={x["target_id"]:x for x in group}
+    revisions=[r for r in payload["observations"] if r["target_id"] in ids]
+    if len(revisions)!=len(ids) or {r["target_id"] for r in revisions}!=set(ids):raise ValueError("one static revision per target required")
+    for x in group:
+        if (_date(x["target_start"])!=_date(x["origin"])+timedelta(seconds=t["target_start_offset_seconds"])
+            or _date(x["target_end"])!=_date(x["target_start"])+timedelta(seconds=t["target_width_seconds"])
+            or x["horizon_seconds"]!=t["target_start_offset_seconds"]+t["target_width_seconds"]):
+            raise ValueError("target endpoint/width differs from declared convention")
+    for r in revisions:
+        target=ids[r["target_id"]]
+        if r["revision_id"]!=t["revision_id"] or (r["label"] is None and r["available_at"] is not None) or (
+            r["label"] is not None and (r["available_at"] is None or _date(r["available_at"])!=_date(target["target_end"])+timedelta(seconds=t["availability_lag_seconds"]))):
+            raise ValueError("revision availability differs from declared convention")
+
 def prepare(payload,source,memory,*,transfer,budget,job_seconds):
     _binding(payload,source);c,ts,cap,shapes=_shape(payload)
     if len(c["candidates"])<2:raise ValueError("G1 needs competing candidates")
     verify_research_memory(memory)
-    _fields(transfer,"source_url definition shapes series_id expected_semantics origin_start target_end target_count origin_step_seconds preregistration_ref minimum_pairs min_improvement")
+    _fields(transfer,"source_url definition shapes series_id expected_semantics origin_start target_end target_count origin_step_seconds target_start_offset_seconds target_width_seconds availability_lag_seconds revision_id preregistration_ref minimum_pairs min_improvement")
     for key in ("source_url","definition","series_id","preregistration_ref"):_text(transfer[key])
     _int(transfer["target_count"],1,MAX_TARGETS)
     _int(transfer["origin_step_seconds"],1,366*86400)
+    for k in ("target_start_offset_seconds","target_width_seconds","availability_lag_seconds"):_int(transfer[k],1,366*86400)
+    _text(transfer["revision_id"])
     _fields(transfer["expected_semantics"],"source_family dataset_id cohort_id target_definition units timezone revision_policy availability_basis frequency transformation_id")
     for val in transfer["expected_semantics"].values():_text(val)
     if not _utc(transfer["origin_start"])<_utc(transfer["target_end"]):raise ValueError("invalid B period")
@@ -71,6 +96,7 @@ def prepare(payload,source,memory,*,transfer,budget,job_seconds):
         or any(transfer["expected_semantics"][k]==source["registry_record"]["semantics"][k] for k in ("source_family","dataset_id"))
         or _utc(transfer["origin_start"])<max(t["target_end"] for t in ts)) :
         raise ValueError("transfer source/semantics not prospectively separated")
+    _check_coverage(payload,transfer)
     _fields(budget,"jobs fits seconds")
     _int(budget["jobs"],1,10);_int(budget["fits"],1,MAX_FITS);_int(budget["seconds"],1,MAX_SECONDS)
     _fields(job_seconds," ".join(JOBS))
@@ -155,6 +181,7 @@ def _transfer(p,s,payload,source,freeze_ref,freeze_checkpoint_sha256,freeze_hypo
     if freeze_checkpoint_sha256!=_checkpoint(p,s)["checkpoint_sha256"]:raise ValueError("frozen G2 checkpoint differs")
     _binding(payload,source);c,ts,cap,shapes=_shape(payload)
     h=s["receipts"]["G2_HYPOTHESIS"]["result"]
+    _check_coverage(payload,p["transfer"])
     if (freeze_hypothesis_sha256!=fingerprint(h) or source["registry_record"]["semantics"]!=p["transfer"]["expected_semantics"]
         or len(ts)!=p["transfer"]["target_count"] or any(t["series_id"]!=p["transfer"]["series_id"] for t in ts)
         or any(datetime.fromisoformat(t["origin"].replace("Z","+00:00"))!=datetime.fromisoformat(_utc(p["transfer"]["origin_start"]).replace("Z","+00:00"))+timedelta(seconds=j*p["transfer"]["origin_step_seconds"]) for j,t in enumerate(ts))
