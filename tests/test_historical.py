@@ -40,8 +40,15 @@ class HistoricalTest(unittest.TestCase):
         self.assertIsNotNone(first["model"]["calibration"])
         self.assertEqual(verify_forecast_manifest(first["manifest"])["targets"][0]["target_id"],"d20")
         r = reconcile(first,data["labels"],reconciled_at=ts(21))
-        self.assertEqual(r["resolved_count"],1)
-        self.assertEqual(summarize([r,r])["paired_count"],1)
+        self.assertEqual(r["native_reconciliation"]["resolved_count"],1)
+        self.assertEqual(r["evidence_lane"],"HISTORICAL_ONLY")
+        self.assertEqual(summarize([r,r])["native_dashboard"]["paired_count"],1)
+        with self.assertRaises(ValueError):
+            summarize([r["native_reconciliation"]])
+        changed=deepcopy(r); changed["evidence_lane"]="PROSPECTIVE"
+        changed["historical_sha256"]=fingerprint({k:v for k,v in changed.items() if k!="historical_sha256"})
+        with self.assertRaises(ValueError):
+            summarize([changed])
         flip = deepcopy(data["labels"]); flip[-1]["label"] ^= 1
         conflict = reconcile(first,flip,reconciled_at=ts(21))
         with self.assertRaisesRegex(ValueError,"conflicting"):
@@ -72,8 +79,8 @@ class HistoricalTest(unittest.TestCase):
         result=issue(**data)
         self.assertNotIn("d13",result["source"]["fit_labels"])
         unknown=reconcile(result,data["labels"],reconciled_at=ts(20,13))
-        self.assertEqual(unknown["unknown_count"],1)
-        self.assertIsNone(unknown["receipt"]["scores"])
+        self.assertEqual(unknown["native_reconciliation"]["unknown_count"],1)
+        self.assertIsNone(unknown["native_reconciliation"]["receipt"]["scores"])
         self.assertEqual(unknown,reconcile(result,[],reconciled_at=ts(20,13)))
         with self.assertRaisesRegex(ValueError,"conflicting"):
             summarize([unknown,reconcile(result,data["labels"],reconciled_at=ts(21))])

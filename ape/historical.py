@@ -235,7 +235,12 @@ def reconcile(issuance, observations, *, reconciled_at):
     result = reconcile_manifest(manifest, {"reconciled_at": cutoff,
                   "source_sha256": fingerprint(available), "targets": targets})
     verify_exploratory_receipt(result["receipt"])
-    return result
+    historical = {"version": "APE.HistoricalReconciliation.v1",
+                  "evidence_lane": "HISTORICAL_ONLY",
+                  "issuance_sha256": issuance["issuance_sha256"],
+                  "native_reconciliation": result,
+                  "formal_gate_advanced": False}
+    return {**historical, "historical_sha256": fingerprint(historical)}
 
 
 def write_once(path, value):
@@ -261,7 +266,21 @@ def summarize(reconciliations):
     """
     from .dashboard import summarize_receipts
     unique = {}
-    for item in reconciliations:
+    issuances = {}
+    for wrapper in reconciliations:
+        _fields(wrapper, ("version", "evidence_lane", "issuance_sha256",
+                          "native_reconciliation", "formal_gate_advanced", "historical_sha256"))
+        outer = {k: v for k, v in wrapper.items() if k != "historical_sha256"}
+        if (wrapper["version"] != "APE.HistoricalReconciliation.v1"
+                or wrapper["evidence_lane"] != "HISTORICAL_ONLY"
+                or wrapper["formal_gate_advanced"] is not False
+                or wrapper["historical_sha256"] != fingerprint(outer)):
+            raise ValueError("historical wrapper mismatch")
+        issuance_id = wrapper["issuance_sha256"]
+        if (type(issuance_id) is not str or len(issuance_id) != 64
+                or any(c not in "0123456789abcdef" for c in issuance_id)):
+            raise ValueError("invalid historical issuance reference")
+        item = wrapper["native_reconciliation"]
         body = {k: v for k, v in item.items() if k != "reconciliation_sha256"}
         if (item.get("version") != "APE.ProspectiveReconciliation.v1"
                 or fingerprint(body) != item.get("reconciliation_sha256")
@@ -272,7 +291,16 @@ def summarize(reconciliations):
                 or receipt["paired_count"] != item["resolved_count"]):
             raise ValueError("reconciliation receipt reference mismatch")
         ident = item["manifest_sha256"]
-        if ident in unique and unique[ident][0] != item["reconciliation_sha256"]:
+        if issuance_id in issuances and issuances[issuance_id] != ident:
+            raise ValueError("conflicting manifests for the same issuance")
+        issuances[issuance_id] = ident
+        if ident in unique and unique[ident][0] != wrapper["historical_sha256"]:
             raise ValueError("conflicting snapshots for the same manifest")
-        unique[ident] = (item["reconciliation_sha256"], receipt)
-    return summarize_receipts([value[1] for _, value in sorted(unique.items())])
+        unique[ident] = (wrapper["historical_sha256"], receipt)
+    dashboard = summarize_receipts([value[1] for _, value in sorted(unique.items())])
+    report = {"version": "APE.HistoricalSummary.v1", "evidence_lane": "HISTORICAL_ONLY",
+              "native_dashboard": dashboard,
+              "historical_sha256s": sorted(value[0] for value in unique.values()),
+              "limitations": "Native v1 receipt disposition is internal; no prospective evidence. Counts are not independent.",
+              "formal_gate_advanced": False}
+    return {**report, "summary_sha256": fingerprint(report)}
