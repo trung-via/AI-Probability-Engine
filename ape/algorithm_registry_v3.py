@@ -9,7 +9,7 @@ COMMAND="python tools/run_algorithm_v3.py demo NEW-report.json"
 
 DETAILS={
  "beta_binomial":(["count"],"Declared fixed N=max_count; positive fixed concentration; smoothed pooled mean","O(rows+N)"),
- "dirichlet_multinomial":(["multiclass"],"Complete explicit fixed-total composition class mapping <=256 classes; Dirichlet(1) posterior","O(rows*dimension+classes*dimension)"),
+ "dirichlet_multinomial":(["multiclass"],"Complete explicit fixed-total composition class mapping <=256 classes; Dirichlet(1) posterior","O(rows*dimension+classes*(trials+dimension))"),
  "seasonal_empirical":(list(REPRESENTATIONS),"Exact UTC period phase history; no nearest/lag substitution","O(rows+empirical fit)"),
  "seasonal_naive_quantile":(["quantile"],"Exact admitted seasonal lag and empirical lag residual pairs; no nearest-row substitution","O(rows+residual quantiles)"),
  "exponential_smoothing":(["binary","multiclass","count"],"Calendar-time exponential weights plus unit prior; decay and period fixed","O(rows+support)"),

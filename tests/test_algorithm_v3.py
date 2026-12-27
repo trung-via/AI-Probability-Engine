@@ -6,9 +6,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from collections import Counter
 from ape.algorithm_candidates_v3 import (beta_binomial,dirichlet_multinomial,_count_probs,
-                                           options,fit_v3,V3_CANDIDATES,CANDIDATES)
+                                           options,fit_v3,V3_CANDIDATES,CANDIDATES,
+                                           _scale_positive_mass,_equal_mixture)
 from ape.algorithm_walk_v3 import run,demo_fixture
 from ape.algorithm_registry_v3 import inventory,dependencies,backlog
 from ape.forecast_contract import distribution,verify_prediction
@@ -78,6 +80,40 @@ class NativeAlgorithmTests(unittest.TestCase):
         self.assertTrue(all(p["candidate_state"]=="BASELINE" and p["candidate_reason"] in
                            ("GAUSSIAN_SCALE_UNREPRESENTABLE","NONFINITE_PREDICTIVE_QUANTILE") for p in gaussian))
         self.assertTrue(all(p["candidate_state"]=="PREDICT" for p in r["paired_rows"] if p["candidate_id"]=="recent"))
+
+    def test_hurdle_scaling_underflow_keeps_all_held_cases_paired(self):
+        # Exact W12 counterexample: finite conditional last mass, but after
+        # hurdle multiplication it would become literal zero in binary64.
+        x=demo_fixture();x["targets"]=[];x["observations"]=[]
+        x["config"].update(train_origins=14,development_origins=3,candidates=["hurdle_poisson_bounded","recent"])
+        x["reconciled_at"]="2024-02-01T00:00:00Z"
+        d=datetime(2024,1,1,tzinfo=timezone.utc)
+        fmt=lambda t:t.strftime("%Y-%m-%dT%H:%M:%SZ")
+        for i in range(20):
+            o=d+timedelta(days=i);e=o+timedelta(days=1);tid=f"count-{i}"
+            x["targets"].append({"target_id":tid,"series_id":"count","target_definition":"Synthetic deterministic count outcome",
+                "origin":fmt(o),"target_start":fmt(o+timedelta(hours=1)),"target_end":fmt(e),
+                "horizon_seconds":86400,"spec":{"kind":"count","max_count":177}})
+            x["observations"].append({"target_id":tid,"revision_id":"r1","available_at":fmt(e+timedelta(hours=1)),
+                                      "label":1 if i==0 else 177 if i>=17 else 0})
+        tail=_count_probs(177,1.,positive=True)[-1]
+        self.assertGreater(tail,0)
+        self.assertEqual(tail*(2/15),0.)
+        r=run(x)
+        self.assertEqual(r["issued_target_count"],3)
+        self.assertEqual(len(r["paired_rows"]),6)
+        self.assertTrue(all(p["paired"] and p["loss_error"] is None for p in r["paired_rows"]))
+        for i in r["issuances"]:
+            w=next(w for w in i["forecasts"] if w["prediction"]["candidate_id"]=="hurdle_poisson_bounded")
+            self.assertEqual(w["prediction"]["state"],"BASELINE")
+            self.assertEqual(w["failure_reason"],"POSITIVE_MASS_UNDERFLOW")
+            self.assertEqual(w["attempted_fit_count"],1)
+            self.assertEqual(w["actual_model"],i["forecasts"][0]["actual_model"])
+            self.assertGreater(w["prediction"]["distribution"]["probabilities"][-1],0)
+        self.assertEqual(_scale_positive_mass([0,1],.25),[0,.25])
+        self.assertEqual(_equal_mixture([0,5e-324],[0,5e-324]),[0,5e-324])
+        with self.assertRaisesRegex(CandidateUnavailable,"POSITIVE_MASS_UNDERFLOW"):
+            _equal_mixture([5e-324],[0])
 
     def test_direct_composition_rejects_truncated_alpha_or_support(self):
         rule={"trials":2,"components":["a","b"],"classes":{"a":[0,2],"b":[1,1],"c":[2,0]}}

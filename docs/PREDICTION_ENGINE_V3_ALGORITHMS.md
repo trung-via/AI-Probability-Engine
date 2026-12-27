@@ -72,7 +72,9 @@ abstention if no baseline. A valid extremely small concentration can make
 derived Beta parameters underflow/subnormal: the fitted arm records explicit
 unrepresentable concentration and falls back. PMF normalization rejects
 nonfinite log masses and positive probabilities rounded to zero rather than
-confusing them with structural zero mass; direct composition helpers reject
+confusing them with structural zero mass. Hurdle post-normalization scaling
+and final mixtures check the same invariant, with a sum-first equal mixture
+to preserve representable subnormal mass; direct composition helpers reject
 short/malformed parameter vectors and incomplete support. Model envelope pins fitted target IDs and row,
 distribution, protocol, source and code hashes. V3 does not accept externally
 supplied issuance reports; CLI produces a same-input deterministic report,

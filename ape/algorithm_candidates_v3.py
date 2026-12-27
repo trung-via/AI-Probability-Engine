@@ -132,6 +132,26 @@ def _count_probs(k, mu, dispersion=None, *, positive=False):
     return _normalized(logs)
 
 
+def _scale_positive_mass(probabilities, weight):
+    """A positive represented mass cannot become an apparent structural zero."""
+    if not 0 < weight <= 1:
+        raise CandidateUnavailable("INVALID_MASS_SCALING_WEIGHT",1)
+    scaled=[weight*p for p in probabilities]
+    if any(p>0 and q==0 for p,q in zip(probabilities,scaled)):
+        raise CandidateUnavailable("POSITIVE_MASS_UNDERFLOW",1)
+    return scaled
+
+
+def _equal_mixture(a,b):
+    # Sum first (each value <=1) to avoid rounding both half-weight products
+    # to zero even if a representable mixture exists. A zero mixture is
+    # legitimate only when both component masses were exactly zero.
+    p=[(x+y)*.5 for x,y in zip(a,b)]
+    if any(q==0 and (x>0 or y>0) for x,y,q in zip(a,b,p)):
+        raise CandidateUnavailable("POSITIVE_MASS_UNDERFLOW",1)
+    return p
+
+
 def _pmf(shape,p):
     k=shape["kind"]
     axis="classes" if k=="multiclass" else "max_count"
@@ -244,14 +264,14 @@ def fit_v3(name, source, opt, c):
             pos=[v for v in y if v>0]
             if not pos or n==0:raise CandidateUnavailable("NO_POSITIVE_TRAIN_LABEL",1)
             p0=(len(y)-len(pos)+1)/(len(y)+2)
-            p=[p0]+[(1-p0)*z for z in _count_probs(n,mean(pos),positive=True)[1:]]
+            p=[p0]+_scale_positive_mass(_count_probs(n,mean(pos),positive=True)[1:],1-p0)
             params.update({"zero_probability":p0,"positive_mean":mean(pos),"method":"smoothed zero hurdle; positive conditional Poisson plug-in"})
         else:
             p=_count_probs(n,mu)
             params["method"]="moment plug-in, conditional Poisson PMF"
             if name=="count_mixture":
                 q=_empirical(shape,y)["probabilities"]
-                p=[.5*a+.5*b for a,b in zip(p,q)]
+                p=_equal_mixture(p,q)
                 params.update({"empirical_weight":.5,"method":"fixed mixture of bounded Poisson and smoothed empirical"})
         forecast=_pmf(shape,p)
     if k=="quantile" and any(not isfinite(v) for v in forecast["values"]):
