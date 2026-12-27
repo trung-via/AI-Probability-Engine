@@ -604,6 +604,20 @@ def read_technical_campaign_projection(entries,*,as_of,stale_hours=24):
                 done=set(s["receipts"]);deps=set(j["dependencies"])
                 if r:
                     phase="COMPLETE";run=_ledger_benchmark(r["result"])
+                    # The supervisor replay already independently rebuilt these
+                    # comparison groups from the exact paired rows. Keep groups
+                    # separate; compare a common cohort only; no default choice.
+                    rank=[]
+                    for g in r["result"]["comparison_groups"]:
+                        rows=[{"candidate":x["candidate_id"],"common_count":_integer(x["common_count"]),
+                            "paired_count":_integer(x["paired_count"]),"fallback":_integer(x["fallback"]),
+                            "common_loss":None if x["common_candidate_loss"] is None else _num(x["common_candidate_loss"]),
+                            "common_baseline_loss":None if x["common_baseline_loss"] is None else _num(x["common_baseline_loss"]),
+                            "common_adverse":_integer(x["common_adverse"])} for x in g["candidates"]]
+                        rows.sort(key=lambda x:(x["common_loss"] is None,x["common_loss"] or 0,x["candidate"]))
+                        rank.append({"group_sha256":fingerprint({k:g[k] for k in ("series_id","target_definition","horizon_seconds","representation","shape_sha256","metric")}),
+                            "metric":g["metric"],"common_count":len(g["common_target_ids"]),"rows":rows})
+                    run["common_cohort_rank"]=rank
                     actual_fits+=run["actual_fits"];elapsed+=_integer(r["elapsed_ms"]);cpu+=_integer(r["cpu_ms"])
                     receipt=digest(r["receipt_id"])
                     if cp["receipts"].get(ident)!=receipt:raise ValueError("campaign receipt pin mismatch")
@@ -681,12 +695,16 @@ def render_technical_campaign_dashboard(entries,*,as_of,expected_sha256,stale_ho
         parts.append("<small>Batch "+safe(c["batch_sha256"])+" | checkpoint "+safe(c["checkpoint_sha256"])+" | bytes "+safe(c["snapshot_sha256"])+"</small>")
         for k in ("observed_at","budget","reserved","actual_completed_fits","elapsed_handler_ms_completed","cpu_ms_completed","unresolved_usage","control_counts","resource_observation","process"):
             value=c[k] if c[k] is not None else "UNKNOWN_NOT_OBSERVED";parts.append("<p>"+safe(k)+": "+safe(value)+"</p>")
-        parts.append(table([{k:j[k] for k in ("job_id","scope","state","parents","receipt_id","actual_fits","elapsed_ms","cpu_ms","source")} for j in c["jobs"]]))
+        parts.append(table([{k:j[k] for k in ("scope","state","actual_fits","elapsed_ms","cpu_ms")} for j in c["jobs"]]))
         for j in c["jobs"]:
+            parts.append("<details><summary>Exact job, parent, receipt and source pins</summary><p>"+safe({k:j[k] for k in ("job_id","parents","receipt_id","source")})+"</p></details>")
             if j["run"] is not None:
                 parts.append("<h3>Per-job benchmark | "+safe(j["scope"])+"</h3>")
                 for k,v in j["run"].items():
+                    if k=="common_cohort_rank":continue
                     if k!="models":parts.append("<p>"+safe(k)+": "+safe(v)+"</p>")
                 parts.append(table(j["run"]["models"]))
+                for g in j["run"]["common_cohort_rank"]:
+                    parts.append("<h3>Descriptive same-cohort ranking (lower loss better; no automatic selection)</h3><p>"+safe(g["metric"])+" | common n="+safe(g["common_count"])+"</p>"+table(g["rows"]))
         parts.append("</section>")
     return "".join(parts)

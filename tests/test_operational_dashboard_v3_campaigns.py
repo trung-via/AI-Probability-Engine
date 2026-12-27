@@ -56,6 +56,10 @@ class TestCampaignReadback(unittest.TestCase):
         for c,cp in zip(report["campaigns"],(ca,cb)):
             self.assertEqual(c["actual_completed_fits"],cp["actual_fits_completed"])
             self.assertEqual(c["jobs"][0]["scope"],"SYNTHETIC_FIXTURE")
+            group=c["jobs"][0]["run"]["common_cohort_rank"][0]
+            self.assertEqual(group["rows"][0]["common_count"],group["common_count"])
+            self.assertIn("Descriptive same-cohort ranking",html)
+            self.assertIn("Exact job, parent, receipt and source pins",html)
             self.assertIsNone(c["process"]["cpu_ms"])
             self.assertEqual(c["jobs"][0]["receipt_id"],next(iter(cp["receipts"].values())))
     def test_unknown_process_and_bad_pins_duplicate_rejected(self):
