@@ -5,6 +5,7 @@ Cooperative time/fit reservations, not OS resource isolation or independent PIT.
 import os
 import time
 import uuid
+from datetime import datetime,timedelta
 from collections import Counter
 from contextlib import closing
 from pathlib import Path
@@ -15,6 +16,7 @@ from .research_supervisor_v1 import _verify_binding, _hash_bytes
 from .algorithm_walk_v3 import run as run_v3, configuration
 from .algorithm_candidates_v3 import options
 from .walk_forward import dataset, walk_forward_folds
+from .validation import _utc
 from .routing_profile_v1 import _verify_native_report
 from .model_registry import BASELINE
 from .research_memory import verify_research_memory
@@ -52,13 +54,22 @@ def prepare(payload,source,memory,*,transfer,budget,job_seconds):
     _binding(payload,source);c,ts,cap,shapes=_shape(payload)
     if len(c["candidates"])<2:raise ValueError("G1 needs competing candidates")
     verify_research_memory(memory)
-    _fields(transfer,"source_url definition shapes preregistration_ref minimum_pairs min_improvement")
-    for key in ("source_url","definition","preregistration_ref"):_text(transfer[key])
+    _fields(transfer,"source_url definition shapes series_id expected_semantics origin_start target_end target_count origin_step_seconds preregistration_ref minimum_pairs min_improvement")
+    for key in ("source_url","definition","series_id","preregistration_ref"):_text(transfer[key])
+    _int(transfer["target_count"],1,MAX_TARGETS)
+    _int(transfer["origin_step_seconds"],1,366*86400)
+    _fields(transfer["expected_semantics"],"source_family dataset_id cohort_id target_definition units timezone revision_policy availability_basis frequency transformation_id")
+    for val in transfer["expected_semantics"].values():_text(val)
+    if not _utc(transfer["origin_start"])<_utc(transfer["target_end"]):raise ValueError("invalid B period")
     _int(transfer["minimum_pairs"],1,MAX_TARGETS)
     x=transfer["min_improvement"]
     if type(x) not in (float,int) or not 0<=x<=1:raise ValueError("invalid relative improvement")
     if (not transfer["source_url"].startswith("https://") or transfer["source_url"]==source["source_url"]
-        or transfer["definition"]!=ts[0]["target_definition"] or transfer["shapes"]!=shapes):
+        or transfer["definition"]!=ts[0]["target_definition"] or len(transfer["shapes"])!=1
+        or transfer["shapes"][0] not in shapes or not any(t["series_id"]==transfer["series_id"] for t in ts)
+        or transfer["expected_semantics"]["target_definition"]!=transfer["definition"]
+        or any(transfer["expected_semantics"][k]==source["registry_record"]["semantics"][k] for k in ("source_family","dataset_id"))
+        or _utc(transfer["origin_start"])<max(t["target_end"] for t in ts)) :
         raise ValueError("transfer source/semantics not prospectively separated")
     _fields(budget,"jobs fits seconds")
     _int(budget["jobs"],1,10);_int(budget["fits"],1,MAX_FITS);_int(budget["seconds"],1,MAX_SECONDS)
@@ -107,7 +118,9 @@ def _benchmark(p,payload,source,report,cap):
 def _hypothesis(p,report):
     # Every scored G1 case is development data for this transfer question.
     # Use only actual candidate predictions on the same complete paired roster.
-    rows=report["paired_rows"]; roster=p["payload"]["config"]["candidates"]
+    shape=parse_json(p["transfer"]["shapes"][0]); series=p["transfer"]["series_id"]
+    rows=[r for r in report["paired_rows"] if r["series_id"]==series and r["horizon_seconds"]==shape["horizon_seconds"] and r["shape_sha256"]==fingerprint(shape["spec"])]
+    roster=p["payload"]["config"]["candidates"]
     sets={n:{r["target_id"] for r in rows if r["candidate_id"]==n and r["paired"] and r["candidate_state"]=="PREDICT"} for n in roster}
     allids={r["target_id"] for r in rows if r["outcome_status"]=="RESOLVED" and r["baseline_state"]=="PREDICT"}
     stats=[]
@@ -116,7 +129,7 @@ def _hypothesis(p,report):
     dispersion=[]
     for i in report["issuances"]:
         yy=[r["label"] for r in i["source"]["train"] if type(r.get("label")) is int]
-        if len(yy)>1:
+        if len(yy)>1 and i["source"]["target"]["series_id"]==series and i["source"]["target"]["horizon_seconds"]==shape["horizon_seconds"] and i["source"]["target"]["spec"]==shape["spec"]:
             m=sum(yy)/len(yy);variance=sum((y-m)**2 for y in yy)/(len(yy)-1)
             dispersion.append({"target_id":i["source"]["target"]["target_id"],"n":len(yy),"mean":m,
                                "variance":variance,"variance_mean":variance/m if m else None})
@@ -136,10 +149,19 @@ def _hypothesis(p,report):
             "minimum_pairs":p["transfer"]["minimum_pairs"],"min_improvement":p["transfer"]["min_improvement"],
             "decision":"WAIT_DATA" if winner else "REJECTED_NO_DEVELOPMENT_GAIN"}
 
-def _transfer(p,s,payload,source,freeze_ref):
-    _text(freeze_ref);_binding(payload,source);c,ts,cap,shapes=_shape(payload)
+def _transfer(p,s,payload,source,freeze_ref,freeze_checkpoint_sha256,freeze_hypothesis_sha256):
+    _text(freeze_ref);_digest(freeze_checkpoint_sha256);_digest(freeze_hypothesis_sha256)
+    if not freeze_ref.startswith("https://github.com/") or "#issuecomment-" not in freeze_ref:raise ValueError("explicit external freeze receipt reference required")
+    if freeze_checkpoint_sha256!=_checkpoint(p,s)["checkpoint_sha256"]:raise ValueError("frozen G2 checkpoint differs")
+    _binding(payload,source);c,ts,cap,shapes=_shape(payload)
     h=s["receipts"]["G2_HYPOTHESIS"]["result"]
-    if (source["source_url"]!=p["transfer"]["source_url"] or source["raw_sha256"]==p["source"]["raw_sha256"]
+    if (freeze_hypothesis_sha256!=fingerprint(h) or source["registry_record"]["semantics"]!=p["transfer"]["expected_semantics"]
+        or len(ts)!=p["transfer"]["target_count"] or any(t["series_id"]!=p["transfer"]["series_id"] for t in ts)
+        or any(datetime.fromisoformat(t["origin"].replace("Z","+00:00"))!=datetime.fromisoformat(_utc(p["transfer"]["origin_start"]).replace("Z","+00:00"))+timedelta(seconds=j*p["transfer"]["origin_step_seconds"]) for j,t in enumerate(ts))
+        or min(t["origin"] for t in ts)!=_utc(p["transfer"]["origin_start"]) or max(t["target_end"] for t in ts)!=_utc(p["transfer"]["target_end"])
+        or set(t["target_id"] for t in ts)&set(t["target_id"] for t in p["payload"]["targets"])
+        or payload["observations"]==p["payload"]["observations"]
+        or source["source_url"]!=p["transfer"]["source_url"] or source["raw_sha256"]==p["source"]["raw_sha256"]
         or any(source["registry_record"]["semantics"][k]==p["source"]["registry_record"]["semantics"][k] for k in ("source_family","dataset_id"))
         or ts[0]["target_definition"]!=p["transfer"]["definition"] or shapes!=p["transfer"]["shapes"]
         or c["candidates"]!=[h["candidate"]]):raise ValueError("B differs from frozen hypothesis")
@@ -147,7 +169,7 @@ def _transfer(p,s,payload,source,freeze_ref):
     if payload["algorithm_options"]!=a["algorithm_options"]:raise ValueError("B option drift")
     if {k:v for k,v in c.items() if k!="candidates"}!={k:v for k,v in configuration(a["config"]).items() if k!="candidates"}:raise ValueError("B configuration drift")
     return {"payload":payload,"source":source,"freeze_ref":freeze_ref,
-            "hypothesis_sha256":fingerprint(h),"fit_reservation":cap}
+            "hypothesis_sha256":fingerprint(h),"fit_reservation":cap,"freeze_checkpoint_sha256":freeze_checkpoint_sha256}
 
 def _memory(p,s):
     a=s["receipts"]["G1_BENCHMARK"]["result"]; b=s["receipts"]["G3_BENCHMARK"]["result"]
@@ -211,7 +233,7 @@ def _state(conn):
             if kind=="MEMORY":s["terminal"]="COMPLETE"
         elif k=="ATTACH":
             if _status(s)!="WAIT_DATA" or s["active"] or s["transfer"]:raise ValueError("not waiting for B")
-            if d!=_transfer(p,s,d["payload"],d["source"],d["freeze_ref"]):raise ValueError("B mismatch")
+            if d!=_transfer(p,s,d["payload"],d["source"],d["freeze_ref"],d["freeze_checkpoint_sha256"],d["hypothesis_sha256"]):raise ValueError("B mismatch")
             s["transfer"]=d
         elif k=="PAUSE":
             if d!={} or s["paused"]:raise ValueError("invalid pause")
@@ -251,12 +273,12 @@ def read_receipts(path):
     with closing(_connect_existing(path)) as conn,conn:
         conn.execute("BEGIN");return _state(conn)[1]["receipts"]
 
-def attach_transfer(path,payload,source,*,raw_path,freeze_ref,expected_checkpoint_sha256):
+def attach_transfer(path,payload,source,*,raw_path,freeze_ref,freeze_hypothesis_sha256,expected_checkpoint_sha256):
     if _hash_bytes(raw_path)!=(source["raw_sha256"],source["raw_size"]):raise ValueError("B raw differs")
     with closing(_connect_existing(path)) as conn,conn:
         conn.execute("BEGIN IMMEDIATE");p,s=_state(conn);_pin(p,s,expected_checkpoint_sha256)
         if _status(s)!="WAIT_DATA":raise ValueError("not waiting")
-        data=_transfer(p,s,payload,source,freeze_ref);_append(conn,p,s,p["batch_sha256"],"ATTACH",data)
+        data=_transfer(p,s,payload,source,freeze_ref,expected_checkpoint_sha256,freeze_hypothesis_sha256);_append(conn,p,s,p["batch_sha256"],"ATTACH",data)
     return read_checkpoint(path)
 
 def pause(path,*,expected_checkpoint_sha256):

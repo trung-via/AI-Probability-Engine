@@ -8,6 +8,7 @@ from ape.research_supervisor_v1 import source_binding
 from ape.source_registry_v1 import seal_source
 from ape.core import fingerprint
 from hashlib import sha256
+from datetime import datetime,timedelta
 from test_research_loop_v3 import memory_fixture
 
 def fixture(root,name,candidates):
@@ -16,6 +17,15 @@ def fixture(root,name,candidates):
     ids={t["target_id"] for t in x["targets"]}
     x["observations"]=[r for r in x["observations"] if r["target_id"] in ids]
     x["config"]["candidates"]=candidates
+    # Deliberately planted engineering control: stable late regime; not science.
+    for r in x["observations"]:r["label"]=0 if int(r["target_id"].split("-")[-1])<5 else 4
+    if name=="B":
+        def shift(t):return (datetime.fromisoformat(t.replace("Z","+00:00"))+timedelta(days=365)).isoformat().replace("+00:00","Z")
+        for t in x["targets"]:
+            t["target_id"]="B-"+t["target_id"]
+            for k in ("origin","target_start","target_end"):t[k]=shift(t[k])
+        for r in x["observations"]:r["target_id"]="B-"+r["target_id"];r["available_at"]=shift(r["available_at"])
+        x["reconciled_at"]=shift(x["reconciled_at"])
     x["provenance"]["source_url"]="https://example.invalid/"+name
     d=x["targets"][0]["target_definition"]
     raw=(name+" explicit simulated fixture records").encode();path=root/(name+".csv");path.write_bytes(raw)
@@ -33,9 +43,12 @@ def fixture(root,name,candidates):
 class TestV2(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.root=Path(self.tmp.name);self.q=self.root/"batch.sqlite"
-        self.a,self.s,self.raw=fixture(self.root,"A",["poisson_bounded","nb_bounded"])
+        self.a,self.s,self.raw=fixture(self.root,"A",["recent","development_recent"])
+        b,bs,_=fixture(self.root,"B",["recent"])
         self.transfer={"source_url":"https://example.invalid/B","definition":self.a["targets"][0]["target_definition"],
-                       "shapes":v._shape(self.a)[3],"preregistration_ref":"synthetic pretest","minimum_pairs":1,"min_improvement":0}
+                       "shapes":v._shape(self.a)[3],"series_id":"count","origin_start":b["targets"][0]["origin"],"target_end":b["targets"][-1]["target_end"],
+                       "target_count":len(b["targets"]),"origin_step_seconds":86400,"expected_semantics":bs["registry_record"]["semantics"],
+                       "preregistration_ref":"synthetic pretest","minimum_pairs":1,"min_improvement":0}
         self.budget={"jobs":4,"fits":20000,"seconds":40};self.seconds={k:10 for k in v.JOBS}
     def tearDown(self):self.tmp.cleanup()
     def init(self):
@@ -49,13 +62,18 @@ class TestV2(unittest.TestCase):
         paused=v.pause(self.q,expected_checkpoint_sha256=first["checkpoint_sha256"]);before=self.q.read_bytes()
         self.assertEqual(self.step(paused),paused);self.assertEqual(before,self.q.read_bytes())
         resumed=v.resume(self.q,expected_checkpoint_sha256=paused["checkpoint_sha256"])
-        g2=self.step(resumed);self.assertIn(g2["status"],("REJECTED","WAIT_DATA"))
+        g2=self.step(resumed);self.assertEqual(g2["status"],"WAIT_DATA")
         self.assertTrue(g2["hypothesis"]["development_only"])
         old=self.q.read_bytes();self.assertEqual(self.step(g2),g2);self.assertEqual(self.q.read_bytes(),old)
         if g2["status"]=="WAIT_DATA":
             b,s,raw=fixture(self.root,"B",[g2["hypothesis"]["candidate"]])
-            with self.assertRaises(ValueError):v.attach_transfer(self.q,b,s,raw_path=raw,freeze_ref="fake",expected_checkpoint_sha256=p["checkpoint_sha256"])
-            attached=v.attach_transfer(self.q,b,s,raw_path=raw,freeze_ref="fixture frozen",expected_checkpoint_sha256=g2["checkpoint_sha256"])
+            with self.assertRaises(ValueError):v.attach_transfer(self.q,b,s,raw_path=raw,freeze_ref="fake",freeze_hypothesis_sha256=fingerprint(g2["hypothesis"]),expected_checkpoint_sha256=p["checkpoint_sha256"])
+            with self.assertRaises(ValueError):v.attach_transfer(self.q,b,s,raw_path=raw,freeze_ref="https://github.com/fixture/repo/issues/1#issuecomment-2",freeze_hypothesis_sha256="0"*64,expected_checkpoint_sha256=g2["checkpoint_sha256"])
+            # Replaying A catalog under B metadata must fail before START.
+            replay=deepcopy(self.a); replay["config"]["candidates"]=[g2["hypothesis"]["candidate"]]; replay["provenance"]=b["provenance"]
+            altered=deepcopy(s); altered["payload_sha256"]=fingerprint(replay)
+            with self.assertRaises(ValueError):v.attach_transfer(self.q,replay,altered,raw_path=raw,freeze_ref="https://github.com/fixture/repo/issues/1#issuecomment-2",freeze_hypothesis_sha256=fingerprint(g2["hypothesis"]),expected_checkpoint_sha256=g2["checkpoint_sha256"])
+            attached=v.attach_transfer(self.q,b,s,raw_path=raw,freeze_ref="https://github.com/fixture/repo/issues/1#issuecomment-2",freeze_hypothesis_sha256=fingerprint(g2["hypothesis"]),expected_checkpoint_sha256=g2["checkpoint_sha256"])
             end=self.step(self.step(attached))
             self.assertEqual(end["status"],"COMPLETE")
             self.assertFalse(end["formal_gate_advanced"])
