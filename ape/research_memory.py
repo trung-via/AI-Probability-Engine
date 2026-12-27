@@ -497,3 +497,347 @@ def verify_typed_evidence(reference):
     if canonical_json(reference) != canonical_json(rebuilt):
         raise ValueError("typed evidence content or digest mismatch")
     return rebuilt
+
+
+
+# P117-P119: private, append-only evidence projection; existing R1 registry and
+# typed receipts remain unchanged. A verified inventory archive is NOT proof
+# of the original studies' raw data, model execution, or scientific validity.
+_MEMORY_VERSION = "APE.ResearchMemory.v1"
+_P91_MEMBERS = frozenset(("research_inventory.json", "algorithm_capability_matrix.json",
+                          "integration_backlog.json", "research_gap_report.md",
+                          "verification.json", "build_inventory.py"))
+_MEMORY_ARCHIVE_CAP = 32 * 1024 * 1024
+_MEMORY_TOTAL_CAP = 64 * 1024 * 1024
+_MEMORY_MEMBER_CAP = 32 * 1024 * 1024
+
+
+def _memory_fields(value, keys):
+    if type(value) is not dict or set(value) != set(keys.split()):
+        raise ValueError("unexpected research memory fields")
+
+
+def _memory_text(value, maximum=10000):
+    if type(value) is not str or not value.strip() or len(value) > maximum:
+        raise ValueError("invalid research memory text")
+    return value
+
+
+def _memory_digest(value):
+    if type(value) is not str or len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
+        raise ValueError("invalid research memory digest")
+    return value
+
+
+def _memory_id(value):
+    if type(value) is not int or not 0 < value <= 10**18:
+        raise ValueError("invalid receipt ID")
+    return value
+
+
+def _memory_receipt(value):
+    """Read receipt text; do not attest remote authorship or original study artifacts."""
+    import hashlib
+    _memory_fields(value, "id url created_at body")
+    n = _memory_id(value["id"])
+    if value["url"] != f"https://github.com/trung-via/AI-Probability-Engine/issues/13#issuecomment-{n}":
+        raise ValueError("receipt source mismatch")
+    timestamp(value["created_at"])
+    text = _memory_text(value["body"], 200000)
+    return {**value, "body_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
+
+
+def _memory_claim(value, receipt_ids):
+    _memory_fields(value, "kind text receipt_id falsification control_evidence")
+    if value["kind"] not in ("OBSERVATION", "HYPOTHESIS", "VERIFIED_CAUSE"):
+        raise ValueError("invalid learning claim kind")
+    if _memory_id(value["receipt_id"]) not in receipt_ids:
+        raise ValueError("claim source absent")
+    _memory_text(value["text"])
+    _memory_text(value["falsification"])
+    control = value["control_evidence"]
+    if value["kind"] == "VERIFIED_CAUSE":
+        _memory_fields(control, "receipt_id description")
+        if _memory_id(control["receipt_id"]) not in receipt_ids:
+            raise ValueError("verified cause control receipt absent")
+        _memory_text(control["description"])
+        # An explicitly linked control receipt is required, not merely a
+        # retrospective interpretation. Structural validation is not scientific proof.
+    elif control is not None:
+        raise ValueError("control evidence reserved for explicitly verified causes")
+    return value
+
+
+def _read_p91_archive(path, expected_sha256):
+    """Bounded local read, no extraction or network. Manifest digests are integrity, not authority."""
+    import hashlib
+    import io
+    import zipfile
+    from pathlib import Path
+    expected = _memory_digest(expected_sha256)
+    with Path(path).open("rb") as handle:
+        raw = handle.read(_MEMORY_ARCHIVE_CAP + 1)
+    if len(raw) > _MEMORY_ARCHIVE_CAP or hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError("inventory archive bytes mismatch or too large")
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            entries = z.infolist()
+            names = [e.filename for e in entries]
+            if (len(entries) != len(_P91_MEMBERS) or set(names) != _P91_MEMBERS
+                    or len(set(names)) != len(names)
+                    or any(e.is_dir() or e.flag_bits & 1 or e.file_size < 0
+                           or e.file_size > _MEMORY_MEMBER_CAP
+                           or e.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                           for e in entries)
+                    or sum(e.file_size for e in entries) > _MEMORY_TOTAL_CAP):
+                raise ValueError("invalid bounded inventory archive members")
+            members = {}
+            for e in entries:
+                with z.open(e) as handle:
+                    b = handle.read(_MEMORY_MEMBER_CAP + 1)
+                if len(b) != e.file_size or len(b) > _MEMORY_MEMBER_CAP:
+                    raise ValueError("inventory member size mismatch")
+                members[e.filename] = b
+    except (zipfile.BadZipFile, RuntimeError, NotImplementedError, EOFError) as exc:
+        raise ValueError("invalid inventory archive") from exc
+    verify = parse_json(members["verification.json"].decode("utf-8"))
+    hashes = verify["artifact_sha256"]
+    if (type(hashes) is not dict or set(hashes) != {"research_inventory.json",
+                                                    "algorithm_capability_matrix.json",
+                                                    "integration_backlog.json",
+                                                    "research_gap_report.md"}):
+        raise ValueError("inventory manifest members mismatch")
+    for name, digest in hashes.items():
+        if hashlib.sha256(members[name]).hexdigest() != _memory_digest(digest):
+            raise ValueError("inventory member digest mismatch")
+    inventory = parse_json(members["research_inventory.json"].decode("utf-8"))
+    matrix = parse_json(members["algorithm_capability_matrix.json"].decode("utf-8"))
+    return inventory, matrix, hashes
+
+
+def ingest_research_inventory(archive_path, expected_sha256, supplemental=()):
+    """Build a private deterministic M12 memory snapshot from exact P91 bytes.
+
+    Supplemental entries are supplied receipt texts, never claims that their
+    reported raw archives have been reopened. Preserve 1:N associations while
+    deduplicating receipt bodies by authenticated reference identity/content.
+    """
+    inventory, matrix, hashes = _read_p91_archive(archive_path, expected_sha256)
+    if inventory.get("version") != "APE.P91.ResearchInventory.v1" or matrix.get("base") != inventory.get("base"):
+        raise ValueError("unsupported P91 inventory version or base")
+    research, capabilities = inventory.get("research"), matrix.get("capabilities")
+    if (type(research) is not list or not 1 <= len(research) <= 4096
+            or type(capabilities) is not list or len(capabilities) > 256
+            or inventory.get("core_count") != len(research)
+            or type(supplemental) not in (list, tuple) or len(supplemental) > 256):
+        raise ValueError("invalid inventory collection")
+    receipts = {}
+    origins = {}
+    records = []
+
+    def admit(raw, origin):
+        item = _memory_receipt(raw)
+        key = item["id"]
+        if key in receipts and receipts[key] != item:
+            raise ValueError("conflicting receipt ID/content")
+        receipts[key] = item
+        origins.setdefault(key, set()).add(origin)
+        return key
+
+    for row in research:
+        relations = row["receipt_evidence"]
+        if type(relations) is not list or not relations or len(relations) > 256:
+            raise ValueError("invalid receipt association")
+        ids = [admit(x, "VERIFIED_INVENTORY_ARCHIVE") for x in relations]
+        if len(ids) != len(set(ids)):
+            raise ValueError("duplicate within-study receipt association")
+        primary = _memory_id(row["primary_terminal"])
+        if primary not in ids or receipts[primary]["body_sha256"] != _memory_digest(row["receipt_body_sha256"]):
+            raise ValueError("primary receipt text mismatch")
+        records.append({
+            "research_id": row["id"], "family": row["family"], "method": row["method"],
+            "cohort": row["cohort"], "summary": row["summary"], "receipt_ids": sorted(ids),
+            "primary_receipt_id": primary, "variants": row["variants"],
+            "configuration_source": row["condition_and_result_source"],
+            "transfer_scope": row["dependence_or_variant_limit"],
+            "integration": row["integration"], "reported_artifact_ids": row["reported_library_ids"],
+            "reported_digest_tokens": row["reported_digest_tokens"],
+            "original_study_artifacts": "REFERENCE_ONLY_NOT_REOPENED",
+            "claims": [], "origin": "P91"
+        })
+    original_ids = set(receipts)
+    if (len(original_ids) != inventory.get("original_receipt_count")
+            or sum(len(r["variants"]) for r in records) != inventory.get("variants_count")):
+        raise ValueError("inventory count mismatch")
+    for entry in supplemental:
+        _memory_fields(entry, "research_id family method cohort summary receipt configuration_source transfer_scope claims reported_artifact_ids reported_digest_tokens")
+        key = admit(entry["receipt"], "SUPPLIED_RECEIPT_TEXT")
+        records.append({k: entry[k] for k in ("research_id", "family", "method", "cohort",
+                                              "summary", "configuration_source", "transfer_scope",
+                                              "claims", "reported_artifact_ids", "reported_digest_tokens")}
+                       | {"receipt_ids": [key], "primary_receipt_id": key, "variants": [],
+                          "integration": None, "original_study_artifacts": "REFERENCE_ONLY_NOT_REOPENED",
+                          "origin": "SUPPLEMENTAL"})
+    body = {"version": _MEMORY_VERSION, "source_archive_sha256": expected_sha256,
+            "source_member_sha256s": hashes, "inventory_base": inventory["base"],
+            "records": sorted(records, key=lambda x: x["research_id"]),
+            "receipts": [{**receipts[k], "text_sources": sorted(origins[k])} for k in sorted(receipts)],
+            "capabilities": sorted(capabilities, key=lambda x: x["id"]),
+            "p91_unique_receipts": len(original_ids), "p91_associations": sum(len(r["receipt_ids"]) for r in records if r["origin"] == "P91"),
+            "p91_variants": inventory["variants_count"], "formal_gates_advanced": False}
+    return seal_research_memory(body)
+
+
+def seal_research_memory(body):
+    """Seal a structural snapshot; verification is not remote authentication."""
+    _memory_fields(body, "version source_archive_sha256 source_member_sha256s inventory_base records receipts capabilities p91_unique_receipts p91_associations p91_variants formal_gates_advanced")
+    if body["version"] != _MEMORY_VERSION or body["formal_gates_advanced"] is not False:
+        raise ValueError("unsupported research memory version or gate claim")
+    _memory_digest(body["source_archive_sha256"])
+    _memory_text(body["inventory_base"], 128)
+    hashes = body["source_member_sha256s"]
+    if type(hashes) is not dict or set(hashes) != {"research_inventory.json", "algorithm_capability_matrix.json", "integration_backlog.json", "research_gap_report.md"}:
+        raise ValueError("invalid inventory member digest mapping")
+    for digest in hashes.values():
+        _memory_digest(digest)
+    records, receipts, caps = (body[k] for k in ("records", "receipts", "capabilities"))
+    if (type(records) is not list or not 1 <= len(records) <= 4352 or type(receipts) is not list
+            or not 1 <= len(receipts) <= 100000 or type(caps) is not list or len(caps) > 256):
+        raise ValueError("invalid memory collections")
+    by_id = {}
+    for receipt in receipts:
+        _memory_fields(receipt, "id url created_at body body_sha256 text_sources")
+        rebuilt = _memory_receipt({k: receipt[k] for k in ("id", "url", "created_at", "body")})
+        if rebuilt["body_sha256"] != receipt["body_sha256"] or receipt["id"] in by_id:
+            raise ValueError("duplicate or altered receipt")
+        sources = receipt["text_sources"]
+        if type(sources) is not list or not sources or sources != sorted(set(sources)) or not set(sources) <= {"VERIFIED_INVENTORY_ARCHIVE", "SUPPLIED_RECEIPT_TEXT"}:
+            raise ValueError("invalid receipt text provenance")
+        by_id[receipt["id"]] = receipt
+    if list(by_id) != sorted(by_id):
+        raise ValueError("noncanonical receipt order")
+    seen = set()
+    p91_ids = set()
+    p91_count = variants = 0
+    all_ids = set()
+    for record in records:
+        _memory_fields(record, "research_id family method cohort summary receipt_ids primary_receipt_id variants configuration_source transfer_scope integration reported_artifact_ids reported_digest_tokens original_study_artifacts claims origin")
+        for k in ("research_id", "family", "method", "cohort", "summary", "configuration_source", "transfer_scope"):
+            _memory_text(record[k])
+        rid = record["research_id"]
+        if rid in seen:
+            raise ValueError("duplicate research ID")
+        seen.add(rid)
+        ids = record["receipt_ids"]
+        if (type(ids) is not list or not ids or any(type(i) is not int for i in ids)
+                or ids != sorted(set(ids)) or not set(ids) <= set(by_id)
+                or _memory_id(record["primary_receipt_id"]) not in ids):
+            raise ValueError("invalid memory receipt links")
+        all_ids.update(ids)
+        if record["original_study_artifacts"] != "REFERENCE_ONLY_NOT_REOPENED":
+            raise ValueError("unsupported study artifact verification claim")
+        if record["origin"] not in ("P91", "SUPPLEMENTAL"):
+            raise ValueError("invalid record origin")
+        source = "VERIFIED_INVENTORY_ARCHIVE" if record["origin"] == "P91" else "SUPPLIED_RECEIPT_TEXT"
+        if any(source not in by_id[i]["text_sources"] for i in ids):
+            raise ValueError("inconsistent receipt source")
+        if type(record["variants"]) is not list or len(record["variants"]) > 256:
+            raise ValueError("invalid variants")
+        variant_ids = set()
+        for variant in record["variants"]:
+            _memory_fields(variant, "id status receipt")
+            _memory_text(variant["id"])
+            _memory_text(variant["status"])
+            # P91 can point at a retained variant receipt not in this row's
+            # own association list; it must still exist somewhere in the archive.
+            if variant["id"] in variant_ids or _memory_id(variant["receipt"]) not in by_id:
+                raise ValueError("invalid variant receipt reference")
+            variant_ids.add(variant["id"])
+        if record["origin"] == "P91":
+            p91_ids.update(ids)
+            p91_count += len(ids)
+            variants += len(record["variants"])
+            if type(record["integration"]) is not dict:
+                raise ValueError("missing P91 integration metadata")
+        elif record["variants"] or record["integration"] is not None:
+            raise ValueError("supplemental cannot claim P91 integration")
+        for k in ("reported_artifact_ids", "reported_digest_tokens"):
+            if type(record[k]) is not list or len(record[k]) > 4096:
+                raise ValueError("invalid artifact references")
+            for item in record[k]:
+                if k == "reported_artifact_ids":
+                    _memory_text(item, 256)
+                else:
+                    # Preserve reported spelling; unlike verified bytes, an
+                    # archival digest token may have uppercase hex.
+                    _memory_digest(_memory_text(item, 64).lower())
+        if type(record["claims"]) is not list or len(record["claims"]) > 128:
+            raise ValueError("invalid learning claims")
+        for claim in record["claims"]:
+            _memory_claim(claim, ids)
+    if ([r["research_id"] for r in records] != sorted(seen) or all_ids != set(by_id)
+            or (len(p91_ids), p91_count, variants) != (body["p91_unique_receipts"], body["p91_associations"], body["p91_variants"])
+            or any(type(body[k]) is not int for k in ("p91_unique_receipts", "p91_associations", "p91_variants"))):
+        raise ValueError("memory counts/order or dangling receipt mismatch")
+    cap_ids = []
+    for cap in caps:
+        if type(cap) is not dict:
+            raise ValueError("invalid capability metadata")
+        cap_ids.append(_memory_text(cap.get("id"), 256))
+    if cap_ids != sorted(set(cap_ids)):
+        raise ValueError("duplicate or noncanonical capabilities")
+    sealed = parse_json(canonical_json(body))
+    return {**sealed, "memory_sha256": fingerprint(sealed)}
+
+
+def verify_research_memory(memory):
+    if type(memory) is not dict or "memory_sha256" not in memory:
+        raise ValueError("unsupported research memory")
+    rebuilt = seal_research_memory({k: v for k, v in memory.items() if k != "memory_sha256"})
+    if canonical_json(memory) != canonical_json(rebuilt):
+        raise ValueError("memory digest mismatch")
+    return rebuilt
+
+
+def rank_research_proposals(memory, proposals):
+    """Advisory deterministic retrieval, not scientific selection or dispatch."""
+    snapshot = verify_research_memory(memory)
+    if type(proposals) not in (list, tuple) or not 1 <= len(proposals) <= 256:
+        raise ValueError("expected bounded proposals")
+    normalize = lambda s: " ".join(s.casefold().split())
+    results, seen = [], set()
+    for proposal in proposals:
+        _memory_fields(proposal, "proposal_id family method cohort novelty decision cheap_test information transfer cost")
+        for key in ("proposal_id", "family", "method", "cohort", "novelty", "decision", "cheap_test"):
+            _memory_text(proposal[key])
+        pid = proposal["proposal_id"]
+        if pid in seen:
+            raise ValueError("duplicate proposal ID")
+        seen.add(pid)
+        for key in ("information", "transfer", "cost"):
+            if type(proposal[key]) is not int or not 0 <= proposal[key] <= 3:
+                raise ValueError("invalid advisory ordinal priority")
+        key = tuple(normalize(proposal[k]) for k in ("family", "method", "cohort"))
+        matching = []
+        for record in snapshot["records"]:
+            record_key = tuple(normalize(record[k]) for k in ("family", "method", "cohort"))
+            if key[0] != record_key[0]:
+                continue
+            relation = ("EXACT_DUPLICATE" if key == record_key else
+                        "SAME_METHOD_NEW_COHORT" if key[1] == record_key[1] else
+                        "SAME_FAMILY")
+            matching.append({"research_id": record["research_id"], "relation": relation,
+                             "summary": record["summary"], "receipt_ids": record["receipt_ids"],
+                             "claims": record["claims"], "transfer_scope": record["transfer_scope"],
+                             "configuration_source": record["configuration_source"],
+                             "original_study_artifacts": record["original_study_artifacts"]})
+        duplicate = any(m["relation"] == "EXACT_DUPLICATE" for m in matching)
+        order = {"EXACT_DUPLICATE": 0, "SAME_METHOD_NEW_COHORT": 1, "SAME_FAMILY": 2}
+        results.append({"proposal": proposal, "status": "DUPLICATE_REVIEW_EXISTING" if duplicate else "DISTINCT_REVIEW_ONLY",
+                        "matches": sorted(matching, key=lambda m: (order[m["relation"]], m["research_id"])),
+                        "advisory_score": proposal["information"] + proposal["transfer"] - proposal["cost"],
+                        "automatic_dispatch": False})
+    results.sort(key=lambda r: (r["status"] == "DUPLICATE_REVIEW_EXISTING", -r["advisory_score"], r["proposal"]["cost"], r["proposal"]["proposal_id"]))
+    body = {"version": "APE.ResearchProposalRetrieval.v1", "memory_sha256": snapshot["memory_sha256"],
+            "proposals": results, "formal_gates_advanced": False}
+    return {**parse_json(canonical_json(body)), "report_sha256": fingerprint(body)}
