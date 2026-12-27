@@ -7,7 +7,8 @@ from pathlib import Path
 
 from ape.core import canonical_json, fingerprint
 from ape.research_memory import (ingest_research_inventory, rank_research_proposals,
-                                 seal_research_memory, verify_research_memory)
+                                 seal_research_memory, verify_research_memory,
+                                 verify_research_memory_archive, research_replay_key)
 
 
 def receipt(n=101, body="Original receipt text, not raw study data"):
@@ -75,9 +76,11 @@ def supplemental(r=None):
                  "falsification": "Test new independent cohort", "control_evidence": None}]}
 
 
-def proposal(pid, cohort, method="uniform baseline", family="LOTTERY", info=2, transfer=2, cost=1):
+def proposal(pid, cohort, method="uniform baseline", family="LOTTERY", info=2, transfer=2, cost=1,
+             novelty=True, replay=None):
     return {"proposal_id": pid, "family": family, "method": method, "cohort": cohort,
-            "novelty": "new dataset if cohort differs", "decision": "retain baseline if negative",
+            "novelty": "new hypothesis if material, otherwise explicit review of prior context",
+            "material_novelty": novelty, "replay_of": replay, "decision": "retain baseline if negative",
             "cheap_test": "inspect existing public receipt first", "information": info, "transfer": transfer, "cost": cost}
 
 
@@ -98,7 +101,9 @@ class ResearchInventoryMemoryTests(unittest.TestCase):
         self.assertEqual((m["p91_unique_receipts"], m["p91_associations"], m["p91_variants"]), (1, 2, 2))
         self.assertEqual(len(m["records"]), 3)
         self.assertEqual(len(m["receipts"]), 2)
-        self.assertEqual(m["receipts"][0]["text_sources"], ["VERIFIED_INVENTORY_ARCHIVE"])
+        self.assertEqual(m["provenance_status"], "STRUCTURAL_ONLY_NOT_ARCHIVE_ATTESTED")
+        self.assertEqual(m["receipts"][0]["text_sources"], ["P91_INVENTORY_REFERENCE"])
+        self.assertEqual(verify_research_memory_archive(m, self.p)["status"], "P91_LOCAL_BYTES_AND_PROJECTION_VERIFIED")
         self.assertEqual(m["receipts"][1]["text_sources"], ["SUPPLIED_RECEIPT_TEXT"])
         self.assertTrue(all(r["original_study_artifacts"] == "REFERENCE_ONLY_NOT_REOPENED" for r in m["records"]))
         self.assertEqual(verify_research_memory(m), m)
@@ -171,7 +176,9 @@ class ResearchInventoryMemoryTests(unittest.TestCase):
 
     def test_duplicate_distinct_and_stable_order(self):
         m = self.memory()
-        proposals = [proposal("duplicate", "Historical   Cohort B"), proposal("new-b", "cohort C"),
+        key = research_replay_key(m, "P97")
+        proposals = [proposal("duplicate", "Historical   Cohort B", novelty=False,
+                              replay={"research_id": "P97", "replay_key": key}), proposal("new-b", "cohort C"),
                      proposal("new-a", "cohort D"), proposal("new-family", "cohort E", family="OTHER", info=1)]
         r = rank_research_proposals(m, proposals)
         self.assertEqual(r, rank_research_proposals(m, list(reversed(proposals))))
@@ -202,6 +209,70 @@ class ResearchInventoryMemoryTests(unittest.TestCase):
                     ingest_research_inventory(self.p, sha)
         m = ingest_research_inventory(self.p, sha, [supplemental(receipt())])
         self.assertEqual(len(m["receipts"]), 1)
-        self.assertEqual(m["receipts"][0]["text_sources"], ["SUPPLIED_RECEIPT_TEXT", "VERIFIED_INVENTORY_ARCHIVE"])
+        self.assertEqual(m["receipts"][0]["text_sources"], ["P91_INVENTORY_REFERENCE", "SUPPLIED_RECEIPT_TEXT"])
         self.assertEqual(m["p91_unique_receipts"], 1)
         self.assertEqual(len(m["records"]), 3)
+
+
+    def test_verified_cause_never_admitted_from_supplied_claim(self):
+        s = supplemental()
+        s["receipt"]["body"] = "No causal control performed."
+        s["claims"][1]["kind"] = "VERIFIED_CAUSE"
+        s["claims"][1]["control_evidence"] = {"receipt_id": 102, "description": "invented control"}
+        sha = archive(self.p)
+        with self.assertRaises(ValueError):
+            ingest_research_inventory(self.p, sha, [s])
+        # Even a distinct, actually supplied receipt is not a reopened control artifact.
+        s["claims"][1]["control_evidence"]["receipt_id"] = 101
+        with self.assertRaises(ValueError):
+            ingest_research_inventory(self.p, sha, [s])
+        s["claims"][1]["kind"] = "SOURCE_REPORTED_CAUSE_UNVERIFIED"
+        s["claims"][1]["control_evidence"] = None
+        m = ingest_research_inventory(self.p, sha, [s])
+        self.assertEqual(m["records"][-1]["claims"][1]["kind"], "SOURCE_REPORTED_CAUSE_UNVERIFIED")
+
+    def test_reseal_is_not_archive_attestation(self):
+        m = self.memory()
+        forged = copy.deepcopy(m)
+        forged["receipts"][0]["body"] = "invented receipt body"
+        forged["receipts"][0]["body_sha256"] = digest(b"invented receipt body")
+        forged["records"][0]["summary"] = "invented positive result"
+        structural = seal_research_memory({k: v for k, v in forged.items() if k != "memory_sha256"})
+        self.assertEqual(verify_research_memory(structural)["provenance_status"],
+                         "STRUCTURAL_ONLY_NOT_ARCHIVE_ATTESTED")
+        with self.assertRaises(ValueError):
+            verify_research_memory_archive(structural, self.p)
+        body = {k: v for k, v in structural.items() if k != "memory_sha256"}
+        body["provenance_status"] = "P91_LOCAL_BYTES_AND_PROJECTION_VERIFIED"
+        with self.assertRaises(ValueError):
+            seal_research_memory(body)
+        # Unchanged source P91, supplemental text is explicitly outside archive check.
+        self.assertEqual(verify_research_memory_archive(m, self.p)["supplemental_status"],
+                         "SUPPLIED_TEXT_NOT_ARCHIVE_VERIFIED")
+
+    def test_malformed_text_source_fails_value_error(self):
+        m = self.memory()
+        changed = copy.deepcopy(m)
+        changed["receipts"][0]["text_sources"] = [{}]
+        with self.assertRaises(ValueError):
+            seal_research_memory({k: v for k, v in changed.items() if k != "memory_sha256"})
+
+    def test_novel_same_context_not_demoted_to_replay(self):
+        m = self.memory()
+        key = research_replay_key(m, "P97")
+        prior = {"research_id": "P97", "replay_key": key}
+        exact = proposal("replay", "historical cohort B", novelty=False, replay=prior)
+        new = proposal("new delayed", "historical cohort B", novelty=True, replay=prior)
+        new["novelty"] = "material new delayed-label and drift hypothesis; fresh evaluation needed"
+        unbound = proposal("unbound", "historical cohort B", novelty=False)
+        r = rank_research_proposals(m, [exact, new, unbound])
+        by_id = {x["proposal"]["proposal_id"]: x for x in r["proposals"]}
+        self.assertEqual(by_id["replay"]["status"], "DUPLICATE_REVIEW_EXISTING")
+        self.assertEqual(by_id["new delayed"]["status"], "SAME_CONTEXT_REVIEW")
+        self.assertEqual(by_id["unbound"]["status"], "SAME_CONTEXT_REVIEW")
+        self.assertEqual(r["proposals"][-1]["proposal"]["proposal_id"], "replay")
+        self.assertTrue(all(x["automatic_dispatch"] is False for x in r["proposals"]))
+        wrong = proposal("wrong", "historical cohort B", novelty=False,
+                         replay={"research_id": "P97", "replay_key": "0" * 64})
+        with self.assertRaises(ValueError):
+            rank_research_proposals(m, [wrong])

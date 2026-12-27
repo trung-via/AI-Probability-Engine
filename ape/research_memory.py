@@ -549,22 +549,17 @@ def _memory_receipt(value):
 
 def _memory_claim(value, receipt_ids):
     _memory_fields(value, "kind text receipt_id falsification control_evidence")
-    if value["kind"] not in ("OBSERVATION", "HYPOTHESIS", "VERIFIED_CAUSE"):
+    if value["kind"] not in ("OBSERVATION", "HYPOTHESIS", "SOURCE_REPORTED_CAUSE_UNVERIFIED"):
         raise ValueError("invalid learning claim kind")
     if _memory_id(value["receipt_id"]) not in receipt_ids:
         raise ValueError("claim source absent")
     _memory_text(value["text"])
     _memory_text(value["falsification"])
     control = value["control_evidence"]
-    if value["kind"] == "VERIFIED_CAUSE":
-        _memory_fields(control, "receipt_id description")
-        if _memory_id(control["receipt_id"]) not in receipt_ids:
-            raise ValueError("verified cause control receipt absent")
-        _memory_text(control["description"])
-        # An explicitly linked control receipt is required, not merely a
-        # retrospective interpretation. Structural validation is not scientific proof.
-    elif control is not None:
-        raise ValueError("control evidence reserved for explicitly verified causes")
+    # This reference-only projection never reopens actual control artifacts.
+    # Even a distinct receipt or supplied text claiming causality is not verification.
+    if control is not None:
+        raise ValueError("verified control artifacts are outside this reference-only projection")
     return value
 
 
@@ -648,7 +643,7 @@ def ingest_research_inventory(archive_path, expected_sha256, supplemental=()):
         relations = row["receipt_evidence"]
         if type(relations) is not list or not relations or len(relations) > 256:
             raise ValueError("invalid receipt association")
-        ids = [admit(x, "VERIFIED_INVENTORY_ARCHIVE") for x in relations]
+        ids = [admit(x, "P91_INVENTORY_REFERENCE") for x in relations]
         if len(ids) != len(set(ids)):
             raise ValueError("duplicate within-study receipt association")
         primary = _memory_id(row["primary_terminal"])
@@ -678,7 +673,8 @@ def ingest_research_inventory(archive_path, expected_sha256, supplemental=()):
                        | {"receipt_ids": [key], "primary_receipt_id": key, "variants": [],
                           "integration": None, "original_study_artifacts": "REFERENCE_ONLY_NOT_REOPENED",
                           "origin": "SUPPLEMENTAL"})
-    body = {"version": _MEMORY_VERSION, "source_archive_sha256": expected_sha256,
+    body = {"version": _MEMORY_VERSION, "provenance_status": "STRUCTURAL_ONLY_NOT_ARCHIVE_ATTESTED",
+            "source_archive_sha256": expected_sha256,
             "source_member_sha256s": hashes, "inventory_base": inventory["base"],
             "records": sorted(records, key=lambda x: x["research_id"]),
             "receipts": [{**receipts[k], "text_sources": sorted(origins[k])} for k in sorted(receipts)],
@@ -690,8 +686,9 @@ def ingest_research_inventory(archive_path, expected_sha256, supplemental=()):
 
 def seal_research_memory(body):
     """Seal a structural snapshot; verification is not remote authentication."""
-    _memory_fields(body, "version source_archive_sha256 source_member_sha256s inventory_base records receipts capabilities p91_unique_receipts p91_associations p91_variants formal_gates_advanced")
-    if body["version"] != _MEMORY_VERSION or body["formal_gates_advanced"] is not False:
+    _memory_fields(body, "version provenance_status source_archive_sha256 source_member_sha256s inventory_base records receipts capabilities p91_unique_receipts p91_associations p91_variants formal_gates_advanced")
+    if (body["version"] != _MEMORY_VERSION or body["formal_gates_advanced"] is not False
+            or body["provenance_status"] != "STRUCTURAL_ONLY_NOT_ARCHIVE_ATTESTED"):
         raise ValueError("unsupported research memory version or gate claim")
     _memory_digest(body["source_archive_sha256"])
     _memory_text(body["inventory_base"], 128)
@@ -711,7 +708,9 @@ def seal_research_memory(body):
         if rebuilt["body_sha256"] != receipt["body_sha256"] or receipt["id"] in by_id:
             raise ValueError("duplicate or altered receipt")
         sources = receipt["text_sources"]
-        if type(sources) is not list or not sources or sources != sorted(set(sources)) or not set(sources) <= {"VERIFIED_INVENTORY_ARCHIVE", "SUPPLIED_RECEIPT_TEXT"}:
+        if (type(sources) is not list or not sources or any(type(x) is not str for x in sources)
+                or sources != sorted(set(sources))
+                or not set(sources) <= {"P91_INVENTORY_REFERENCE", "SUPPLIED_RECEIPT_TEXT"}):
             raise ValueError("invalid receipt text provenance")
         by_id[receipt["id"]] = receipt
     if list(by_id) != sorted(by_id):
@@ -738,7 +737,7 @@ def seal_research_memory(body):
             raise ValueError("unsupported study artifact verification claim")
         if record["origin"] not in ("P91", "SUPPLEMENTAL"):
             raise ValueError("invalid record origin")
-        source = "VERIFIED_INVENTORY_ARCHIVE" if record["origin"] == "P91" else "SUPPLIED_RECEIPT_TEXT"
+        source = "P91_INVENTORY_REFERENCE" if record["origin"] == "P91" else "SUPPLIED_RECEIPT_TEXT"
         if any(source not in by_id[i]["text_sources"] for i in ids):
             raise ValueError("inconsistent receipt source")
         if type(record["variants"]) is not list or len(record["variants"]) > 256:
@@ -799,6 +798,57 @@ def verify_research_memory(memory):
     return rebuilt
 
 
+def verify_research_memory_archive(memory, archive_path):
+    """Reopen exact P91 bytes and compare the archive-derived projection.
+
+    The returned local verification is scoped to P91 reference text/metadata.
+    Supplemental text and all original study artifacts remain unverified.
+    A persisted report digest alone does not prove this function was executed.
+    """
+    snapshot = verify_research_memory(memory)
+    expected = ingest_research_inventory(archive_path, snapshot["source_archive_sha256"])
+    for key in ("source_archive_sha256", "source_member_sha256s", "inventory_base",
+                "capabilities", "p91_unique_receipts", "p91_associations", "p91_variants"):
+        if canonical_json(snapshot[key]) != canonical_json(expected[key]):
+            raise ValueError("P91 archive projection metadata mismatch")
+    p91_records = [record for record in snapshot["records"] if record["origin"] == "P91"]
+    if canonical_json(p91_records) != canonical_json(expected["records"]):
+        raise ValueError("P91 archive projection record mismatch")
+    # Exact associations and text are required; supplied identical supplemental
+    # text can share an ID, but cannot alter its archive-derived receipt body.
+    sources = [{**receipt, "text_sources": ["P91_INVENTORY_REFERENCE"]}
+               for receipt in snapshot["receipts"] if "P91_INVENTORY_REFERENCE" in receipt["text_sources"]]
+    if canonical_json(sources) != canonical_json(expected["receipts"]):
+        raise ValueError("P91 archive projection receipt mismatch")
+    body = {"version": "APE.ResearchMemoryArchiveVerification.v1",
+            "memory_sha256": snapshot["memory_sha256"],
+            "archive_sha256": snapshot["source_archive_sha256"],
+            "status": "P91_LOCAL_BYTES_AND_PROJECTION_VERIFIED",
+            "verified_unique_receipts": expected["p91_unique_receipts"],
+            "verified_associations": expected["p91_associations"],
+            "supplemental_status": "SUPPLIED_TEXT_NOT_ARCHIVE_VERIFIED",
+            "original_study_artifacts": "REFERENCE_ONLY_NOT_REOPENED",
+            "formal_gates_advanced": False}
+    return {**body, "verification_sha256": fingerprint(body)}
+
+
+def _research_replay_key(record, receipt):
+    return fingerprint({"key_kind": "RESEARCH_CONTEXT_RECEIPT_KEY",
+                        "research_id": record["research_id"], "family": record["family"],
+                        "method": record["method"], "cohort": record["cohort"],
+                        "primary_receipt_id": receipt["id"], "receipt_body_sha256": receipt["body_sha256"]})
+
+
+def research_replay_key(memory, research_id):
+    """Explicit prior context/receipt key; not proof of exact protocol bytes."""
+    snapshot = verify_research_memory(memory)
+    record = next((r for r in snapshot["records"] if r["research_id"] == research_id), None)
+    if record is None:
+        raise ValueError("unknown research replay reference")
+    receipt = next(r for r in snapshot["receipts"] if r["id"] == record["primary_receipt_id"])
+    return _research_replay_key(record, receipt)
+
+
 def rank_research_proposals(memory, proposals):
     """Advisory deterministic retrieval, not scientific selection or dispatch."""
     snapshot = verify_research_memory(memory)
@@ -806,8 +856,9 @@ def rank_research_proposals(memory, proposals):
         raise ValueError("expected bounded proposals")
     normalize = lambda s: " ".join(s.casefold().split())
     results, seen = [], set()
+    receipts = {r["id"]: r for r in snapshot["receipts"]}
     for proposal in proposals:
-        _memory_fields(proposal, "proposal_id family method cohort novelty decision cheap_test information transfer cost")
+        _memory_fields(proposal, "proposal_id family method cohort novelty material_novelty replay_of decision cheap_test information transfer cost")
         for key in ("proposal_id", "family", "method", "cohort", "novelty", "decision", "cheap_test"):
             _memory_text(proposal[key])
         pid = proposal["proposal_id"]
@@ -817,23 +868,44 @@ def rank_research_proposals(memory, proposals):
         for key in ("information", "transfer", "cost"):
             if type(proposal[key]) is not int or not 0 <= proposal[key] <= 3:
                 raise ValueError("invalid advisory ordinal priority")
+        if type(proposal["material_novelty"]) is not bool:
+            raise ValueError("material novelty statement required")
+        replay = proposal["replay_of"]
+        if replay is not None:
+            _memory_fields(replay, "research_id replay_key")
+            _memory_text(replay["research_id"])
+            _memory_digest(replay["replay_key"])
         key = tuple(normalize(proposal[k]) for k in ("family", "method", "cohort"))
         matching = []
+        explicit_replay = False
         for record in snapshot["records"]:
             record_key = tuple(normalize(record[k]) for k in ("family", "method", "cohort"))
             if key[0] != record_key[0]:
                 continue
-            relation = ("EXACT_DUPLICATE" if key == record_key else
-                        "SAME_METHOD_NEW_COHORT" if key[1] == record_key[1] else
-                        "SAME_FAMILY")
+            if key == record_key:
+                relation = "SAME_CONTEXT_REVIEW"
+                if replay is not None and replay["research_id"] == record["research_id"]:
+                    expected = _research_replay_key(record, receipts[record["primary_receipt_id"]])
+                    if replay["replay_key"] != expected:
+                        raise ValueError("prior research replay key mismatch")
+                    if not proposal["material_novelty"]:
+                        relation = "EXPLICIT_REPLAY_REFERENCE"
+                        explicit_replay = True
+            else:
+                relation = "SAME_METHOD_NEW_COHORT" if key[1] == record_key[1] else "SAME_FAMILY"
             matching.append({"research_id": record["research_id"], "relation": relation,
                              "summary": record["summary"], "receipt_ids": record["receipt_ids"],
                              "claims": record["claims"], "transfer_scope": record["transfer_scope"],
                              "configuration_source": record["configuration_source"],
                              "original_study_artifacts": record["original_study_artifacts"]})
-        duplicate = any(m["relation"] == "EXACT_DUPLICATE" for m in matching)
-        order = {"EXACT_DUPLICATE": 0, "SAME_METHOD_NEW_COHORT": 1, "SAME_FAMILY": 2}
-        results.append({"proposal": proposal, "status": "DUPLICATE_REVIEW_EXISTING" if duplicate else "DISTINCT_REVIEW_ONLY",
+        if replay is not None and not any(m["research_id"] == replay["research_id"] and m["relation"] in ("SAME_CONTEXT_REVIEW", "EXPLICIT_REPLAY_REFERENCE") for m in matching):
+            raise ValueError("prior research replay context mismatch")
+        same_context = any(m["relation"] == "SAME_CONTEXT_REVIEW" for m in matching)
+        order = {"EXPLICIT_REPLAY_REFERENCE": 0, "SAME_CONTEXT_REVIEW": 1,
+                 "SAME_METHOD_NEW_COHORT": 2, "SAME_FAMILY": 3}
+        status = ("DUPLICATE_REVIEW_EXISTING" if explicit_replay else
+                  "SAME_CONTEXT_REVIEW" if same_context else "DISTINCT_REVIEW_ONLY")
+        results.append({"proposal": proposal, "status": status,
                         "matches": sorted(matching, key=lambda m: (order[m["relation"]], m["research_id"])),
                         "advisory_score": proposal["information"] + proposal["transfer"] - proposal["cost"],
                         "automatic_dispatch": False})
