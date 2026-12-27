@@ -529,3 +529,182 @@ def render_dashboard_v2(entries,supervisor_entry,*,as_of,expected_sha256,stale_h
             h=s["development_rank"];o.append("<p>Selected "+safe(h["candidate"])+" | parent "+safe(h["parent_run"])+"</p>"+table(h["stats"]))
         else:o.append("<p>UNKNOWN / no hypothesis receipt</p>")
     return text+"".join(o)+"</section>"
+
+# P234-238: read-only projection of independent bounded technical campaigns.
+# No scheduler, lease mutation, fit, raw path display or worker attestation.
+CAMPAIGN_SCOPE = "Exact local technical ledger; public historical or synthetic fixture; observed process telemetry is caller-pinned, not OS attestation"
+PROCESS_SCHEMA = "APE.CampaignProcessObservation.v1"
+
+def _campaign_process(entry,*,batch,checkpoint,now):
+    if entry is None:return None
+    if type(entry) is not dict or set(entry)!={"path","sha256"}:
+        raise ValueError("exact process observation pin required")
+    path=Path(entry["path"])
+    if path.is_symlink() or not path.is_file() or not 0<path.stat().st_size<=MAX_BYTES:
+        raise ValueError("bounded regular process observation required")
+    raw=path.read_bytes();v=_pinned_json(raw,entry["sha256"])
+    fields={"schema","batch_sha256","checkpoint_sha256","pid","started_at","ended_at",
+            "elapsed_ms","cpu_ms","peak_rss_bytes","queue_wait_ms","exit_code"}
+    if type(v) is not dict or set(v)!=fields or v["schema"]!=PROCESS_SCHEMA or (v["batch_sha256"],v["checkpoint_sha256"])!=(batch,checkpoint):
+        raise ValueError("process observation does not identify actual checkpoint")
+    start,end=_utc(v["started_at"]),_utc(v["ended_at"])
+    if start>=end or end>now:raise ValueError("invalid process observation chronology")
+    pid=_integer(v["pid"]);elapsed=_integer(v["elapsed_ms"])
+    if not 1<=pid<2**32 or abs((end-start).total_seconds()*1000-elapsed)>2000:
+        raise ValueError("process identity or wall/monotonic mismatch")
+    for k in ("cpu_ms","peak_rss_bytes","queue_wait_ms"):
+        if v[k] is not None:_integer(v[k])
+    if type(v["exit_code"]) is not int:raise ValueError("process exit code not observed")
+    if _sha(path.read_bytes())!=entry["sha256"]:raise ValueError("process observation changed during read")
+    return {"observation_bytes_sha256":entry["sha256"],"pid":pid,
+            "started_at":start.isoformat(),"ended_at":end.isoformat(),"elapsed_ms":elapsed,
+            "cpu_ms":v["cpu_ms"],"peak_rss_bytes":v["peak_rss_bytes"],"queue_wait_ms":v["queue_wait_ms"],
+            "exit_code":v["exit_code"],"evidence_scope":"CALLER_PINNED_PROCESS_OBSERVATION_NOT_ATTESTED"}
+
+def read_technical_campaign_projection(entries,*,as_of,stale_hours=24):
+    """Independently reconstruct technical ledgers at their retained exact code.
+    Every entry is a quiescent local snapshot, not a live process or scheduler.
+    No caller-supplied counts, job status, source labels or report totals trusted.
+    """
+    import sqlite3
+    from contextlib import closing
+    from . import research_supervisor_v2 as supervisor
+    from . import research_benchmark_jobs_v1 as tech
+    from .core import code_fingerprint
+    if type(entries) is not list or not 1<=len(entries)<=12:raise ValueError("bounded campaign snapshot list required")
+    if type(stale_hours) is not int or not 1<=stale_hours<=8760:raise ValueError("invalid freshness window")
+    now=_utc(as_of);runtime=code_fingerprint();batches=set();intents=set();campaigns=[]
+    for e in entries:
+        base={"path","sha256","checkpoint_sha256","code_sha256","observed_at"}
+        if type(e) is not dict or set(e) not in (base,base|{"process"}):raise ValueError("exact campaign snapshot pins required")
+        for k in ("sha256","checkpoint_sha256","code_sha256"):digest(e[k])
+        if e["code_sha256"]!=runtime:raise ValueError("exact retained campaign runtime required")
+        when=_utc(e["observed_at"]);age=(now-when).total_seconds()
+        if age<0:raise ValueError("future campaign readback")
+        path,raw_sha=_snapshot_bytes(e["path"])
+        if raw_sha!=e["sha256"]:raise ValueError("campaign raw pin mismatch")
+        with closing(sqlite3.connect(path.as_uri()+"?mode=ro&immutable=1",uri=True)) as conn:
+            conn.execute("PRAGMA query_only=ON")
+            if conn.execute("PRAGMA query_only").fetchone()!=(1,):raise ValueError("query-only unavailable")
+            conn.execute("BEGIN");p,s=supervisor._state(conn)
+            if p["version"]!=tech.VERSION:raise ValueError("technical campaign only; use transfer projection separately")
+            cp=tech.checkpoint(p,s)
+            if cp["checkpoint_sha256"]!=e["checkpoint_sha256"] or p["code_sha256"]!=runtime:raise ValueError("campaign checkpoint pin mismatch")
+            batch=cp["batch_sha256"]
+            if batch in batches:raise ValueError("duplicate campaign batch")
+            batches.add(batch)
+            controls=Counter(parse_json(raw)["kind"] for (raw,) in conn.execute("SELECT payload FROM loop_events ORDER BY seq"))
+            if sum(controls.values())!=cp["event_count"]:raise ValueError("event count mismatch")
+            jobs=[];actual_fits=elapsed=cpu=0
+            for j,item in zip(p["jobs"],p["items"]):
+                ident=digest(j["job_id"]);intent=digest(j["run_intent_sha256"])
+                if intent in intents:raise ValueError("duplicate research fit intent across campaigns")
+                intents.add(intent);r=s["receipts"].get(ident);failed=s["failures"].get(ident)
+                active=bool(s["active"] and s["active"]["job"]["job_id"]==ident)
+                done=set(s["receipts"]);deps=set(j["dependencies"])
+                if r:
+                    phase="COMPLETE";run=_ledger_benchmark(r["result"])
+                    # The supervisor replay already independently rebuilt these
+                    # comparison groups from the exact paired rows. Keep groups
+                    # separate; compare a common cohort only; no default choice.
+                    rank=[]
+                    for g in r["result"]["comparison_groups"]:
+                        rows=[{"candidate":x["candidate_id"],"common_count":_integer(x["common_count"]),
+                            "paired_count":_integer(x["paired_count"]),"fallback":_integer(x["fallback"]),
+                            "common_loss":None if x["common_candidate_loss"] is None else _num(x["common_candidate_loss"]),
+                            "common_baseline_loss":None if x["common_baseline_loss"] is None else _num(x["common_baseline_loss"]),
+                            "common_adverse":_integer(x["common_adverse"])} for x in g["candidates"]]
+                        rows.sort(key=lambda x:(x["common_loss"] is None,x["common_loss"] or 0,x["candidate"]))
+                        rank.append({"group_sha256":fingerprint({k:g[k] for k in ("series_id","target_definition","horizon_seconds","representation","shape_sha256","metric")}),
+                            "metric":g["metric"],"common_count":len(g["common_target_ids"]),"rows":rows})
+                    run["common_cohort_rank"]=rank
+                    actual_fits+=run["actual_fits"];elapsed+=_integer(r["elapsed_ms"]);cpu+=_integer(r["cpu_ms"])
+                    receipt=digest(r["receipt_id"])
+                    if cp["receipts"].get(ident)!=receipt:raise ValueError("campaign receipt pin mismatch")
+                else:
+                    phase="UNKNOWN_EFFECT" if failed else "RUNNING" if active else "READY" if cp["next_job"]==j else "BLOCKED_PARENT" if deps&set(s["failures"]) else "WAIT_PARENT" if not deps<=done else "NOT_RUN"
+                    run=None;receipt=None
+                source=item["source"];reg=source["registry_record"]
+                jobs.append({"job_id":ident,"run_intent_sha256":intent,"parents":[digest(x) for x in j["dependencies"]],
+                    "scope":j["scope"],"state":phase,"reserved_fit_capacity":j["fits"],"reserved_seconds_capacity":j["seconds"],
+                    "actual_fits":None if r is None else run["actual_fits"],
+                    "elapsed_ms":None if r is None else r["elapsed_ms"],"cpu_ms":None if r is None else r["cpu_ms"],
+                    "receipt_id":receipt,"source":{**_source_projection(source),
+                        "semantic_sha256":digest(reg["semantic_sha256"]),
+                        "source_family_sha256":fingerprint(reg["semantics"]["source_family"])},
+                    "run":run})
+            if (actual_fits!=cp["actual_fits_completed"] or elapsed!=cp["elapsed_ms_completed"] or actual_fits>cp["reserved_fits"]
+                or len(s["receipts"])+len(s["failures"])+int(bool(s["active"]))!=cp["reserved_jobs"]):
+                raise ValueError("campaign completed/reserved counters differ")
+            obs=_campaign_process(e.get("process"),batch=batch,checkpoint=cp["checkpoint_sha256"],now=now)
+            if obs is not None:
+                if _utc(obs["ended_at"])>when:raise ValueError("process completed after snapshot readback")
+                if obs["elapsed_ms"]+2000<elapsed or (obs["cpu_ms"] is not None and obs["cpu_ms"]+2000<cpu):
+                    raise ValueError("process measurement contradicts completed ledger handlers")
+            campaigns.append({"snapshot_sha256":raw_sha,"code_sha256":runtime,"observed_at":when.isoformat(),
+                "freshness":"STALE_READBACK" if age>stale_hours*3600 else "VERIFIED_READBACK",
+                "batch_sha256":batch,"checkpoint_sha256":cp["checkpoint_sha256"],"status":cp["status"],
+                "jobs":jobs,"budget":p["budget"],"reserved":{"jobs":cp["reserved_jobs"],"fits":cp["reserved_fits"],"seconds":cp["reserved_seconds"]},
+                "actual_completed_fits":actual_fits,"elapsed_handler_ms_completed":elapsed,"cpu_ms_completed":cpu,
+                "unresolved_usage":"UNKNOWN" if s["active"] or s["failures"] else "NO_ACTIVE_OR_UNKNOWN_EFFECT",
+                "control_counts":dict(sorted(controls.items())),"resource_observation":{
+                    "available_workers":cp["resource_observation"]["available_workers"],
+                    "sampled_free_memory_bytes":cp["resource_observation"]["sampled_free_memory_bytes"]},
+                "process":obs})
+        if _snapshot_bytes(path)[1]!=raw_sha:raise ValueError("campaign snapshot changed during read")
+    overlap=[]
+    # Only caller observed process intervals. Never infer overlap from arbitrary
+    # ledger timestamps, lease durations or summed cooperative budgets.
+    for i,a in enumerate(campaigns):
+        for b in campaigns[i+1:]:
+            x,y=a["process"],b["process"]
+            if x is None or y is None:continue
+            start=max(_utc(x["started_at"]),_utc(y["started_at"]))
+            end=min(_utc(x["ended_at"]),_utc(y["ended_at"]))
+            if start<end:
+                if x["pid"]==y["pid"]:raise ValueError("same PID overlapping campaign observations")
+                overlap.append({"first_batch":a["batch_sha256"],"second_batch":b["batch_sha256"],
+                    "overlap_ms":int((end-start).total_seconds()*1000),
+                    "job_scopes":sorted(set(j["scope"] for c in (a,b) for j in c["jobs"])),
+                    "evidence_scope":"CALLER_OBSERVED_PROCESS_OVERLAP_NOT_SCIENTIFIC_INDEPENDENCE"})
+    body={"version":"APE.OperationalDashboard.v3.TechnicalCampaigns","as_of":now.isoformat(),
+        "scope":CAMPAIGN_SCOPE,"campaigns":campaigns,"observed_process_overlap":overlap,
+        "process_coverage":{"observed":sum(c["process"] is not None for c in campaigns),"total":len(campaigns)},
+        "scientific_independence":"NOT_ESTABLISHED","formal_gate_advanced":False,"live_forecast_history":"UNKNOWN_NOT_ACCESSED"}
+    return {**body,"dashboard_sha256":fingerprint(body)}
+
+def render_technical_campaign_dashboard(entries,*,as_of,expected_sha256,stale_hours=24):
+    """Render only reconstructed exact pins, not arbitrary resealed caller JSON."""
+    digest(expected_sha256)
+    report=read_technical_campaign_projection(entries,as_of=as_of,stale_hours=stale_hours)
+    if report["dashboard_sha256"]!=expected_sha256:raise ValueError("campaign dashboard pin mismatch")
+    def safe(v):return html.escape(str(v))
+    def table(rows):
+        if not rows:return "<p>UNKNOWN / no rows</p>"
+        keys=list(rows[0])
+        return "<table><tr>"+"".join("<th>"+safe(k)+"</th>" for k in keys)+"</tr>"+"".join(
+            "<tr>"+"".join("<td>"+safe(row[k])+"</td>" for k in keys)+"</tr>" for row in rows)+"</table>"
+    parts=["<!doctype html><meta charset=utf-8><title>APE Campaign Dashboard</title>",
+        "<style>body{font:15px system-ui;background:#102030;color:#ecf6fa;margin:22px}section{background:#173349;border-radius:12px;padding:18px;margin:14px 0}h2{color:#8ce3d1}table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:5px;border-bottom:1px solid #536b7b;overflow-wrap:anywhere}small,p{overflow-wrap:anywhere}.warn{color:#ffd18c}</style>",
+        "<h1>APE | bounded offline research campaigns</h1><p>"+safe(report["scope"])+"</p>",
+        "<p class=warn>Historical research and fixtures only. No production, prospective or gate promotion. Process observations are not attested; no scientific independence inferred.</p>",
+        "<section><h2>Process coverage and observed overlaps</h2><p>"+safe(report["as_of"])+" | "+safe(report["process_coverage"])+"</p>",
+        table(report["observed_process_overlap"]),"</section>"]
+    for c in report["campaigns"]:
+        parts.append("<section><h2>"+safe(c["status"])+" | "+safe(c["freshness"])+"</h2>")
+        parts.append("<small>Batch "+safe(c["batch_sha256"])+" | checkpoint "+safe(c["checkpoint_sha256"])+" | bytes "+safe(c["snapshot_sha256"])+"</small>")
+        for k in ("observed_at","budget","reserved","actual_completed_fits","elapsed_handler_ms_completed","cpu_ms_completed","unresolved_usage","control_counts","resource_observation","process"):
+            value=c[k] if c[k] is not None else "UNKNOWN_NOT_OBSERVED";parts.append("<p>"+safe(k)+": "+safe(value)+"</p>")
+        parts.append(table([{k:j[k] for k in ("scope","state","actual_fits","elapsed_ms","cpu_ms")} for j in c["jobs"]]))
+        for j in c["jobs"]:
+            parts.append("<details><summary>Exact job, parent, receipt and source pins</summary><p>"+safe({k:j[k] for k in ("job_id","parents","receipt_id","source")})+"</p></details>")
+            if j["run"] is not None:
+                parts.append("<h3>Per-job benchmark | "+safe(j["scope"])+"</h3>")
+                for k,v in j["run"].items():
+                    if k=="common_cohort_rank":continue
+                    if k!="models":parts.append("<p>"+safe(k)+": "+safe(v)+"</p>")
+                parts.append(table(j["run"]["models"]))
+                for g in j["run"]["common_cohort_rank"]:
+                    parts.append("<h3>Descriptive same-cohort ranking (lower loss better; no automatic selection)</h3><p>"+safe(g["metric"])+" | common n="+safe(g["common_count"])+"</p>"+table(g["rows"]))
+        parts.append("</section>")
+    return "".join(parts)
