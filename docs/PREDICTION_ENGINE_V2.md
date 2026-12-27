@@ -19,8 +19,12 @@ helper. Identical rerun on the same source revision and input returns the same
 file digest; conflicting output fails. The report also has a canonical
 content digest; the file digest includes that digest field. Verify
 recomputes committed score-pair/summary semantics from the included available
-outcome rows, source/model lineage and hashes. It does not prove external
-authenticity or reconstruct the full original input snapshot from a digest.
+outcome rows, source/model lineage and hashes. Detached verify checks structural
+integrity only; it lacks the full revision catalog and cannot validate fitted
+labels against it. The normal run/reconciliation checks each admitted fitted
+row against the supplied latest actually available revision at the fitting
+cutoff. Neither path proves external authenticity or reconstructs the full
+original input snapshot from a digest.
 
 To obtain a complete inspectable JSON example of the input schema:
 ```python
@@ -64,7 +68,10 @@ digest, availability at/before origin, distribution, uncertainty semantics,
 PREDICT/BASELINE/ABSTAIN and reason. It cannot advance a formal gate. Its
 associated source and model body are included; rehashed inconsistent
 fitting lineage, wrong fallback or future labels are rejected on
-reconciliation. The model never asserts timestamp authenticity.
+reconciliation. Rehashed alias IDs cannot duplicate a logical target (same
+series, definition, horizon, representation and origin); fitted rows also
+require unique logical identity and consistent IDs across receipts. The model
+never asserts timestamp authenticity.
 
 ## Representations and objectives
 | spec.kind | Additional shape | Distribution | Primary loss |

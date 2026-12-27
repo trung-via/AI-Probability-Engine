@@ -47,6 +47,10 @@ def _key(t):
     return (t["series_id"], t["target_definition"], t["horizon_seconds"], fingerprint(t["spec"]))
 
 
+def _logical_identity(t):
+    return (_key(t), t["origin"])
+
+
 def dataset(targets, observations):
     """Strict target/unit/label-revision identity. A missing row is UNKNOWN."""
     if type(targets) is not list or not 1 <= len(targets) <= MAX_TARGETS:
@@ -55,7 +59,7 @@ def dataset(targets, observations):
         raise ValueError("bounded observation revision list required")
     ts = sorted([target(t) for t in targets], key=lambda t: (t["origin"], t["target_id"]))
     by_id = {t["target_id"]: t for t in ts}
-    if len(by_id) != len(ts) or len({(_key(t), t["origin"]) for t in ts}) != len(ts):
+    if len(by_id) != len(ts) or len({_logical_identity(t) for t in ts}) != len(ts):
         raise ValueError("duplicate target or ambiguous series/horizon/representation at origin")
     revisions, known_keys = defaultdict(list), set()
     for r in observations:
@@ -227,7 +231,7 @@ def _loss(pred, label):
         return None, "NONFINITE_OR_UNAVAILABLE_SCORE"
 
 
-def _verify_source(source):
+def _verify_source(source, revisions, *, verify_fit_catalog):
     fields(source, ("target", "provenance", "train", "development", "excluded", "raw_boundary"))
     current = target(source["target"])
     if current != source["target"]:
@@ -237,7 +241,8 @@ def _verify_source(source):
     origin = _utc(source["raw_boundary"]["origin"])
     if not dev < origin or origin != current["origin"]:
         raise ValueError("invalid source raw origin boundaries")
-    seen = set()
+    seen = {current["target_id"]}
+    logical_seen = {_logical_identity(current)}
     for part, edge in (("train", dev), ("development", origin)):
         if type(source[part]) is not list:
             raise ValueError("invalid fitted partition")
@@ -248,14 +253,19 @@ def _verify_source(source):
             avail = _utc(r["available_at"])
             ident = t["target_id"]
             order = (t["origin"], ident)
-            if (t != r["target"] or ident in seen or _key(t) != _key(current)
+            if (t != r["target"] or ident in seen or _logical_identity(t) in logical_seen or _key(t) != _key(current)
                     or t["origin"] >= edge or t["target_end"] >= edge
                     or not t["target_end"] <= avail < edge or avail != r["available_at"]
                     or part == "development" and t["origin"] < dev
                     or outcome(t["spec"], r["label"]) is None or previous is not None and order <= previous):
                 raise ValueError("future, ambiguous or incompatible fitting evidence")
             identifier(r["revision_id"])
+            if verify_fit_catalog:
+                actual, _ = _admit(t, revisions, edge)
+                if actual != r:
+                    raise ValueError("fitted label contradicts available revision catalog")
             seen.add(ident)
+            logical_seen.add(_logical_identity(t))
             previous = order
     if type(source["excluded"]) is not list:
         raise ValueError("invalid exclusion ledger")
@@ -303,10 +313,15 @@ def _verify_model(wrapper, p, source):
         raise ValueError("fitted model has no admitted training labels")
 
 
-def reconcile_issued(issuances, revisions, *, reconciled_at):
-    """Reconcile a committed schedule, preserve unknowns, no model fitting."""
+def reconcile_issued(issuances, revisions, *, reconciled_at, verify_fit_catalog=True):
+    """Reconcile without fitting. Default checks admitted rows against the
+    supplied revision catalog at their actual fit boundaries. Detached
+    report verification has only paired outcomes, not that catalog, and
+    explicitly opts out of catalog checks; structural checks still apply.
+    """
     cutoff = _utc(reconciled_at)
-    unique, targets_seen, pairs = {}, set(), []
+    unique, targets_seen, logical_seen, pairs = {}, set(), set(), []
+    registered_ids, registered_logical = {}, {}
     for issuance in issuances:
         fields(issuance, ("source", "source_sha256", "forecasts", "issuance_sha256"))
         body = {k:v for k,v in issuance.items() if k!="issuance_sha256"}
@@ -318,7 +333,15 @@ def reconcile_issued(issuances, revisions, *, reconciled_at):
                 raise ValueError("conflicting duplicate issuance")
             continue
         unique[ident] = issuance
-        available = _verify_source(issuance["source"])
+        source = issuance["source"]
+        available = _verify_source(source, revisions, verify_fit_catalog=verify_fit_catalog)
+        for t in [source["target"]] + [r["target"] for r in source["train"] + source["development"]]:
+            tid, logical = t["target_id"], _logical_identity(t)
+            if (tid in registered_ids and registered_ids[tid] != t
+                    or logical in registered_logical and registered_logical[logical] != tid):
+                raise ValueError("conflicting issue or fitting target logical identity")
+            registered_ids[tid] = t
+            registered_logical[logical] = tid
         forecasts, wrappers = {}, {}
         for wrapper in issuance["forecasts"]:
             fields(wrapper, ("prediction", "actual_model", "attempted_fit_count", "failure_reason"))
@@ -342,9 +365,10 @@ def reconcile_issued(issuances, revisions, *, reconciled_at):
                       wrappers[name]["actual_model"] != wrappers[BASELINE]["actual_model"]):
                 raise ValueError("fallback does not equal committed baseline")
         t = base["target"]
-        if t["target_id"] in targets_seen:
+        if t["target_id"] in targets_seen or _logical_identity(t) in logical_seen:
             raise ValueError("conflicting issue for same target")
         targets_seen.add(t["target_id"])
+        logical_seen.add(_logical_identity(t))
         revision = _visible(revisions, t, cutoff, inclusive=True) if cutoff >= t["target_end"] else None
         y = revision["label"] if revision else None
         b_loss, b_error = _loss(base, y)

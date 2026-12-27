@@ -196,6 +196,67 @@ class WalkForwardTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"conflicting issue"):
             reconcile_issued([issued[0],alt],revs,reconciled_at=cut)
 
+    def test_rehashed_logical_alias_and_fitted_revision_catalog(self):
+        x=fixture();r=run(x);_,revs=dataset(x["targets"],x["observations"])
+        original=r["issuances"][0];cut=x["reconciled_at"]
+        def rehash(a):
+            a["source_sha256"]=fingerprint(a["source"])
+            for w in a["forecasts"]:
+                p=w["prediction"];m=w["actual_model"]
+                p["target"]=a["source"]["target"]
+                if p["state"]!="ABSTAIN":
+                    for part,key in (("train","training_sha256"),("development","development_sha256")):
+                        m[key]=fingerprint([z for z in a["source"][part] if z["target"]["target_id"] in m[part+"_ids"]])
+                    p["model_sha256"]=fingerprint(m)
+                p["source_sha256"]=a["source_sha256"]
+                with_hash(p,"prediction_sha256")
+            return with_hash(a,"issuance_sha256")
+        alias=copy.deepcopy(original)
+        old=alias["source"]["target"]["target_id"]
+        alias["source"]["target"]["target_id"]=old+"-alias"
+        revs[old+"-alias"]=[{**v,"target_id":old+"-alias"} for v in revs[old]]
+        rehash(alias)
+        for check_catalog in (True,False):
+            with self.assertRaisesRegex(ValueError,"logical identity"):
+                reconcile_issued([original,alias],revs,reconciled_at=cut,verify_fit_catalog=check_catalog)
+        duplicate=copy.deepcopy(original)
+        row=copy.deepcopy(duplicate["source"]["train"][0])
+        tid=row["target"]["target_id"]
+        row["target"]["target_id"]=tid+"-fit-alias"
+        revs[tid+"-fit-alias"]=[{**v,"target_id":tid+"-fit-alias"} for v in revs[tid]]
+        duplicate["source"]["train"].insert(1,row)
+        rehash(duplicate)
+        with self.assertRaisesRegex(ValueError,"fitting evidence"):
+            reconcile_issued([duplicate],revs,reconciled_at=cut)
+        for part in ("train","development"):
+            source=next(i for i in r["issuances"] if i["source"]["target"]["series_id"]=="binary" and i["source"][part])
+            forged=copy.deepcopy(source)
+            forged["source"][part][0]["label"]=1-forged["source"][part][0]["label"]
+            rehash(forged)
+            with self.assertRaisesRegex(ValueError,"revision catalog"):
+                reconcile_issued([forged],revs,reconciled_at=cut)
+            # Detached checks are deliberately structural, not truth or fit replay.
+            self.assertEqual(len(reconcile_issued([forged],revs,reconciled_at=cut,verify_fit_catalog=False)),3)
+
+    def test_catalog_latest_fit_revision_and_delayed_cutoff(self):
+        x=fixture();r=run(x);_,revs=dataset(x["targets"],x["observations"])
+        a=next(i for i in r["issuances"] if i["source"]["target"]["series_id"]=="binary" and i["source"]["train"])
+        row=a["source"]["train"][0];tid=row["target"]["target_id"]
+        edge=a["source"]["raw_boundary"]["development_start"]
+        base=reconcile_issued([a],revs,reconciled_at=x["reconciled_at"])
+        amended=copy.deepcopy(revs)
+        amended[tid].append({"target_id":tid,"revision_id":"at-train-boundary","available_at":edge,"label":1-row["label"]})
+        self.assertEqual(reconcile_issued([a],amended,reconciled_at=x["reconciled_at"]),base)
+        # A known newer revision released before the actual boundary invalidates
+        # the committed old revision even when its value happens to agree.
+        amended[tid][-1]["available_at"]="2024-01-05T23:59:59Z"
+        amended[tid][-1]["label"]=row["label"]
+        with self.assertRaisesRegex(ValueError,"revision catalog"):
+            reconcile_issued([a],amended,reconciled_at=x["reconciled_at"])
+        amended[tid][-1]["label"]=None
+        with self.assertRaisesRegex(ValueError,"revision catalog"):
+            reconcile_issued([a],amended,reconciled_at=x["reconciled_at"])
+
     def test_different_coverage_not_used_for_common_candidate_comparison(self):
         report=run(fixture())
         rows=[copy.deepcopy(x) for x in report["paired_rows"] if x["series_id"]=="binary_constant"]
