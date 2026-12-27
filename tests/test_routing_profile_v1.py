@@ -1,7 +1,8 @@
 import unittest
 from copy import deepcopy
 from datetime import timedelta
-from ape.core import timestamp, fingerprint
+from ape.core import timestamp, fingerprint, canonical_json
+from hashlib import sha256
 from ape.algorithm_walk_v3 import demo_fixture
 from ape.routing_profile_v1 import route, route_all, evaluate_routing, compare_routing
 from ape.algorithm_walk_v3 import run
@@ -76,15 +77,34 @@ class RoutingTests(unittest.TestCase):
 
     def test_resealed_false_profile_and_decision_not_accepted_by_native_comparison(self):
         p=fixture();p["config"]["candidates"]=["recent"]
-        decisions=route_all(p,source());report=run(p)
-        bad=deepcopy(decisions);d=bad[0];d["profile"]["admitted_train"]+=100
-        d["decision_sha256"]=fingerprint({k:v for k,v in d.items() if k!="decision_sha256"})
-        with self.assertRaisesRegex(ValueError,"profile differs"):
-            compare_routing(bad,report,source(),"recent")
-        bad=deepcopy(decisions);d=bad[0];d["selected_candidate"]="recent" if d["selected_candidate"]!="recent" else "empirical"
-        d["decision_sha256"]=fingerprint({k:v for k,v in d.items() if k!="decision_sha256"})
-        with self.assertRaisesRegex(ValueError,"selection rule"):
-            compare_routing(bad,report,source(),"recent")
+        decisions=route_all(p,source());report=run(p);raw=canonical_json(report).encode()
+        def compare(d=decisions,r=raw,dpin=None,rpin=None):
+            return compare_routing(d,r,source(),"recent",frozen_payload=p,
+                 expected_decisions_sha256=dpin or fingerprint(d),expected_report_sha256=rpin or sha256(r).hexdigest())
+        compare()
+        for updates in ({"formal_gate_advanced":True,"fit_success":True,"expected_loss":0,"independent_preoutcome_timestamp":True},
+                        {"train_sha256":"1"*64},{"decision_origin":"1900-01-01T00:00:00Z"},{"profile":{**decisions[0]["profile"],"admitted_train":100}},
+                        {"selected_candidate":"recent" if decisions[0]["selected_candidate"]!="recent" else "empirical"},
+                        {"extra":"forged"}):
+            bad=deepcopy(decisions);d=bad[0];d.update(updates)
+            d["decision_sha256"]=fingerprint({k:v for k,v in d.items() if k!="decision_sha256"})
+            with self.assertRaisesRegex(ValueError,"decision differs"):
+                compare(d=bad)
+            with self.assertRaisesRegex(ValueError,"decision-set pin mismatch"):
+                compare(d=bad,dpin=fingerprint(decisions))
+        bad=deepcopy(report);bad["paired_rows"][0]["candidate_loss"]=-100
+        bad["run_sha256"]=fingerprint({k:v for k,v in bad.items() if k!="run_sha256"})
+        forgery=canonical_json(bad).encode()
+        with self.assertRaisesRegex(ValueError,"original report bytes pin mismatch"):
+            compare(r=forgery,rpin=sha256(raw).hexdigest())
+        with self.assertRaisesRegex(ValueError,"paired row identity, state, outcome or score mismatch"):
+            compare(r=forgery)
+        for column,value in (("candidate_state","ABSTAIN"),("outcome",1-report["paired_rows"][0]["outcome"]),
+                             ("shape_sha256","0"*64),("label_available_at","1900-01-01T00:00:00Z")):
+            bad=deepcopy(report);bad["paired_rows"][0][column]=value
+            bad["run_sha256"]=fingerprint({k:v for k,v in bad.items() if k!="run_sha256"})
+            with self.assertRaisesRegex(ValueError,"paired row"):
+                compare(r=canonical_json(bad).encode())
 
     def test_actual_native_comparison_with_unknown_outcomes_and_fixed(self):
         p=fixture(("binary","count"))

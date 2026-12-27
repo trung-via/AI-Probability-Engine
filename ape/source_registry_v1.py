@@ -117,7 +117,7 @@ def classify_recovery(before, after, transport, *, before_raw=None, after_raw=No
             raise ValueError("redirect target does not match next observed request")
         if i==0 and url!=b["source_url"]:
             raise ValueError("transport must start with declared original source")
-        if i<len(attempts)-1 and status is not None and (200<=status<300 or status in (401,403)):
+        if i<len(attempts)-1 and status is not None and (200<=status<300 or status in (401,403,451)):
             raise ValueError("cannot continue after terminal success or access denial")
         previous=loc
     schema=transport["schema_status"]
@@ -126,7 +126,7 @@ def classify_recovery(before, after, transport, *, before_raw=None, after_raw=No
     last=attempts[-1]
     if before_raw is not None:verify_snapshot(b,before_raw)
     if after_raw is not None:verify_snapshot(a,after_raw)
-    if last["status"] in (401,403):
+    if last["status"] in (401,403,451):
         result="ACCESS_DENIED_NO_RECOVERY"
     elif last["status"]!=200:
         result="NO_SUCCESSFUL_RESPONSE"

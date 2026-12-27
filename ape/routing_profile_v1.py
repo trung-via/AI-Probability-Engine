@@ -3,14 +3,15 @@ from collections import Counter, defaultdict
 from datetime import timedelta
 from math import fsum, isfinite
 from statistics import median
-from .core import fingerprint, timestamp
-from .forecast_contract import fields, identifier
+from hashlib import sha256
+from .core import fingerprint, timestamp, canonical_json, parse_json
+from .forecast_contract import fields, identifier, digest, verify_prediction
 from .validation import _utc
-from .walk_forward import dataset, walk_forward_folds, _key, _admit
-from .algorithm_walk_v3 import configuration, run
+from .walk_forward import dataset, walk_forward_folds, _key, _admit, _verify_source, _verify_model, _visible, _loss, summarize_pairs
+from .algorithm_walk_v3 import configuration, run, VERSION as WALK_VERSION
 from .algorithm_candidates_v3 import options, MAX_ROWS
 from .algorithm_registry_v3 import inventory
-from .model_registry import BASELINE
+from .model_registry import BASELINE, primary_metric
 from .source_registry_v1 import verify_source
 
 VERSION="APE.TrainOnlyRouting.v1"
@@ -184,50 +185,124 @@ def evaluate_routing(payload,source_record,fixed_candidate):
     if fixed_candidate not in payload["config"]["candidates"]:raise ValueError("fixed comparator must be declared")
     decisions=route_all(payload,source_record)
     report=run(payload)
-    return compare_routing(decisions,report,source_record,fixed_candidate)
+    raw=canonical_json(report).encode("utf-8")
+    return compare_routing(decisions,raw,source_record,fixed_candidate,
+                           frozen_payload=payload,expected_decisions_sha256=fingerprint(decisions),
+                           expected_report_sha256=sha256(raw).hexdigest())
 
-def compare_routing(decisions,report,source_record,fixed_candidate):
-    """Read exact already-produced V3 report rather than duplicate earlier fits."""
-    r=verify_source(source_record)
+def _verify_native_report(report,payload,reg):
+    """Reconcile exact original catalog/digests/forecasts/paired score rows, no fit."""
+    fields(report,("version","evidence_lane","formal_gate_advanced","protocol","protocol_sha256","snapshot_sha256",
+                   "reconciled_at","issuances","paired_rows","comparison_groups","target_count","issued_target_count",
+                   "skipped_target_ids","limitations","run_sha256"))
+    if report["version"]!=WALK_VERSION or report["evidence_lane"]!="HISTORICAL_ONLY" or report["formal_gate_advanced"] is not False:
+        raise ValueError("unsupported native report lane")
     if report["run_sha256"]!=fingerprint({k:v for k,v in report.items() if k!="run_sha256"}):
         raise ValueError("V3 report digest mismatch")
-    protocol=report["protocol"]
-    if report["protocol_sha256"]!=fingerprint(protocol):
-        raise ValueError("V3 protocol digest mismatch")
+    reg,c,opt,targets,_=_setup(payload,reg)
+    targets,revisions=dataset(payload["targets"],payload["observations"])
+    protocol={"version":WALK_VERSION,"config":c,"algorithm_options":opt,"provenance":payload["provenance"],
+              "evidence_lane":"HISTORICAL_ONLY","formal_gate_advanced":False,
+              "score_contract":"V2 same representation proper score; no cross-kind pooling"}
+    if canonical_json(report["protocol"])!=canonical_json(protocol) or report["protocol_sha256"]!=fingerprint(protocol):
+        raise ValueError("V3 protocol differs from frozen payload")
+    snapshot={"targets":targets,"observations":[r for tid in sorted(revisions) for r in revisions[tid]]}
+    cutoff=_utc(payload["reconciled_at"])
+    if report["snapshot_sha256"]!=fingerprint(snapshot) or report["reconciled_at"]!=cutoff:
+        raise ValueError("V3 snapshot/reconciliation differs from frozen payload")
+    expected_sources={}
+    for fold in walk_forward_folds(targets,c):
+        for t in fold["test"]:
+            source={"target":t,"provenance":payload["provenance"],"train":[],"development":[],"excluded":[],
+                    "raw_boundary":{"development_start":fold["development_start"],"origin":fold["origin"]}}
+            for part,edge in (("train",fold["development_start"]),("development",fold["origin"])):
+                for old in fold[part]:
+                    if _key(old)!=_key(t):continue
+                    row,error=_admit(old,revisions,edge)
+                    if row is not None:source[part].append(row)
+                    else:source["excluded"].append({"target_id":old["target_id"],"partition":part,"reason":error})
+            expected_sources[t["target_id"]]=source
+    if (type(report["target_count"]) is not int or report["target_count"]!=len(targets)
+            or type(report["issued_target_count"]) is not int or report["issued_target_count"]!=len(expected_sources)
+            or report["skipped_target_ids"]!=sorted({t["target_id"] for t in targets}-set(expected_sources))):
+        raise ValueError("V3 target roster differs from frozen payload")
+    if type(report["issuances"]) is not list or type(report["paired_rows"]) is not list:
+        raise ValueError("native report collections required")
+    issued={};paired={};expected_pairs=[];code=None
+    for issuance in report["issuances"]:
+        fields(issuance,("source","source_sha256","forecasts","issuance_sha256"))
+        source=issuance["source"];t=source["target"];tid=t["target_id"]
+        if tid in issued or tid not in expected_sources or canonical_json(source)!=canonical_json(expected_sources[tid]):
+            raise ValueError("native source differs from frozen fitted roster")
+        if issuance["source_sha256"]!=fingerprint(source) or issuance["issuance_sha256"]!=fingerprint({k:v for k,v in issuance.items() if k!="issuance_sha256"}):
+            raise ValueError("native issuance digest mismatch")
+        available=_verify_source(source,revisions,verify_fit_catalog=True)
+        forecasts={}
+        if type(issuance["forecasts"]) is not list:raise ValueError("native forecasts must be list")
+        for wrapper in issuance["forecasts"]:
+            fields(wrapper,("prediction","actual_model","attempted_fit_count","failure_reason"))
+            pred=verify_prediction(wrapper["prediction"]);name=pred["candidate_id"]
+            if name in forecasts or pred["target"]!=t or pred["source_sha256"]!=issuance["source_sha256"] or pred["available_at"]!=available or pred["protocol_sha256"]!=report["protocol_sha256"] or pred["baseline_id"]!=BASELINE:
+                raise ValueError("native prediction identity/source/protocol mismatch")
+            if code is None:code=pred["code_sha256"]
+            if pred["code_sha256"]!=code:raise ValueError("native code identity mismatch")
+            _verify_model(wrapper,pred,source)
+            forecasts[name]=(pred,wrapper)
+        if set(forecasts)!={BASELINE,*c["candidates"]}:raise ValueError("native candidate roster mismatch")
+        base,bw=forecasts[BASELINE]
+        if base["state"]=="BASELINE":raise ValueError("native baseline fallback forbidden")
+        revision=_visible(revisions,t,cutoff,inclusive=True) if cutoff>=t["target_end"] else None
+        y=revision["label"] if revision else None
+        b,be=_loss(base,y)
+        for name in c["candidates"]:
+            pred,wrapper=forecasts[name]
+            if pred["state"]=="BASELINE" and (canonical_json(pred["distribution"])!=canonical_json(base["distribution"]) or canonical_json(wrapper["actual_model"])!=canonical_json(bw["actual_model"])):
+                raise ValueError("native fallback differs from exact baseline")
+            a,ae=_loss(pred,y);common=a is not None and b is not None
+            row={"target_id":tid,"series_id":t["series_id"],"target_definition":t["target_definition"],
+                 "origin":t["origin"],"target_end":t["target_end"],"horizon_seconds":t["horizon_seconds"],
+                 "representation":t["spec"]["kind"],"shape_sha256":fingerprint(t["spec"]),"metric":primary_metric(t["spec"]),
+                 "candidate_id":name,"baseline_id":BASELINE,"candidate_state":pred["state"],"candidate_reason":pred["reason"],
+                 "baseline_state":base["state"],"outcome_status":"RESOLVED" if y is not None else "UNKNOWN",
+                 "outcome":y,"revision_id":revision["revision_id"] if revision else None,
+                 "label_available_at":revision["available_at"] if revision else None,"candidate_loss":a if common else None,
+                 "baseline_loss":b if common else None,"paired":common,"loss_error":ae or be}
+            expected_pairs.append(row);paired[tid,name]=row
+        issued[tid]=issuance
+    if set(issued)!=set(expected_sources):raise ValueError("native issuance roster incomplete")
+    if canonical_json(report["paired_rows"])!=canonical_json(expected_pairs):
+        raise ValueError("native paired row identity, state, outcome or score mismatch")
+    if canonical_json(report["comparison_groups"])!=canonical_json(summarize_pairs(expected_pairs,c["candidates"])):
+        raise ValueError("native group summary mismatch")
+    return protocol,issued,paired
+
+def compare_routing(decisions,report_bytes,source_record,fixed_candidate,*,frozen_payload,
+                    expected_decisions_sha256,expected_report_sha256):
+    """Require original bytes pin and frozen catalog; reconcile without refitting.
+
+    Pins are caller-provided, not external timestamp or signature authentication.
+    """
+    r=verify_source(source_record)
+    digest(expected_decisions_sha256);digest(expected_report_sha256)
+    if type(report_bytes) is not bytes or sha256(report_bytes).hexdigest()!=expected_report_sha256:
+        raise ValueError("V3 original report bytes pin mismatch")
+    if type(decisions) is not list or fingerprint(decisions)!=expected_decisions_sha256:
+        raise ValueError("original routing decision-set pin mismatch")
+    # Strict exact canonical equality enforces every constant, field/type, raw
+    # train hash, compatibility and selection against the actual frozen catalog.
+    expected=route_all(frozen_payload,r)
+    if canonical_json(decisions)!=canonical_json(expected):
+        raise ValueError("routing decision differs from frozen payload/rule")
+    report=parse_json(report_bytes.decode("utf-8"))
+    protocol,issued,paired=_verify_native_report(report,frozen_payload,r)
     if fixed_candidate not in protocol["config"]["candidates"]:
         raise ValueError("fixed comparator must be declared")
-    expected={"source_url":r["source_url"],"license":r["license"],"timezone":r["semantics"]["timezone"],"availability_basis":r["semantics"]["availability_basis"]}
-    if protocol["provenance"]!=expected:raise ValueError("comparison source metadata mismatch")
     decision_idx={d["target"]["target_id"]:d for d in decisions}
-    if len(decision_idx)!=len(decisions):raise ValueError("duplicate routing decisions")
-    paired={(r["target_id"],r["candidate_id"]):r for r in report["paired_rows"]}
-    issued={i["source"]["target"]["target_id"]:i for i in report["issuances"]}
-    if len(issued)!=len(report["issuances"]) or len(paired)!=len(report["paired_rows"]):
-        raise ValueError("duplicate native issuance/pair")
-    if set(decision_idx)!=set(issued):raise ValueError("routing and V3 origins mismatch")
+    if len(decision_idx)!=len(decisions) or set(decision_idx)!=set(issued):
+        raise ValueError("routing and V3 origins mismatch")
     comparisons=[]
     for t,d in decision_idx.items():
         fixed=paired[t,fixed_candidate]
-        src=issued[t]["source"];current=src["target"]
-        if d["decision_sha256"]!=fingerprint({k:v for k,v in d.items() if k!="decision_sha256"}):
-            raise ValueError("routing decision digest mismatch")
-        if (current!=d["target"] or d["source_semantic_sha256"]!=r["semantic_sha256"]
-            or d["train_cutoff"]!=src["raw_boundary"]["development_start"]
-            or d["admitted_train_sha256"]!=fingerprint(src["train"])
-            or d["config_sha256"]!=fingerprint(protocol["config"])
-            or d["options_sha256"]!=fingerprint(protocol["algorithm_options"])
-            or d["rule_sha256"]!=fingerprint(RULE)):
-            raise ValueError("routing target, train, source or protocol differs from native")
-        excluded=[x for x in src["excluded"] if x["partition"]=="train"]
-        expected_profile=_profile(current,src["train"],excluded,protocol["algorithm_options"]["period_seconds"])
-        roster=protocol["config"]["candidates"]
-        kind_by_model={e["id"]:e["target_kinds"] for e in inventory()["entries"] if e["id"] in (BASELINE,*roster)}
-        expected_compat=[{"candidate_id":name,"status":_compatible(name,current,expected_profile,protocol["algorithm_options"],protocol["config"],kind_by_model)} for name in (BASELINE,*roster)]
-        if d["profile"]!=expected_profile or d["compatibility"]!=expected_compat:
-            raise ValueError("routing profile differs from admitted native train")
-        # Content re-sealing alone cannot change selection while retaining profile.
-        if (d["selected_candidate"],d["selection_reason"])!=_select(current,d["profile"],d["compatibility"]):
-            raise ValueError("routing decision differs from declared selection rule")
         chosen=d["selected_candidate"]
         row=paired[t,chosen] if chosen not in (BASELINE,None) else None
         select_loss=(row["candidate_loss"] if row else fixed["baseline_loss"] if chosen==BASELINE else None)
@@ -252,8 +327,7 @@ def compare_routing(decisions,report,source_record,fixed_candidate):
             "routing_vs_fixed_mean_delta":fsum(x["routing_loss"]-x["fixed_loss"] for x in common)/len(common) if common else None,
             "routing_adverse_vs_baseline":sum(x["routing_loss"]>x["baseline_loss"] for x in common)})
     body={"version":"APE.RoutingComparison.v1","source_record_sha256":source_record["record_sha256"],
-          "v3_run_sha256":report["run_sha256"],"decisions":decisions,"comparisons":comparisons,"groups":summaries,
+          "v3_run_sha256":report["run_sha256"],"original_report_bytes_sha256":expected_report_sha256,"original_decisions_sha256":expected_decisions_sha256,"decisions":decisions,"comparisons":comparisons,"groups":summaries,
           "meta_learning":"NOT_ESTABLISHED","evidence_lane":"RETROSPECTIVE_ONLY",
           "formal_gate_advanced":False,"limitations":"Same-source rule benchmark; no external-source learned selector, no independent prospective timestamp."}
     return {**body,"comparison_sha256":fingerprint(body)}
-

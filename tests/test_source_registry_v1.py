@@ -50,10 +50,12 @@ class SourceTests(unittest.TestCase):
         c=source(semantics={**a["semantics"],"revision_policy":"different"})
         self.assertEqual(classify_recovery(a,c,tr)["status"],"NEW_STUDY_SEMANTICS_CHANGED")
         self.assertEqual(classify_recovery(a,source(retention="PROHIBITED"),tr)["status"],"RETENTION_UNVERIFIED_OR_PROHIBITED")
-        for status,expected in [(403,"ACCESS_DENIED_NO_RECOVERY"),(503,"NO_SUCCESSFUL_RESPONSE"),(None,"NO_SUCCESSFUL_RESPONSE")]:
+        for status,expected in [(403,"ACCESS_DENIED_NO_RECOVERY"),(451,"ACCESS_DENIED_NO_RECOVERY"),(503,"NO_SUCCESSFUL_RESPONSE"),(None,"NO_SUCCESSFUL_RESPONSE")]:
             x={"attempts":[{"url":a["source_url"],"status":status,"location":None}],"schema_status":"UNKNOWN"}
             self.assertEqual(classify_recovery(a,a,x)["status"],expected)
-        with self.assertRaises(ValueError):classify_recovery(a,a,{"attempts":[{"url":a["source_url"],"status":403,"location":None},*tr["attempts"]],"schema_status":"UNCHANGED"})
+        for denial in (401,403,451):
+            with self.assertRaises(ValueError):
+                classify_recovery(a,a,{"attempts":[{"url":a["source_url"],"status":denial,"location":None},*tr["attempts"]],"schema_status":"UNCHANGED"},before_raw=RAW,after_raw=RAW)
 
     def test_availability_proxy_not_actual_and_bad_urls(self):
         a=source();b=source(availability_verification="DOCUMENTED_AS_PUBLISHED",availability_evidence_ref="declared release ledger")
