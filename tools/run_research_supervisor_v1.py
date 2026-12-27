@@ -27,6 +27,7 @@ def main(argv=None):
         if name in ("run","pause","resume","verify-pins"):a.add_argument("--expected-checkpoint-sha256",required=name=="verify-pins")
         if name=="verify-pins":
             a.add_argument("--expected-decision-sha256",required=True);a.add_argument("--expected-run-sha256",required=True)
+            a.add_argument("--expected-historical-code-sha256");a.add_argument("--expected-historical-ledger-sha256")
     x=p.parse_args(argv)
     try:
         if x.action=="init":
@@ -36,7 +37,7 @@ def main(argv=None):
         elif x.action=="pause":r=pause(x.queue,expected_checkpoint_sha256=x.expected_checkpoint_sha256)
         elif x.action=="resume":r=resume(x.queue,expected_checkpoint_sha256=x.expected_checkpoint_sha256)
         elif x.action=="inspect":r=read_checkpoint(x.queue)
-        elif x.action=="verify-pins":r=verify_pinned_receipts(x.queue,expected_checkpoint_sha256=x.expected_checkpoint_sha256,expected_decision_sha256=x.expected_decision_sha256,expected_run_sha256=x.expected_run_sha256)
+        elif x.action=="verify-pins":r=verify_pinned_receipts(x.queue,expected_checkpoint_sha256=x.expected_checkpoint_sha256,expected_decision_sha256=x.expected_decision_sha256,expected_run_sha256=x.expected_run_sha256,expected_historical_code_sha256=x.expected_historical_code_sha256,expected_historical_ledger_sha256=x.expected_historical_ledger_sha256)
         else:r=read_receipts(x.queue)
         print(canonical_json(r));return 0
     except (OSError,ValueError,KeyError,TypeError,RecursionError,sqlite3.Error,ImportError):

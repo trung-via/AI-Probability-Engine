@@ -5,6 +5,7 @@ charged before execution, time is a cooperative cap (not an OS resource limit).
 """
 import hashlib
 import os
+import sqlite3
 import time
 import uuid
 from collections import Counter, defaultdict
@@ -13,7 +14,7 @@ from pathlib import Path
 
 from .core import canonical_json, fingerprint, parse_json, code_fingerprint
 from .research_loop_v3 import (_fields, _int, _text, _digest, _connect_existing,
-                               _schema_check, _append, MAX_DB_BYTES, MAX_PLAN_BYTES)
+                               _schema_check, _append, _regular_db, MAX_DB_BYTES, MAX_PLAN_BYTES)
 from .algorithm_walk_v3 import run as run_v3, configuration, VERSION as V3_VERSION
 from .algorithm_candidates_v3 import options
 from .validation import _utc
@@ -59,13 +60,15 @@ def source_binding(payload, *, source_url, license, raw_path=None,
         if _hash_bytes(raw_path)!=(raw_sha256,raw_size):
             raise ValueError("local source bytes differ")
         mode="PUBLIC_HISTORICAL_LOCAL_BYTES_CHECKED_AT_INIT_NOT_REMOTE_AUTHENTICATED"
-    return {"mode":mode,"source_url":source_url,"license":license,
+    binding={"mode":mode,"source_url":source_url,"license":license,
             "raw_sha256":raw_sha256,"raw_size":raw_size,"reference":reference,
             "payload_sha256":fingerprint(payload),"registry_record":registry_record}
+    return _verify_binding(payload,binding)
 
 
 def _verify_binding(payload,b):
     _fields(b,"mode source_url license raw_sha256 raw_size reference payload_sha256 registry_record")
+    _text(b["source_url"]);_text(b["license"]);_text(payload["provenance"]["availability_basis"])
     if b["payload_sha256"]!=fingerprint(payload) or any(
             b[k]!=payload["provenance"][k] for k in ("source_url","license")):
         raise ValueError("source/payload provenance mismatch")
@@ -74,18 +77,22 @@ def _verify_binding(payload,b):
             raise ValueError("fixture source claims")
     elif b["mode"]=="PUBLIC_HISTORICAL_LOCAL_BYTES_CHECKED_AT_INIT_NOT_REMOTE_AUTHENTICATED":
         _digest(b["raw_sha256"]);_int(b["raw_size"],1,MAX_RAW);_text(b["reference"])
-        if not b["source_url"].startswith("https://"):
-            raise ValueError("public source URL required")
-        if b["registry_record"] is not None:
-            from .source_registry_v1 import verify_source
-            r=verify_source(b["registry_record"])
-            if (r["snapshot_sha256"]!=b["raw_sha256"] or r["snapshot_bytes"]!=b["raw_size"]
-                    or r["source_url"]!=b["source_url"] or r["license"]!=b["license"]
-                    or r["retention"]!="ALLOWED" or r["availability_verification"]=="UNKNOWN"
-                    or r["semantics"]["target_definition"]!=payload["targets"][0]["target_definition"]
-                    or r["semantics"]["timezone"]!=payload["provenance"]["timezone"]
-                    or r["semantics"]["availability_basis"]!=payload["provenance"]["availability_basis"]):
-                raise ValueError("source registry binding differs from verified raw/protocol")
+        unknown={"","UNKNOWN","UNVERIFIED","NOT_VERIFIED","NONE","N/A"}
+        if (not b["source_url"].startswith("https://") or b["license"].strip().upper() in unknown
+                or payload["provenance"]["availability_basis"].strip().upper() in unknown
+                or b["registry_record"] is None):
+            raise ValueError("public source requires explicit licensed/availability registry evidence")
+        from .source_registry_v1 import verify_source
+        r=verify_source(b["registry_record"])
+        if (r["snapshot_sha256"]!=b["raw_sha256"] or r["snapshot_bytes"]!=b["raw_size"]
+                or r["source_url"]!=b["source_url"] or r["license"]!=b["license"]
+                or r["retention"]!="ALLOWED" or r["availability_verification"] not in
+                   ("RETROSPECTIVE_PROXY","DOCUMENTED_AS_PUBLISHED")
+                or not r["availability_evidence_ref"]
+                or r["semantics"]["target_definition"]!=payload["targets"][0]["target_definition"]
+                or r["semantics"]["timezone"]!=payload["provenance"]["timezone"]
+                or r["semantics"]["availability_basis"]!=payload["provenance"]["availability_basis"]):
+            raise ValueError("source registry binding differs from verified raw/protocol")
     else:
         raise ValueError("unknown source effect authority")
     return b
@@ -143,11 +150,15 @@ def prepare_batch(payload,source,memory,budget,job_seconds,proposal,*,scope="LOC
     return {**parse_json(canonical_json(body)),"batch_sha256":fingerprint(body)}
 
 
-def _verify_plan(plan):
+def _verify_plan(plan,*,historical_code_sha256=None):
     # Code fingerprint is intentionally frozen for continuation. A newer
     # package may inspect via a retained exact checkout; it may not resume.
     p=prepare_batch(plan["payload"],plan["source"],plan["memory"],plan["budget"],
                     plan["job_seconds"],plan["proposal"],scope=plan["execution_scope"])
+    if historical_code_sha256 is not None:
+        if _digest(historical_code_sha256)!=plan["code_sha256"]:raise ValueError("historical code pin mismatch")
+        p["code_sha256"]=historical_code_sha256
+        p["batch_sha256"]=fingerprint({k:v for k,v in p.items() if k!="batch_sha256"})
     if canonical_json(p)!=canonical_json(plan):raise ValueError("batch plan or runtime changed")
     return p
 
@@ -394,13 +405,13 @@ def _seal_receipt(plan,state,job,result,elapsed_ms):
 def _now_ns():return time.time_ns()
 
 
-def _state(conn):
+def _state(conn,*,historical_code_sha256=None):
     _schema_check(conn)
     rows=conn.execute("SELECT id,payload,digest FROM loop_manifest").fetchall()
     if len(rows)!=1 or rows[0][0]!=1:raise ValueError("missing or duplicate manifest")
     _,raw,digest=rows[0]
     if type(raw) is not str or len(raw.encode())>MAX_PLAN_BYTES:raise ValueError("invalid plan size")
-    plan=_verify_plan(parse_json(raw))
+    plan=_verify_plan(parse_json(raw),historical_code_sha256=historical_code_sha256)
     if raw!=canonical_json(plan) or digest!=plan["batch_sha256"]:raise ValueError("manifest mismatch")
     duplicate=plan["ranking"]["proposals"][0]["status"]=="DUPLICATE_REVIEW_EXISTING"
     no_novelty=not plan["proposal"]["material_novelty"]
@@ -518,16 +529,40 @@ def read_checkpoint(path):
     return _checkpoint(p,s)
 
 
-def verify_pinned_receipts(path,*,expected_checkpoint_sha256,expected_decision_sha256,expected_run_sha256):
-    """Verify separately supplied exact pins; never re-fit or self-attest."""
-    with closing(_connect_existing(path)) as conn,conn:
-        conn.execute("BEGIN");p,s=_state(conn)
+def _ledger_sha(path):
+    path=_regular_db(path)
+    with path.open("rb") as f:raw=f.read(MAX_DB_BYTES+1)
+    if len(raw)>MAX_DB_BYTES:raise ValueError("historical ledger exceeds bound")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def verify_pinned_receipts(path,*,expected_checkpoint_sha256,expected_decision_sha256,expected_run_sha256,expected_historical_code_sha256=None,expected_historical_ledger_sha256=None):
+    """Read-only exact pin validation, including older code when explicitly pinned.
+
+    Historical mode reconstructs the old manifest with only its supplied code
+    fingerprint and validates it using current strict source rules. It cannot
+    be used by reservation/control methods, never fits, and does not attest
+    execution under the current code.
+    """
+    path=_regular_db(path)
+    if (expected_historical_code_sha256 is None)!=(expected_historical_ledger_sha256 is None):
+        raise ValueError("historical readback requires both exact ledger and code pins")
+    if expected_historical_ledger_sha256 is not None:
+        _digest(expected_historical_code_sha256);_digest(expected_historical_ledger_sha256)
+        if _ledger_sha(path)!=expected_historical_ledger_sha256:raise ValueError("historical ledger pin mismatch")
+    with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=10)) as conn,conn:
+        conn.execute("PRAGMA query_only=ON");conn.execute("BEGIN")
+        p,s=_state(conn,historical_code_sha256=expected_historical_code_sha256)
         _require_pin(p,s,_digest(expected_checkpoint_sha256)); cp=_checkpoint(p,s)
         if (cp["profile_decision_sha256"]!=_digest(expected_decision_sha256)
                 or cp["benchmark_run_sha256"]!=_digest(expected_run_sha256)):
             raise ValueError("external decision or benchmark report pin mismatch")
-        return {"checkpoint_sha256":cp["checkpoint_sha256"],"profile_decision_sha256":cp["profile_decision_sha256"],
-                "benchmark_run_sha256":cp["benchmark_run_sha256"],"scope":"MATCHES_CALLER_SUPPLIED_PINS_NOT_TIME_ATTESTATION"}
+    if expected_historical_ledger_sha256 is not None and _ledger_sha(path)!=expected_historical_ledger_sha256:
+        raise ValueError("historical ledger changed during readback")
+    return {"checkpoint_sha256":cp["checkpoint_sha256"],"profile_decision_sha256":cp["profile_decision_sha256"],
+            "benchmark_run_sha256":cp["benchmark_run_sha256"],"historical_code_sha256":expected_historical_code_sha256,
+            "historical_ledger_sha256":expected_historical_ledger_sha256,
+            "scope":"MATCHES_CALLER_SUPPLIED_PINS_NOT_TIME_ATTESTATION"}
 def read_receipts(path):
     with closing(_connect_existing(path)) as conn,conn:
         conn.execute("BEGIN")

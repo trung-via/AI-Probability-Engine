@@ -123,11 +123,7 @@ class SupervisorTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.init()
         self.assertFalse(self.q.exists())
         p=Path(self.tmp.name)/"raw";p.write_bytes(b"authorized test fixture bytes")
-        self.payload["provenance"]["source_url"]="https://example.invalid/test"
-        sha=hashlib.sha256(p.read_bytes()).hexdigest()
-        b=sup.source_binding(self.payload,source_url=self.payload["provenance"]["source_url"],license=self.payload["provenance"]["license"],
-                             raw_path=p,raw_sha256=sha,raw_size=p.stat().st_size,reference="synthetic local unit fixture")
-        self.binding=b;p.write_bytes(b"changed")
+        rec=self._public_fixture(p);self.binding=self._bind_public(p,rec);p.write_bytes(b"changed")
         with self.assertRaises(ValueError):self.init(raw_path=p)
         self.assertFalse(self.q.exists())
 
@@ -149,11 +145,27 @@ class SupervisorTests(unittest.TestCase):
             c.execute("UPDATE loop_events SET payload=?,digest=? WHERE seq=2",(canonical_json(e),fingerprint(e)))
         with self.assertRaises(ValueError):sup.read_checkpoint(self.q)
 
+    def _public_fixture(self,raw,*,verification="RETROSPECTIVE_PROXY",retention="ALLOWED",license="fixture declared license",basis="fixture explicit retrospective proxy",ref="fixture only"):
+        from ape.source_registry_v1 import seal_source
+        self.payload["provenance"].update(source_url="https://example.invalid/unit",license=license,availability_basis=basis)
+        prov=self.payload["provenance"]
+        return seal_source({"source_url":prov["source_url"],"license":prov["license"],
+          "snapshot_sha256":hashlib.sha256(raw.read_bytes()).hexdigest(),"snapshot_bytes":raw.stat().st_size,
+          "format":"fixture","adapter":"unit","published_at":None,"availability_verification":verification,
+          "availability_evidence_ref":ref,"retention":retention,"semantics":{"source_family":"fixture",
+           "dataset_id":"fixture","cohort_id":"fixture","target_definition":self.payload["targets"][0]["target_definition"],
+           "units":"binary","timezone":prov["timezone"],"revision_policy":"fixture","availability_basis":basis,
+           "frequency":"daily","transformation_id":"fixture"}})
+
+    def _bind_public(self,raw,record):
+        p=self.payload["provenance"]
+        return sup.source_binding(self.payload,source_url=p["source_url"],license=p["license"],
+            raw_path=raw,raw_sha256=hashlib.sha256(raw.read_bytes()).hexdigest(),raw_size=raw.stat().st_size,
+            reference="unit fixture only",registry_record=record)
+
     def test_public_batch_external_checkpoint_pin(self):
         raw=Path(self.tmp.name)/"public-test";raw.write_bytes(b"local unit control")
-        self.payload["provenance"]["source_url"]="https://example.invalid/unit"
-        self.binding=sup.source_binding(self.payload,source_url=self.payload["provenance"]["source_url"],license=self.payload["provenance"]["license"],
-                       raw_path=raw,raw_sha256=hashlib.sha256(raw.read_bytes()).hexdigest(),raw_size=raw.stat().st_size,reference="unit fixture only")
+        rec=self._public_fixture(raw);self.binding=self._bind_public(raw,rec)
         start=self.init(raw_path=raw)
         for action in (sup.run_batch,sup.pause,sup.resume):
             with self.assertRaises(ValueError):action(self.q)
@@ -164,27 +176,55 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(one,sup.read_checkpoint(self.q))
         with self.assertRaises(ValueError):sup.verify_pinned_receipts(self.q,expected_checkpoint_sha256=one["checkpoint_sha256"],expected_decision_sha256="0"*64,expected_run_sha256="0"*64)
 
-    def test_bf_source_and_decision_binding_if_available(self):
-        try:from ape.source_registry_v1 import seal_source
-        except ImportError:self.skipTest("B/F additive dependency not yet integrated")
+    def test_public_unknown_authority_refused_before_start(self):
+        raw=Path(self.tmp.name)/"raw";raw.write_bytes(b"arbitrary fixture bytes")
+        self.payload["provenance"].update(source_url="https://example.invalid/disguised",license="UNKNOWN",availability_basis="UNKNOWN")
+        with self.assertRaises(ValueError):self._bind_public(raw,None)
+        # Caller bypassing source_binding cannot evade initialization check.
+        self.binding={"mode":"PUBLIC_HISTORICAL_LOCAL_BYTES_CHECKED_AT_INIT_NOT_REMOTE_AUTHENTICATED",
+                      "source_url":self.payload["provenance"]["source_url"],"license":"UNKNOWN",
+                      "raw_sha256":hashlib.sha256(raw.read_bytes()).hexdigest(),"raw_size":raw.stat().st_size,
+                      "reference":"arbitrary","payload_sha256":fingerprint(self.payload),"registry_record":None}
+        with self.assertRaises(ValueError):self.init(raw_path=raw)
+        self.assertFalse(self.q.exists())
+        rec=self._public_fixture(raw,verification="UNKNOWN",basis="UNKNOWN",ref=None)
+        with self.assertRaises(ValueError):self._bind_public(raw,rec)
+        rec=self._public_fixture(raw,retention="PROHIBITED")
+        with self.assertRaises(ValueError):self._bind_public(raw,rec)
+        rec=self._public_fixture(raw,license="unknown",retention="UNKNOWN")
+        with self.assertRaises(ValueError):self._bind_public(raw,rec)
+        rec=self._public_fixture(raw,ref=None)
+        with self.assertRaises(ValueError):self._bind_public(raw,rec)
+        rec=self._public_fixture(raw)
+        with self.assertRaises(ValueError):self._bind_public(raw,None)
+        self.assertFalse(self.q.exists())
+
+    def test_bf_source_decision_and_historical_readonly_binding(self):
+        from ape.source_registry_v1 import seal_source
         raw=Path(self.tmp.name)/"public-bf-test";raw.write_bytes(b"unit fixture bytes")
-        self.payload["provenance"]["source_url"]="https://example.invalid/bf"
-        t=self.payload["targets"][0]
-        prov=self.payload["provenance"]
-        rec=seal_source({"source_url":prov["source_url"],"license":prov["license"],"snapshot_sha256":hashlib.sha256(raw.read_bytes()).hexdigest(),
-          "snapshot_bytes":raw.stat().st_size,"format":"fixture","adapter":"unit","published_at":None,"availability_verification":"RETROSPECTIVE_PROXY",
-          "availability_evidence_ref":"fixture only","retention":"ALLOWED","semantics":{"source_family":"fixture","dataset_id":"fixture","cohort_id":"fixture",
-           "target_definition":t["target_definition"],"units":"binary","timezone":prov["timezone"],"revision_policy":"fixture","availability_basis":prov["availability_basis"],"frequency":"daily","transformation_id":"fixture"}})
-        self.binding=sup.source_binding(self.payload,source_url=prov["source_url"],license=prov["license"],raw_path=raw,
-                       raw_sha256=rec["snapshot_sha256"],raw_size=rec["snapshot_bytes"],reference="unit fixture only",registry_record=rec)
+        rec=self._public_fixture(raw);self.binding=self._bind_public(raw,rec)
         start=self.init(raw_path=raw)
         end=sup.run_batch(self.q,expected_checkpoint_sha256=start["checkpoint_sha256"])
         self.assertEqual(end["stop_reason"],"NO_ELIGIBLE_WORK")
-        got=sup.verify_pinned_receipts(self.q,expected_checkpoint_sha256=end["checkpoint_sha256"],expected_decision_sha256=end["profile_decision_sha256"],expected_run_sha256=end["benchmark_run_sha256"])
+        kwargs={"expected_checkpoint_sha256":end["checkpoint_sha256"],"expected_decision_sha256":end["profile_decision_sha256"],"expected_run_sha256":end["benchmark_run_sha256"]}
+        got=sup.verify_pinned_receipts(self.q,**kwargs)
         self.assertEqual(got["scope"],"MATCHES_CALLER_SUPPLIED_PINS_NOT_TIME_ATTESTATION")
-        with self.assertRaises(ValueError):sup.verify_pinned_receipts(self.q,expected_checkpoint_sha256=end["checkpoint_sha256"],expected_decision_sha256="0"*64,expected_run_sha256=end["benchmark_run_sha256"])
+        with self.assertRaises(ValueError):sup.verify_pinned_receipts(self.q,**dict(kwargs,expected_decision_sha256="0"*64))
+        old=self.q.read_bytes();old_sha=hashlib.sha256(old).hexdigest();old_code=sup.code_fingerprint()
+        with patch.object(sup,"code_fingerprint",return_value="0"*64),patch.object(sup,"run_v3") as fit:
+            for action in (sup.run_batch,sup.pause,sup.resume):
+                with self.assertRaises(ValueError):action(self.q,expected_checkpoint_sha256=end["checkpoint_sha256"])
+            with self.assertRaises(ValueError):sup.read_checkpoint(self.q)
+            with self.assertRaises(ValueError):sup.verify_pinned_receipts(self.q,**kwargs,expected_historical_code_sha256=old_code)
+            with self.assertRaises(ValueError):sup.verify_pinned_receipts(self.q,**kwargs,expected_historical_code_sha256=old_code,expected_historical_ledger_sha256="0"*64)
+            proof=sup.verify_pinned_receipts(self.q,**kwargs,expected_historical_code_sha256=old_code,expected_historical_ledger_sha256=old_sha)
+            self.assertEqual(proof["historical_code_sha256"],old_code);fit.assert_not_called()
+        self.assertEqual(self.q.read_bytes(),old)
         bad={k:v for k,v in rec.items() if k not in ("version","semantic_sha256","evidence_scope","record_sha256")}
         bad["snapshot_sha256"]="a"*64
+        self.binding["registry_record"]=seal_source(bad)
+        with self.assertRaises(ValueError):sup.prepare_batch(self.payload,self.binding,self.memory,self.budget,self.times,self.prop)
+        bad["snapshot_sha256"]=rec["snapshot_sha256"];bad["semantics"]={**bad["semantics"],"target_definition":"different target"}
         self.binding["registry_record"]=seal_source(bad)
         with self.assertRaises(ValueError):sup.prepare_batch(self.payload,self.binding,self.memory,self.budget,self.times,self.prop)
 
