@@ -3,6 +3,7 @@ from collections import Counter
 from datetime import timedelta
 from math import exp, fsum, lgamma, log, log1p, sqrt, isfinite, comb
 from statistics import NormalDist
+from sys import float_info
 from .core import fingerprint, timestamp
 from .forecast_contract import distribution, integer, fields, number, identifier
 from .model_registry import (BASELINE, CANDIDATES as V2_CANDIDATES,
@@ -46,41 +47,50 @@ def options(value):
     out["composition_rules"] = {}
     for definition, rule in value["composition_rules"].items():
         identifier(definition)
-        fields(rule, ("components", "trials", "classes"))
-        components = rule["components"]
-        if type(components) is not list or not 2 <= len(components) <= 8:
-            raise ValueError("composition dimension outside bounds")
-        components = [identifier(c) for c in components]
-        if len(set(components)) != len(components):
-            raise ValueError("duplicate composition components")
-        n = integer(rule["trials"], 1, 128)
-        classes = rule["classes"]
-        if type(classes) is not dict or len(classes) != comb(n+len(components)-1,len(components)-1) or len(classes)>256:
-            raise ValueError("composition must enumerate complete fixed-total support")
-        rows = {}
-        for label, counts in classes.items():
-            identifier(label)
-            if type(counts) is not list or len(counts) != len(components):
-                raise ValueError("composition shape")
-            counts = [integer(v, 0, n) for v in counts]
-            if sum(counts) != n:
-                raise ValueError("composition total")
-            rows[label] = counts
-        if len(set(map(tuple,rows.values()))) != len(rows):
-            raise ValueError("duplicate composition vector")
-        out["composition_rules"][definition] = {"components":components,"trials":n,"classes":rows}
+        out["composition_rules"][definition] = _composition_rule(rule)
     return out
+
+
+def _composition_rule(rule):
+    fields(rule, ("components", "trials", "classes"))
+    components = rule["components"]
+    if type(components) is not list or not 2 <= len(components) <= 8:
+        raise ValueError("composition dimension outside bounds")
+    components = [identifier(c) for c in components]
+    if len(set(components)) != len(components):
+        raise ValueError("duplicate composition components")
+    n = integer(rule["trials"], 1, 128)
+    classes = rule["classes"]
+    if type(classes) is not dict or len(classes) != comb(n+len(components)-1,len(components)-1) or len(classes)>256:
+        raise ValueError("composition must enumerate complete fixed-total support")
+    rows = {}
+    for label, counts in classes.items():
+        identifier(label)
+        if type(counts) is not list or len(counts) != len(components):
+            raise ValueError("composition shape")
+        counts = [integer(v, 0, n) for v in counts]
+        if sum(counts) != n:
+            raise ValueError("composition total")
+        rows[label] = counts
+    if len(set(map(tuple,rows.values()))) != len(rows):
+        raise ValueError("duplicate composition vector")
+    return {"components":components,"trials":n,"classes":rows}
 
 
 def _normalized(log_weights):
     """Normalize log mass on declared support (never clip true labels)."""
+    if any(not isfinite(v) and v != float("-inf") for v in log_weights):
+        raise CandidateUnavailable("NONFINITE_LOG_MASS",1)
     finite = [v for v in log_weights if isfinite(v)]
     if not finite:
         raise CandidateUnavailable("NO_FINITE_MASS",1)
     m = max(finite)
     values = [exp(v-m) for v in log_weights]
     total = fsum(values)
-    return [x/total for x in values]
+    probabilities = [x/total for x in values]
+    if any(x == 0 and isfinite(v) for x,v in zip(probabilities,log_weights)):
+        raise CandidateUnavailable("POSITIVE_MASS_UNDERFLOW",1)
+    return probabilities
 
 
 def beta_binomial(n,a,b):
@@ -88,15 +98,23 @@ def beta_binomial(n,a,b):
     # Recurrence from k to k+1 cancels the constant beta normalizer.
     logs=[0.]
     for k in range(n):
-        logs.append(logs[-1]+log(n-k)-log(k+1)+log(a+k)-log(b+n-k-1))
+        logs.append(logs[-1]+log(n-k)-log(k+1)+log(a+k)-log(b+(n-k-1)))
     return _normalized(logs)
 
 
 def dirichlet_multinomial(rule, order, alpha):
-    n=rule["trials"]
-    # All class labels enumerate the complete joint composition support;
-    # common normalizer cancels exactly, class order remains that of target.
-    return _normalized([fsum(lgamma(a+k)-lgamma(a)-lgamma(k+1)
+    rule = _composition_rule(rule)
+    if (type(order) is not list or any(type(v) is not str for v in order)
+            or len(order) != len(rule["classes"]) or set(order) != set(rule["classes"])):
+        raise ValueError("composition class order must enumerate the complete support")
+    if type(alpha) is not list or len(alpha) != len(rule["components"]):
+        raise ValueError("composition alpha dimension mismatch")
+    alpha = [number(a) for a in alpha]
+    if any(a <= 0 for a in alpha):
+        raise ValueError("composition alpha must be positive")
+    # log rising factorial avoids subtracting large nearly equal lgamma
+    # values, and is valid for very small positive parameters.
+    return _normalized([fsum(fsum(log(a+j) for j in range(k))-lgamma(k+1)
                               for a,k in zip(alpha,rule["classes"][label]))
                         for label in order])
 
@@ -145,6 +163,8 @@ def fit_v3(name, source, opt, c):
         n=shape["max_count"]
         p=(sum(y)+1)/(len(y)*n+2);concentration=opt["beta_concentration"]
         a=p*concentration;b=(1-p)*concentration
+        if not (isfinite(a) and isfinite(b) and a >= float_info.min and b >= float_info.min):
+            raise CandidateUnavailable("BETA_CONCENTRATION_UNREPRESENTABLE",1)
         forecast=_pmf(shape,beta_binomial(n,a,b))
         params={"trials":n,"alpha":a,"beta":b,"concentration":concentration,
                 "method":"smoothed pooled mean; fixed preregistered concentration"}
@@ -195,7 +215,16 @@ def fit_v3(name, source, opt, c):
     elif name=="gaussian_quantiles":
         if k!="quantile":raise CandidateUnavailable("UNSUPPORTED_TARGET_KIND")
         if len(y)<2:raise CandidateUnavailable("INSUFFICIENT_VARIANCE_SAMPLE")
-        mu=mean(y);sigma=sqrt(fsum((v-mu)**2 for v in y)/(len(y)-1))
+        mu=mean(y)
+        # Scale before squaring to avoid false zero or overflow of variance.
+        deviations=[v-mu for v in y]
+        scale=max(abs(v) for v in deviations)
+        if not isfinite(scale):
+            raise CandidateUnavailable("GAUSSIAN_SCALE_UNREPRESENTABLE",1)
+        sigma=(scale*sqrt(fsum((v/scale)**2 for v in deviations)/(len(y)-1))
+               if scale else 0.)
+        if not isfinite(sigma) or (scale>0 and sigma==0):
+            raise CandidateUnavailable("GAUSSIAN_SCALE_UNREPRESENTABLE",1)
         forecast={"kind":k,"levels":shape["levels"],"values":[mu+sigma*NormalDist().inv_cdf(q) for q in shape["levels"]]}
         params={"mean":mu,"sample_sd":sigma,"method":"Gaussian plug-in quantiles; no parameter confidence claim"}
     else:
@@ -207,6 +236,8 @@ def fit_v3(name, source, opt, c):
             var=fsum((v-mu)**2 for v in y)/(len(y)-1)
             if var<=mu or mu<=0:raise CandidateUnavailable("NO_POSITIVE_NB_OVERDISPERSION",1)
             dispersion=mu*mu/(var-mu)
+            if not isfinite(dispersion) or dispersion < float_info.min:
+                raise CandidateUnavailable("NB_DISPERSION_UNREPRESENTABLE",1)
             p=_count_probs(n,mu,dispersion)
             params.update({"sample_variance":var,"size":dispersion,"method":"moment plug-in, conditional NB PMF"})
         elif name=="hurdle_poisson_bounded":
@@ -223,6 +254,8 @@ def fit_v3(name, source, opt, c):
                 p=[.5*a+.5*b for a,b in zip(p,q)]
                 params.update({"empirical_weight":.5,"method":"fixed mixture of bounded Poisson and smoothed empirical"})
         forecast=_pmf(shape,p)
+    if k=="quantile" and any(not isfinite(v) for v in forecast["values"]):
+        raise CandidateUnavailable("NONFINITE_PREDICTIVE_QUANTILE",1)
     forecast=distribution(shape,forecast)
     model={"candidate_id":name,"version":VERSION,"train_ids":[r["target"]["target_id"] for r in used],
            "development_ids":[],"parameters":params,"fit_attempt_count":1,"shape":shape,

@@ -68,7 +68,12 @@ fit attempt, <=10000 source rows (raw origins also bounded by V2), count support
 max_fit_attempts. Runtime and output capacity are bounded by the V2 50,000
 prediction limit. Unsupported model/domain, insufficient history or failed
 numeric fit has actual reason and attempt count, exact baseline fallback or
-abstention if no baseline. Model envelope pins fitted target IDs and row,
+abstention if no baseline. A valid extremely small concentration can make
+derived Beta parameters underflow/subnormal: the fitted arm records explicit
+unrepresentable concentration and falls back. PMF normalization rejects
+nonfinite log masses and positive probabilities rounded to zero rather than
+confusing them with structural zero mass; direct composition helpers reject
+short/malformed parameter vectors and incomplete support. Model envelope pins fitted target IDs and row,
 distribution, protocol, source and code hashes. V3 does not accept externally
 supplied issuance reports; CLI produces a same-input deterministic report,
 not a digital signature or independent time authority.

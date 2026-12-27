@@ -12,7 +12,7 @@ from ape.algorithm_candidates_v3 import (beta_binomial,dirichlet_multinomial,_co
 from ape.algorithm_walk_v3 import run,demo_fixture
 from ape.algorithm_registry_v3 import inventory,dependencies,backlog
 from ape.forecast_contract import distribution,verify_prediction
-from ape.model_registry import BASELINE
+from ape.model_registry import BASELINE, CandidateUnavailable
 from ape.core import fingerprint
 
 ROOT=pathlib.Path(__file__).resolve().parents[1]
@@ -41,6 +41,51 @@ class NativeAlgorithmTests(unittest.TestCase):
         positive=_count_probs(2,2.,positive=True)
         self.assertEqual(positive[0],0.)
         self.assertAlmostEqual(positive[1],.5)
+
+    def test_extreme_valid_parameters_fallback_without_aborting_other_arms(self):
+        x=demo_fixture();x["algorithm_options"]["beta_concentration"]=5e-324
+        x["algorithm_options"]["decay"]=5e-324
+        r=run(x)
+        self.assertEqual(r["issued_target_count"],77)
+        self.assertEqual(len(r["paired_rows"]),77*len(CANDIDATES))
+        betas=[p for p in r["paired_rows"] if p["candidate_id"]=="beta_binomial" and p["series_id"]=="trial"]
+        self.assertEqual(len(betas),7)
+        self.assertTrue(all(p["candidate_state"]=="BASELINE" and p["candidate_reason"]=="BETA_CONCENTRATION_UNREPRESENTABLE" for p in betas))
+        self.assertTrue(all(p["candidate_state"]=="PREDICT" for p in r["paired_rows"] if p["candidate_id"]=="recent"))
+        self.assertTrue(any(p["candidate_reason"]=="ALL_HISTORY_WEIGHTS_UNDERFLOW" for p in r["paired_rows"]))
+        for i in r["issuances"]:
+            for w in i["forecasts"]:
+                if w["failure_reason"] in ("ALL_HISTORY_WEIGHTS_UNDERFLOW","BETA_CONCENTRATION_UNREPRESENTABLE"):
+                    self.assertEqual(w["attempted_fit_count"],1)
+                    self.assertEqual(w["actual_model"],i["forecasts"][0]["actual_model"])
+        # Small normal parameters are legitimate. Parenthesized remainder in
+        # the recurrence avoids cancellation of tiny b at the final step.
+        p=beta_binomial(4096,1e-20,2e-20)
+        self.assertTrue(all(v>0 for v in p))
+        self.assertAlmostEqual(sum(p),1.)
+        with self.assertRaisesRegex(CandidateUnavailable,"POSITIVE_MASS_UNDERFLOW"):
+            _count_probs(4096,.1)
+
+    def test_extreme_finite_quantile_labels_preserve_roster(self):
+        x=demo_fixture()
+        for o in x["observations"]:
+            if o["target_id"].startswith("quantile"):
+                o["label"]=1.7e308 if int(o["target_id"].split("-")[-1])%2 else -1.7e308
+        r=run(x)
+        self.assertEqual(len(r["paired_rows"]),77*len(CANDIDATES))
+        gaussian=[p for p in r["paired_rows"] if p["candidate_id"]=="gaussian_quantiles" and p["series_id"]=="quantile"]
+        self.assertEqual(len(gaussian),7)
+        self.assertTrue(all(p["candidate_state"]=="BASELINE" and p["candidate_reason"] in
+                           ("GAUSSIAN_SCALE_UNREPRESENTABLE","NONFINITE_PREDICTIVE_QUANTILE") for p in gaussian))
+        self.assertTrue(all(p["candidate_state"]=="PREDICT" for p in r["paired_rows"] if p["candidate_id"]=="recent"))
+
+    def test_direct_composition_rejects_truncated_alpha_or_support(self):
+        rule={"trials":2,"components":["a","b"],"classes":{"a":[0,2],"b":[1,1],"c":[2,0]}}
+        for alpha in ([1],[1,1,1],[0,1],[float("inf"),1]):
+            with self.assertRaises(ValueError):dirichlet_multinomial(rule,["a","b","c"],alpha)
+        for order in (["a","b"],["a","b","b"],["a","b","unknown"]):
+            with self.assertRaises(ValueError):dirichlet_multinomial(rule,order,[1,1])
+        with self.assertRaises(ValueError):dirichlet_multinomial({**rule,"classes":{"a":[0],"b":[1,1],"c":[2,0]}},["a","b","c"],[1,1])
 
     def test_complete_composition_support_and_domain_rejects(self):
         x=demo_fixture();base=x["algorithm_options"]
