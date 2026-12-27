@@ -308,3 +308,224 @@ def main():
     with Path(a.output).open("x",encoding="utf-8") as f:f.write(render_html(report,expected_sha256=report["dashboard_sha256"]))
     print(canonical_json(report))
 if __name__=="__main__":main()
+
+# P206-209: extension of the existing projection, not a new ledger or renderer.
+V2_SCOPE = "Exact-code offline supervisor ledger; measured completed handler time only; no live history"
+def _snapshot_bytes(path):
+    path=Path(path).absolute()
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("regular pinned quiescent snapshot required")
+    if any(Path(str(path)+s).exists() for s in ("-wal","-shm","-journal")):
+        raise ValueError("unquiescent SQLite snapshot")
+    if not 0<path.stat().st_size<=MAX_BYTES:
+        raise ValueError("bounded snapshot required")
+    with path.open("rb") as f:raw=f.read(MAX_BYTES+1)
+    if len(raw)>MAX_BYTES:raise ValueError("snapshot too large")
+    return path,_sha(raw)
+
+def _ledger_benchmark(v):
+    counts=Counter();models={}
+    for i in v["issuances"]:
+        for w in i["forecasts"]:
+            p=w["prediction"]; name=p["candidate_id"];c=models.setdefault(name,Counter())
+            if name not in CANDIDATES and name!=BASELINE:raise ValueError("unexpected model")
+            c["issued"]+=1;c[p["state"]]+=1
+            c["actual_fits"]+=_integer(w["attempted_fit_count"])
+            if p["state"]!="PREDICT":c[REASON_GROUPS.get(p["reason"],"OTHER_RECORDED")]+=1
+            counts["forecasts"]+=1;counts["fits"]+=w["attempted_fit_count"]
+    for row in v["paired_rows"]:
+        m=models[row["candidate_id"]];m[row["outcome_status"]]+=1
+        if row["paired"]:
+            m["paired"]+=1;m["adverse"]+=int(row["candidate_loss"]>row["baseline_loss"])
+    return {"run_sha256":digest(v["run_sha256"]),"requested_targets":_integer(v["target_count"]),
+            "issued_targets":len(v["issuances"]),"total_forecasts":counts["forecasts"],
+            "paired_rows":len(v["paired_rows"]),"actual_fits":counts["fits"],
+            "baseline_issued_counts":{k:models.get(BASELINE,Counter())[k] for k in ("issued","PREDICT","BASELINE","ABSTAIN","actual_fits")},
+            "models":[{"model":name,**{k:models[name][k] for k in
+              ("issued","PREDICT","BASELINE","ABSTAIN","actual_fits","RESOLVED","UNKNOWN","paired","adverse",*FAILURES)}}
+              for name in sorted(models) if name!=BASELINE]}
+
+def _source_projection(source):
+    # The v2 verifier validates the registry binding; never expose raw paths,
+    # unbounded provider strings, credentials, observations or source labels.
+    return {"raw_sha256":digest(source["raw_sha256"]),"raw_bytes":_integer(source["raw_size"]),
+            "payload_sha256":digest(source["payload_sha256"]),
+            "registry_record_sha256":fingerprint(source["registry_record"])}
+
+def read_supervisor_v2_projection(entry,*,as_of,stale_hours=24):
+    """Read only a caller-pinned quiescent snapshot using the exact v2 runtime.
+    An older code-fingerprint mismatch is rejected; use its retained runtime.
+    No live database, worker registration, fits or mutation performed.
+    """
+    import sqlite3
+    from contextlib import closing
+    from . import research_supervisor_v2 as supervisor
+    from .core import code_fingerprint
+    if type(entry) is not dict or set(entry)!={"path","sha256","checkpoint_sha256","code_sha256","observed_at"}:
+        raise ValueError("exact snapshot/code/checkpoint pins required")
+    for k in ("sha256","checkpoint_sha256","code_sha256"):digest(entry[k])
+    if type(stale_hours) is not int or not 1<=stale_hours<=8760:raise ValueError("invalid freshness window")
+    now,when=_utc(as_of),_utc(entry["observed_at"]);age=(now-when).total_seconds()
+    if age<0:raise ValueError("future readback")
+    if code_fingerprint()!=entry["code_sha256"]:raise ValueError("exact retained runtime required")
+    path,raw_sha=_snapshot_bytes(entry["path"])
+    if raw_sha!=entry["sha256"]:raise ValueError("snapshot SHA differs")
+    # Immutable URI is only used on a quiescent, caller-pinned snapshot.
+    # It avoids writing WAL-shm metadata; both pre/post byte hashes checked.
+    with closing(sqlite3.connect(path.as_uri()+"?mode=ro&immutable=1",uri=True)) as conn:
+        conn.execute("PRAGMA query_only=ON")
+        if conn.execute("PRAGMA query_only").fetchone()!=(1,):raise ValueError("query-only unavailable")
+        conn.execute("BEGIN")
+        plan,state=supervisor._state(conn)
+        cp=supervisor._checkpoint(plan,state)
+        if cp["checkpoint_sha256"]!=entry["checkpoint_sha256"] or plan["code_sha256"]!=entry["code_sha256"]:
+            raise ValueError("checkpoint or source-code mismatch")
+        receipts=state["receipts"]
+        controls=Counter()
+        for (raw,) in conn.execute("SELECT payload FROM loop_events ORDER BY seq"):
+            kind=parse_json(raw)["kind"];controls[kind]+=1
+        if sum(controls.values())!=cp["event_count"]:raise ValueError("control/event mismatch")
+        jobs=[];measured_cpu=0;runs={}
+        for kind in supervisor.JOBS:
+            row=receipts.get(kind)
+            active=cp["active_job"] and cp["active_job"]["job"]["kind"]==kind
+            if row is None:
+                phase=("RUNNING" if active else "READY" if cp["next_job"]==kind else
+                       "WAIT_DATA" if cp["status"]=="WAIT_DATA" and kind=="G3_BENCHMARK" else "NOT_FINISHED")
+                j=cp["active_job"]["job"] if active else None
+                jobs.append({"kind":kind,"state":phase,"job_id":digest(j["job_id"]) if j else "UNKNOWN",
+                             "generation":_integer(j["generation"]) if j else None,
+                             "parents":[digest(d) for d in j["parents"]] if j else [],
+                             "reserved_fits":_integer(j["fits"]) if j else None,"reserved_seconds":_integer(j["seconds"]) if j else None,
+                             "elapsed_ms":None,"cpu_ms":None,"receipt_id":"UNKNOWN"})
+                continue
+            j=row["job"]
+            if row["receipt_id"]!=cp["receipts"][kind]:raise ValueError("receipt pin mismatch")
+            cpu=_integer(row["cpu_ms"]);measured_cpu+=cpu
+            jobs.append({"kind":kind,"state":"COMPLETE","job_id":digest(j["job_id"]),
+                            "generation":_integer(j["generation"]),"parents":[digest(d) for d in j["parents"]],
+                            "reserved_fits":_integer(j["fits"]),"reserved_seconds":_integer(j["seconds"]),
+                            "elapsed_ms":_integer(row["elapsed_ms"]),"cpu_ms":cpu,"receipt_id":digest(row["receipt_id"])})
+            if kind in ("G1_BENCHMARK","G3_BENCHMARK"):
+                runs[kind]=_ledger_benchmark(row["result"])
+        reserved={k:_integer(cp["reserved_"+k]) for k in ("jobs","fits","seconds")}
+        elapsed=sum(r["elapsed_ms"] or 0 for r in jobs);fits=sum(r["actual_fits"] for r in runs.values())
+        if (elapsed!=cp["elapsed_ms_completed"] or fits!=cp["actual_fits_completed"]
+                or len(receipts)>reserved["jobs"] or fits>reserved["fits"]):
+            raise ValueError("completed telemetry mismatch")
+        # Derived from exact verifier, not a second queue. G2 is development
+        # only, MEMORY separately preserves the B outcome.
+        hyp=cp["hypothesis"];rank=None
+        if hyp:
+            rows=[]
+            for r in hyp["stats"]:
+                if r["candidate"] not in CANDIDATES:raise ValueError("unknown candidate")
+                rows.append({"candidate":r["candidate"],"paired_actual":_integer(r["paired_actual"]),
+                   "relative_improvement":None if r["relative_improvement"] is None else _num(r["relative_improvement"]),
+                   "complete_common":bool(r["complete_common"]),"adverse":_integer(r["adverse"]),
+                   "fallback_or_missing":_integer(r["fallback_or_missing"])})
+            rank={"development_only":True,"candidate":hyp["candidate"] or "NONE",
+                  "parent_run":digest(hyp["parent_run"]),"stats":rows}
+        memory=receipts.get("MEMORY")
+        decision=None if not memory else {"receipt_id":digest(memory["receipt_id"]),
+            "decision":memory["result"]["decision"],"paired_actual":_integer(memory["result"]["paired_actual"]),
+            "requested_pairs":_integer(memory["result"]["requested_pairs"]),
+            "relative_gain":None if memory["result"]["relative_gain"] is None else _num(memory["result"]["relative_gain"]),
+            "adverse":_integer(memory["result"]["adverse"])}
+        sources={"A":_source_projection(plan["source"]),"B":"UNKNOWN_NOT_ATTACHED" if not state["transfer"] else _source_projection(state["transfer"]["source"])}
+        summary={"scope":V2_SCOPE,"version":supervisor.VERSION,"batch_sha256":digest(cp["batch_sha256"]),
+          "checkpoint_sha256":digest(cp["checkpoint_sha256"]),"status":cp["status"],"event_count":_integer(cp["event_count"]),
+          "jobs":jobs,"active_slots":int(bool(cp["active_job"])),"next_job":cp["next_job"] or "UNKNOWN",
+          "runs":runs,"development_rank":rank,"decision":decision,"sources":sources,
+          "budget":{k:_integer(plan["budget"][k]) for k in ("jobs","fits","seconds")},"reserved":reserved,
+          "actual_completed_fits":fits,"elapsed_handler_ms_completed":elapsed,"cpu_ms_completed":measured_cpu,
+          "actual_usage_scope":"COMPLETED_HANDLERS_ONLY",
+          "unresolved_usage":"UNKNOWN_ACTIVE_OR_INTERRUPTED" if cp["status"] in ("RUNNING","UNKNOWN") else "NO_ACTIVE_OR_UNKNOWN_TERMINAL",
+          "control_counts":{k:controls[k] for k in ("START","FINISH","ATTACH","PAUSE","RESUME","UNKNOWN","EXHAUSTED")},
+          "worker_pool_size":"UNKNOWN_NOT_MEASURED","wait_ms":"UNKNOWN_NOT_MEASURED",
+          "peak_ram_bytes":"UNKNOWN_NOT_MEASURED","retry_count":"UNKNOWN_NOT_MEASURED",
+          "duplicates_avoided":"UNKNOWN_NOT_MEASURED","live_forecasts":"UNKNOWN_NOT_ACCESSED"}
+    if _snapshot_bytes(path)[1]!=raw_sha:raise ValueError("snapshot changed during read")
+    return {"state":"STALE_READBACK" if age>stale_hours*3600 else "VERIFIED_READBACK",
+            "observed_at":when.isoformat(),"snapshot_sha256":raw_sha,"code_sha256":entry["code_sha256"],"summary":summary}
+
+def read_dashboard_v2(entries,supervisor_entry,*,as_of,stale_hours=24):
+    base=read_dashboard(entries,as_of=as_of,stale_hours=stale_hours)
+    section=({"state":"UNKNOWN","reason":"No pinned V2 snapshot supplied"} if supervisor_entry is None
+          else read_supervisor_v2_projection(supervisor_entry,as_of=as_of,stale_hours=stale_hours))
+    body={"version":"APE.OperationalDashboard.v3.SupervisorV2","base":base,"supervisor_v2":section,
+          "formal_gate_advanced":False,"live_forecast_history":"UNKNOWN_NOT_ACCESSED"}
+    return {**body,"dashboard_sha256":fingerprint(body)}
+
+def render_dashboard_v2(entries,supervisor_entry,*,as_of,expected_sha256,stale_hours=24):
+    """Recompute the source projection and compare its external pin.
+    Never render arbitrary resealed caller JSON as a verified V2 report.
+    """
+    digest(expected_sha256)
+    report=read_dashboard_v2(entries,supervisor_entry,as_of=as_of,stale_hours=stale_hours)
+    if report["dashboard_sha256"]!=expected_sha256:raise ValueError("derived V2 dashboard differs")
+    base=report["base"]
+    text=render_html(base,expected_sha256=base["dashboard_sha256"])
+    section=report["supervisor_v2"]
+    def safe(v):return html.escape(str(v))
+    # Summary uses only the verified projection. The old dashboard renderer
+    # is left unchanged; these cards are presentation of its V2 extension.
+    def card(label,value,note):
+        return ("<article class=ape-metric><div class=ape-label>"+safe(label)+"</div>"
+                "<strong>"+safe(value)+"</strong><p>"+safe(note)+"</p></article>")
+    summary=["<style>.ape-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px}"
+             ".ape-metric{padding:15px;background:#102a3d;border:1px solid #36536a;border-radius:10px}"
+             ".ape-metric strong{font-size:28px;color:#b4f4da;display:block;margin:9px 0}"
+             ".ape-label{font-weight:600;color:#b9ced9}.ape-metric p{margin:0;color:#edf4f9}"
+             "@media(max-width:700px){.ape-cards{grid-template-columns:1fr}}</style>"
+             "<section id=supervisor-overview><h2>Tiến độ nghiên cứu | Supervisor V2</h2>"]
+    if section["state"]=="UNKNOWN":
+        summary.append("<p class=warn>Chưa có snapshot V2 được xác minh; các chỉ số chưa biết.</p>")
+    else:
+        q=section["summary"];status_labels={"WAIT_DATA":"Chờ dữ liệu","COMPLETE":"Hoàn thành",
+                "READY":"Sẵn sàng","RUNNING":"Đang thực hiện","PARTIAL":"Tạm dừng",
+                "UNKNOWN":"Chưa rõ tác động","EXHAUSTED":"Hết ngân sách","REJECTED":"Không được chọn"}
+        completed=sum(x["state"]=="COMPLETE" for x in q["jobs"])
+        b_attached=q["sources"]["B"]!="UNKNOWN_NOT_ATTACHED"
+        summary.append("<p class=warn>"+safe(status_labels.get(q["status"],q["status"]))+" ("+safe(q["status"])+")"
+            " | "+("Nguồn B đã gắn ledger." if b_attached else "Nguồn B chưa gắn ledger; không có kết quả tích hợp G3.")+"</p>")
+        if section["state"]=="STALE_READBACK":summary.append("<p class=warn>Snapshot đã cũ; đây là dữ liệu lưu, không phải trạng thái hiện tại.</p>")
+        summary.append("<div class=ape-cards>"+card("Job hoàn thành",f'{completed}/{q["budget"]["jobs"]}',"Số job hoàn thành / tổng ngân sách job")
+            +card("Lượt fit đã thực hiện",f'{q["actual_completed_fits"]}/{q["reserved"]["fits"]}',"Thực tế / số đã dự trù cho job bắt đầu")
+            +card("Thời gian handler",f'{q["elapsed_handler_ms_completed"]/1000:.3f} giây',f'{q["reserved"]["seconds"]} giây giữ chỗ; không phải tổng thời gian lô')
+            +card("Vị trí thực thi đang hoạt động",q["active_slots"],"Quan sát ledger; không suy số worker ngoài ledger")+"</div>")
+        if q["unresolved_usage"]=="UNKNOWN_ACTIVE_OR_INTERRUPTED":
+            summary.append("<p class=warn>Chưa rõ tài nguyên của job đang chạy hoặc bị gián đoạn; fit/giờ phía trên chỉ tính handler hoàn thành.</p>")
+        summary.append("<p>Đây là ảnh chụp nghiên cứu ngoại tuyến đã xác minh. Bảng kỹ thuật và nguồn gốc bằng chứng nằm bên dưới.</p>")
+    summary.append("</section>")
+    text=text.replace("<section><h2>","".join(summary)+"<section><h2>",1)
+
+    o=["<style>section,td,th{overflow-wrap:anywhere}table{table-layout:auto;max-width:100%}</style><section><h2>Supervisor V2 | "+safe(section["state"])+"</h2>"]
+    if section["state"]=="UNKNOWN":
+        o.append("<p class=warn>No pinned V2 snapshot supplied.</p>")
+    else:
+        o.append("<small>Snapshot "+safe(section["snapshot_sha256"])+" | exact code "+safe(section["code_sha256"])+" | read "+safe(section["observed_at"])+"</small>")
+        s=section["summary"]
+        for key in ("scope","status","batch_sha256","checkpoint_sha256","event_count","active_slots","next_job",
+              "budget","reserved","actual_completed_fits","elapsed_handler_ms_completed","cpu_ms_completed",
+              "actual_usage_scope","unresolved_usage","control_counts","worker_pool_size","wait_ms","peak_ram_bytes",
+              "retry_count","duplicates_avoided","live_forecasts","sources","decision"):
+            o.append("<p>"+safe(key)+": "+safe(s[key])+"</p>")
+        def table(rows):
+            if not rows:return "<p>UNKNOWN / no completed receipts</p>"
+            columns=list(rows[0])
+            return "<table><tr>"+"".join("<th>"+safe(k)+"</th>" for k in columns)+"</tr>"+"".join(
+                "<tr>"+"".join("<td>"+safe(r[k])+"</td>" for k in columns)+"</tr>" for r in rows)+"</table>"
+        o.append("<h3>Task tree — completed handler measurements</h3>"+table([{k:r[k] for k in ("kind","state","generation","reserved_fits","reserved_seconds","elapsed_ms","cpu_ms")} for r in s["jobs"]]))
+        o.append("<h3>Task and parent receipt links</h3>"+table([{k:r[k] for k in ("kind","job_id","parents","receipt_id")} for r in s["jobs"]]))
+        for kind,run in s["runs"].items():
+            o.append("<h3>"+safe(kind)+"</h3>")
+            for k,v in run.items():
+                if k!="models":o.append("<p>"+safe(k)+": "+safe(v)+"</p>")
+            o.append(table([{k:r[k] for k in r if k not in FAILURES} for r in run["models"]]))
+            o.append(table([{k:r[k] for k in ("model",*FAILURES)} for r in run["models"]]))
+        o.append("<h3>G2 development rank, not independent validation</h3>")
+        if s["development_rank"]:
+            h=s["development_rank"];o.append("<p>Selected "+safe(h["candidate"])+" | parent "+safe(h["parent_run"])+"</p>"+table(h["stats"]))
+        else:o.append("<p>UNKNOWN / no hypothesis receipt</p>")
+    return text+"".join(o)+"</section>"
