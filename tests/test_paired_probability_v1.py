@@ -128,4 +128,51 @@ class PairTests(unittest.TestCase):
         self.assertEqual(out["paired_probability"]["cutoff"],baseline["as_of"])
         self.assertEqual(out["paired_probability"]["p_baseline"],.5)
         self.assertIsNone(out["paired_probability"]["p_candidate"])
+
+
+class ResearchSelectionTests(unittest.TestCase):
+    def fixture(self):
+        event,baseline,report=data()
+        # Native two-point training with distinct chronological origins and matching recent p.
+        for issue,row in zip(report["issuances"],report["paired_rows"]):
+            tr=issue["source"]["train"]
+            tr[1]["target"]=copy.deepcopy(tr[1]["target"])
+            tr[1]["target"]["target_id"]+="b"
+            old=date.fromisoformat(tr[1]["target"]["origin"][:10])+timedelta(days=1)
+            tr[1]["target"]["origin"]=q.iso(old)
+            tr[1]["target"]["target_start"]=q.iso(old+timedelta(days=1))
+            tr[1]["target"]["target_end"]=q.iso(old+timedelta(days=2))
+            issue["forecasts"][1]["prediction"]["distribution"]["p"]=.5
+            if row["paired"]:row["candidate_loss"]=(.5-row["outcome"])**2
+        return event,baseline,report
+    def derive(self,x,enabled):
+        with patch("ape.paired_probability_v1.code_fingerprint",return_value=CODE):
+            return p.derive(*x,"3"*64,research_selection=enabled)
+    def test_additive_and_baseline_fallback(self):
+        x=self.fixture()
+        prior=self.derive(x,False);new=self.derive(x,True)
+        self.assertEqual({k:v for k,v in prior.items() if k!="pair_sha256"},{k:v for k,v in new.items() if k not in ("pair_sha256","research_selection")})
+        z=new["research_selection"]
+        self.assertEqual(z["selected_model_id"],"empirical");self.assertEqual(z["selected_p"],.5)
+        self.assertEqual(z["reason"],"DEV_BASELINE_RETAINED")
+        self.assertEqual(z["selection_sha256"],fingerprint({k:v for k,v in z.items() if k!="selection_sha256"}))
+        self.assertTrue(z["query_season_fallback"])
+    def test_held_labels_cannot_change_selection(self):
+        x=self.fixture();first=self.derive(x,True)["research_selection"]
+        rep=x[2]
+        # Change only last historical mature held outcome; frozen dev/cal unchanged.
+        row=next(r for r in reversed(rep["paired_rows"]) if r["paired"])
+        row["outcome"]=1-row["outcome"]
+        row["candidate_loss"]=row["baseline_loss"]=(.5-row["outcome"])**2
+        second=self.derive(x,True)["research_selection"]
+        for k in ("selected_model_id","selected_p","selection_slice_sha256","selection_brier"):
+            self.assertEqual(first[k],second[k])
+        self.assertNotEqual(first["validation"]["evaluation_sha256"],second["validation"]["evaluation_sha256"])
+    def test_native_mismatch_refuses_research_only(self):
+        x=self.fixture()
+        last=x[2]["issuances"][-1]
+        last["forecasts"][1]["prediction"]["distribution"]["p"]=.49
+        with self.assertRaises(p.PairUnavailable):self.derive(x,True)
+
+
 if __name__=="__main__":unittest.main()

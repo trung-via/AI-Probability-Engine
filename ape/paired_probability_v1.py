@@ -119,7 +119,95 @@ def _bootstrap_candidate(rows,p):
     rng=random.Random(SEED+1)
     return _interval([_calibrate(p,_fit_intercept(_sample_blocks(rows,rng))) for _ in range(400)])
 
-def derive(event,baseline,report,receipt_id):
+RESEARCH_MODELS=("empirical","recent8_raw","shrink_recent8","seasonal_doy_45")
+RESEARCH_MDE=0.01
+
+def _season_day(value):
+    # Map month/day onto a fixed leap calendar; circular distance around New Year.
+    d=_time(value).date()
+    return (date(2000,d.month,d.day)-date(2000,1,1)).days
+
+def _research_probs(issuance):
+    source=issuance["source"]
+    train=source["train"]
+    if not train:
+        _fail("PAIR_QUERY_TRAIN_MISSING")
+    origin=_time(source["target"]["origin"])
+    ids=set()
+    prior=None
+    for row in train:
+        t=row["target"]
+        key=t["target_id"]
+        t0=_time(t["origin"])
+        if (key in ids or (prior is not None and t0<=prior)
+                or _time(row["available_at"])<_time(t["target_end"])
+                or _time(row["available_at"])>origin):
+            _fail("PAIR_RESEARCH_TRAIN_INVALID")
+        ids.add(key)
+        prior=t0
+    y=[r["label"] for r in train]
+    base=_distribution(issuance["forecasts"][0],"empirical")
+    recent=_distribution(issuance["forecasts"][1],"recent")
+    if (not math.isclose(base,(sum(y)+1)/(len(y)+2),abs_tol=1e-12)
+            or not math.isclose(recent,(sum(y[-8:])+1)/(len(y[-8:])+2),abs_tol=1e-12)):
+        _fail("PAIR_RESEARCH_NATIVE_MODEL_MISMATCH")
+    day=_season_day(source["target"]["target_start"])
+    def near(r):
+        diff=abs(_season_day(r["target"]["target_start"])-day)
+        return min(diff,366-diff)<=45
+    sy=[r["label"] for r in train if near(r)]
+    season=(sum(sy)+4*base)/(len(sy)+4) if len(sy)>=6 else base
+    return {"empirical":base,"recent8_raw":recent,
+            "shrink_recent8":.25*recent+.75*base,"seasonal_doy_45":season},len(sy)
+
+def _research_selection(event,latest,by_id,calibration,hold,offset,binding,calibrated):
+    # The first chronological mature block is the sole selection source.
+    # The old calibrated recent is a comparator only: do not rank it on its fit labels.
+    def enrich(rows):
+        result=[]
+        for r in rows:
+            pp,n=_research_probs(by_id[r["target_id"]][1])
+            result.append({"target_id":r["target_id"],"available_at":r["available_at"],
+                           "label":r["label"],"p":pp,"season_n":n})
+        return result
+    choose=enrich(calibration)
+    scores={m:mean((r["p"][m]-r["label"])**2 for r in choose) for m in RESEARCH_MODELS}
+    preferred=min(RESEARCH_MODELS,key=lambda m:scores[m])
+    selected=(preferred if scores["empirical"]-scores[preferred]>=RESEARCH_MDE else "empirical")
+    reason="DEV_MDE_MET" if selected!="empirical" else "DEV_BASELINE_RETAINED"
+    pp,n=_research_probs(latest)
+    pp["recent8_calibrated"]=calibrated
+    evaluated=enrich(hold)
+    all_models=RESEARCH_MODELS+("recent8_calibrated",)
+    for r in evaluated:
+        r["p"]["recent8_calibrated"]=_calibrate(r["p"]["recent8_raw"],offset)
+    validation={}
+    for m in all_models:
+        losses=[(r["p"][m]-r["label"])**2 for r in evaluated]
+        baseline=[(r["p"]["empirical"]-r["label"])**2 for r in evaluated]
+        yy=[r["label"] for r in evaluated]
+        nll=[-math.log(min(1-1e-12,max(1e-12,r["p"][m] if r["label"] else 1-r["p"][m]))) for r in evaluated]
+        validation[m]={"brier":mean(losses),"nll":mean(nll),
+              "delta_baseline":mean(a-b for a,b in zip(losses,baseline)),
+              "adverse":sum(a>b for a,b in zip(losses,baseline)),
+              "positive_brier":mean(v for v,y in zip(losses,yy) if y) if 1 in yy else None,
+              "negative_brier":mean(v for v,y in zip(losses,yy) if not y) if 0 in yy else None}
+    valid={"n":len(evaluated),"positive":sum(r["label"] for r in evaluated),
+           "per_model":validation,"evaluation_sha256":fingerprint(evaluated),
+           "is_held_not_selection":True}
+    body={"version":"APE.QuestionResearchSelection.v1","event_id":binding["event_sha256"],
+          "source_sha256":binding["source_sha256"],"source_snapshot_sha256":binding["source_snapshot_sha256"],
+          "as_of":binding["cutoff"],"available_at":max(r["available_at"] for r in latest["source"]["train"]),
+          "availability_proxy_days":binding["data_availability_proxy_days"],"horizon":event["horizon"],
+          "receipt_id":binding["receipt_id"],"checkpoint_sha256":binding["checkpoint_sha256"],
+          "model_probabilities":pp,"selected_model_id":selected,"selected_p":pp[selected],
+          "reason":reason,"selection_n":len(choose),"selection_slice_sha256":fingerprint(choose),
+          "selection_brier":scores,"minimum_development_gain":RESEARCH_MDE,"query_season_n":n,
+          "query_season_fallback":n<6,"validation":valid,
+          "limitations":"Sampled UTC target origins; seasonal day-of-year ±45 on train only, shrink fixed .25; retrospective proxy. Selection precedes held evaluation; no default promotion."}
+    return {**body,"selection_sha256":fingerprint(body)}
+
+def derive(event,baseline,report,receipt_id,*,research_selection=False):
     """Reject unbound/wrong/nonfinite predictions; deterministic pair projection.
 
     Caller has already used the existing native Supervisor read_receipts
@@ -241,4 +329,6 @@ def derive(event,baseline,report,receipt_id):
              "warning":"Descriptive block resampling of historical calibration only, not a predictive interval or independent confirmation"},
           "memory":{"status":"NOT_CALLED","reason":"Same-site native recent protocol, separate REAL28 study",
              "decision_changed":None,"p_before":None,"p_after":None},**binding}
+    if research_selection:
+        body["research_selection"]=_research_selection(event,latest,by_id,calibration,hold,b,binding,calibrated)
     return {**body,"pair_sha256":fingerprint(body)}
