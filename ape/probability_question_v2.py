@@ -76,6 +76,10 @@ def conversion(x,u,aggregation):
     if u=="cm":return x*10,"mm"
     return x,u
 def cmp_parse(s,variable,aggregation,*,with_span=False):
+    try:return _cmp_parse(s,variable,aggregation,with_span=with_span)
+    except (ValueError,OverflowError):return None,"INVALID_NUMERIC_THRESHOLD"
+
+def _cmp_parse(s,variable,aggregation,*,with_span=False):
     matches=[]
     # Explicit inclusive range.
     for m in re.finditer(r"\b(?:nam trong khoang|tu|trong khoang|khoang)\s+("+NUM+r")\s*(?:("+UNITS+r")\s*)?(?:den|toi)\s*("+NUM+r")\s*("+UNITS+r")(?:\s*,?\s*(?:tinh ca hai dau|gom hai dau|bao gom ca hai dau)\b)?",s):
@@ -102,6 +106,7 @@ def cmp_parse(s,variable,aggregation,*,with_span=False):
     x,u2=conversion(x,u,aggregation)
     if x is None:return None,"INVALID_UNIT"
     y=conversion(y,u,aggregation)[0] if y is not None else None
+    if not math.isfinite(x) or y is not None and not math.isfinite(y):return None,"INVALID_NUMERIC_THRESHOLD"
     if y is not None and x>y:return None,"REVERSED_RANGE"
     if variable in ("precipitation","solar") and (x<0 or y is not None and y<0):return None,"NEGATIVE_PHYSICAL_THRESHOLD"
     return ((op,x,y,u2,start,end) if with_span else (op,x,y,u2)),None
@@ -128,7 +133,7 @@ def executable_certificate(text,e):
     target_range=r"\b(?:trong khoang\s+)?tu\s+(?:ngay\s+)?"+DATE+r"\s+(?:den|toi)\s+(?:ngay\s+)?"+DATE
     saw_range=bool(re.search(target_range,s))
     if saw_range:take(target_range+r"(?:\s*,?\s*(?:tinh ca hai dau|gom hai dau|bao gom ca hai dau)\b)?")
-    if not take(r"(?:\b(?:tu\s+(?:moc\s+)?|sau\s+moc\s+))?"+DATE):return False
+    if not take(r"(?:\b(?:tu\s+(?:(?:moc|ngay goc)\s+)?|sau\s+(?:moc|ngay goc)\s+))?"+DATE):return False
     horizon=r"\b\d{1,3}\s*ngay\s+(?:tiep theo|ke tiep|toi|sap toi|sau do|sau)\b"
     if re.search(horizon,s):take(horizon)
     elif re.search(r"\b(?:ngay mai|ngay hom sau|ngay ke tiep|ngay tiep theo)\b",s):
@@ -164,7 +169,7 @@ def executable_certificate(text,e):
     a,b=value[4:];s=s[:a]+" "+s[b:]
     # Explicitly inert punctuation and link phrases only. No numbers, comparisons,
     # percentages, slashes, or unknown weather modifiers may survive.
-    fillers=("co xac suat the nao","co kha nang the nao","cho toi","the nao","lay moc","tu moc","tinh tu","dem duoc","thi","cho toi biet","la bao nhieu","bao nhieu","xin hoi","hay tinh","tinh xac suat",
+    fillers=("tai ngay goc","vao ngay goc","co xac suat the nao","co kha nang the nao","cho toi","the nao","lay moc","tu moc","tinh tu","dem duoc","thi","cho toi biet","la bao nhieu","bao nhieu","xin hoi","hay tinh","tinh xac suat",
              "tinh tu","ke tu","hoi cuu","as of","as-of","tai ngay","vao ngay","ngay goc",
              "thoi diem","moc","ngay","tai","o","vao","trong","vong","cho","cua","co","se","duoc",
              "xin","hay","tinh","hoi","ban","la")
@@ -228,10 +233,19 @@ def parse_question(question):
         outside=[asdate(m[0]) for m in dateparts if not (range_match.start()<=m.start()<range_match.end())]
         if len(outside)!=1:return done("CLARIFY",reason="ORIGIN_REQUIRED")
         origin=outside[0]
+        for m in re.finditer(r"\b(?:(?:tinh|ke)\s+)?tu\s+(?:ngay\s+)?"+DATE,s):
+            if not range_match.start()<=m.start()<range_match.end():return done("CLARIFY",reason="ORIGIN_OR_FIRST_TARGET_DATE_REQUIRED")
         if b<a or a!=origin+DAY:return done("INVALID",reason="CONTRADICTORY_TARGET_RANGE")
         n_range=(b-a).days+1
     else:
         if len(ds)!=1:return done("CLARIFY",reason="AMBIGUOUS_DATES")
+        # A bare "from DATE" can be an inclusive first target day instead of
+        # an as-of origin. Never silently shift its window by one day.
+        from_date=re.search(r"\b(?:(?:tinh|ke)\s+)?tu\s+(?:ngay\s+)?"+DATE,s)
+        if from_date:
+            prefix=s[:from_date.start()].rstrip()
+            explicit_next=bool(re.search(r"\b(?:ngay mai|ngay hom sau|ngay ke tiep|ngay tiep theo)$",prefix))
+            if not explicit_next:return done("CLARIFY",reason="ORIGIN_OR_FIRST_TARGET_DATE_REQUIRED")
         origin=ds[0]
     horizons=[int(m[1]) for m in re.finditer(r"\b(\d{1,3})\s*ngay\s+(?:tiep theo|ke tiep|toi|sap toi|sau do|sau)\b",s)]
     if not horizons:
@@ -247,7 +261,8 @@ def parse_question(question):
        "aggregation":None,"comparison":None,"threshold":None,"upper":None,"count":None,"count_comparison":None,"condition":None}
     q=re.search(r"\bphan vi\s*(?:thu\s*)?("+NUM+r")\s*%?",s)
     if q:
-        v=num(q[1]);v=v/100 if v>1 else v
+        try:v=num(q[1]);v=v/100 if v>1 else v
+        except (ValueError,OverflowError):return done("INVALID",e,"INVALID_QUANTILE")
         if not 0<v<1:return done("INVALID",e,"INVALID_QUANTILE")
         e.update(aggregation="quantile",threshold=v)
         return done("ABSTAIN",e,"QUANTILE_ESTIMATOR_NOT_SUPPORTED")
@@ -297,7 +312,7 @@ def parse_question(question):
         if not vv2 and not is_joint:return done("CLARIFY",e,"CONDITION_VARIABLE_REQUIRED")
         vv2=vv2 or [variable]
         c,r=cmp_parse(re.sub(DATE," ",comp[1]),vv2[0],"daily")
-        if r:return done("CLARIFY",e,"CONDITION_THRESHOLD_REQUIRED")
+        if r:return done("INVALID",e,r) if r=="INVALID_NUMERIC_THRESHOLD" else done("CLARIFY",e,"CONDITION_THRESHOLD_REQUIRED")
         e["condition"]={"variable":vv2[0],"comparison":c[0],"threshold":c[1],"upper":c[2],"unit":c[3]}
         e["aggregation"]="joint" if is_joint else "conditional"
         return done("ABSTAIN",e,"JOINT_OR_CONDITIONAL_ESTIMATOR_NOT_SUPPORTED")
@@ -418,7 +433,9 @@ def result_base(question,parsed):
             "uncertainty":None,"as_of":None,"n":None,"model":None,"mode":"PUBLIC_RETROSPECTIVE_ONLY",
             "formal_gate_advanced":False}
 def message_for(reason):
-    return {"TIMEZONE_REQUIRED":"Vui lòng xác định UTC.","ORIGIN_DATE_REQUIRED":"Vui lòng ghi ngày gốc hồi cứu.",
+    return {"TIMEZONE_REQUIRED":"Vui lòng xác định UTC.","ORIGIN_OR_FIRST_TARGET_DATE_REQUIRED":"Ghi ro day la ngay goc (moc hoi cuu), hay ngay dau cua khoang dich.",
+            "INVALID_NUMERIC_THRESHOLD":"Nguong so khong huu han hoac vuot pham vi tinh toan.",
+            "ORIGIN_DATE_REQUIRED":"Vui lòng ghi ngày gốc hồi cứu.",
             "LOCATION_REQUIRED_OR_UNSUPPORTED":"Vui lòng xác định địa điểm được hỗ trợ.",
             "CALENDAR_WINDOW_REQUIRED":"Ghi ngay bat dau va ket thuc UTC, cung ngay goc; tuan/thang lich khong phai so ngay co dinh.",
             "HORIZON_REQUIRED":"Vui lòng xác định số ngày hoặc ngày mai.",

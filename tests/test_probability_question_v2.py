@@ -174,6 +174,36 @@ class TestQuestions(unittest.TestCase):
   for modified in ("UTC+7","ICT","gio dia phuong"):
    self.assertNotEqual(v.parse_question("Xac suat tong luong mua De Bilt "+modified+" trong 1 tuan vuot 15 mm tai 2022-01-01?")["status"],"PARSED")
 
+
+ def test_p330_explicit_origin_vs_inclusive_target(self):
+  base="Xac suat tong luong mua De Bilt UTC "
+  for duration in ("trong 1 tuan","trong 7 ngay"):
+   for relation in ("tu","tinh tu","ke tu"):
+    q=base+duration+" "+relation+" 2022-01-01 vuot 15 mm?"
+    r=v.parse_question(q)
+    self.assertEqual((r["status"],r["reason"]),("CLARIFY","ORIGIN_OR_FIRST_TARGET_DATE_REQUIRED"),r)
+   e=self.parse(base+duration+" tu moc 2022-01-01 vuot 15 mm?")
+   self.assertEqual((e["origin"],e["horizon"]),("2022-01-01",7))
+  e=self.parse(base+"tu ngay 2022-01-02 den ngay 2022-01-08 vuot 15 mm tai ngay goc 2022-01-01?")
+  self.assertEqual((e["origin"],e["horizon"]),("2022-01-01",7))
+  e=self.parse("Xac suat luong mua De Bilt UTC ngay mai tinh tu 2022-01-01 vuot 15 mm?")
+  self.assertEqual((e["origin"],e["horizon"]),("2022-01-01",1))
+ def test_p330_nonfinite_thresholds_ranges_quantile(self):
+  huge="9"*308; overflow="9"*309
+  for phrase in ("vuot "+huge+" cm/ngay","vuot "+overflow+" mm","tu 1 den "+huge+" cm/ngay","tu "+overflow+" den 9 mm"):
+   r=v.parse_question("Xac suat luong mua De Bilt UTC ngay mai "+phrase+" tai 2022-01-01?")
+   self.assertEqual(r["status"],"INVALID",r)
+   self.assertEqual(r["reason"],"INVALID_NUMERIC_THRESHOLD",r)
+  for phrase in ("vuot "+huge+" F","tu 1 den "+overflow+" F"):
+   r=v.parse_question("Xac suat nhiet do trung binh Bern UTC ngay mai "+phrase+" tai 2022-01-01?")
+   self.assertEqual(r["status"],"INVALID",r)
+   self.assertEqual(r["reason"],"INVALID_NUMERIC_THRESHOLD",r)
+  r=v.parse_question("Xac suat nhiet do trung binh Bern UTC ngay mai vuot 5 C voi dieu kien luong mua vuot "+overflow+" mm tai 2022-01-01?")
+  self.assertEqual((r["status"],r["reason"]),("INVALID","INVALID_NUMERIC_THRESHOLD"),r)
+  q="Phan vi "+overflow+" cua nhiet do trung binh Bern UTC ngay mai tai 2022-01-01?"
+  r=v.parse_question(q)
+  self.assertEqual((r["status"],r["reason"]),("INVALID","INVALID_QUANTILE"),r)
+
 if __name__=="__main__":unittest.main()
 
 
