@@ -173,6 +173,14 @@ class ConsoleTests(unittest.TestCase):
         while len(calls)<2 and time.monotonic()<until:time.sleep(.01)
         self.assertEqual(calls,[("q",True,"research",{"question":"q","event":{"threshold":1}},"ref"),
                                 ("q",False,"research",{"question":"q","event":{"threshold":1}},"ref")])
+    def test_explicit_freeze_binding_and_redaction(self):
+        from ape.research_console_v2 import freeze_binding
+        d={"url":"https://github.com/example/repo/issues/13#issuecomment-1","job_id":"1"*64,
+           "checkpoint_sha256":"2"*64,"hypothesis_sha256":"3"*64}
+        self.assertEqual(freeze_binding(json.dumps(d)),d)
+        for bad in [d["url"],{"url":d["url"]},dict(d,job_id="bad"),dict(d,extra="x")]:
+            with self.assertRaises(ValueError):freeze_binding(bad)
+        self.assertNotIn("SECRET",result_text({"job":{"checkpoint":{"failures":{"job":{"reason":"SECRET"}}}}}))
     def test_recursive_lease_redaction(self):
         self.assertNotIn("SECRET",result_text({"job":{"checkpoint":{"active_job":{"lease":"SECRET","kind":"TEST"}}}}))
     def test_receipt_json_rejects_nan(self):

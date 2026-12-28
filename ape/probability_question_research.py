@@ -7,6 +7,7 @@ query outcome. Not a live forecast or scientific confirmation.
 from datetime import date,timedelta
 from pathlib import Path
 import json
+import re
 from .core import canonical_json,fingerprint,code_fingerprint
 from . import probability_question_v2 as q
 from . import research_supervisor_v2 as supervisor
@@ -75,18 +76,34 @@ def _build(root,e,arm,candidates):
                            raw_size=record["snapshot_bytes"],reference=PREREG,registry_record=record)
     return payload,binding,raw
 def _stages(cp,receipts):
+    active=(cp.get("active_job") or {}).get("job") or {}
+    unresolved=next((k for k in supervisor.JOBS if k not in receipts),None)
     rows=[]
     for k in supervisor.JOBS:
         r=receipts.get(k)
         state="EXECUTED" if r else "SKIPPED" if cp["status"]=="REJECTED" else "UNAVAILABLE"
-        if not r and cp["status"] in ("RUNNING","UNKNOWN") and cp["active_job"] and cp["active_job"].get("kind")==k:
-            state="FAILED" if cp["status"]=="UNKNOWN" else "UNAVAILABLE"
+        if not r and cp["status"] in ("RUNNING","UNKNOWN") and (active.get("kind")==k or (not active and unresolved==k)):
+            state="UNAVAILABLE"  # an uncertain effect is not a failure or a retry grant
         out={"kind":k,"state":state,"receipt_id":r["receipt_id"] if r else None,
-             "reason":None if r else cp["status"],"elapsed_ms":r["elapsed_ms"] if r else None,
+             "reason":None if r else "UNKNOWN_NO_REPLAY" if cp["status"]=="UNKNOWN" and unresolved==k else cp["status"],"elapsed_ms":r["elapsed_ms"] if r else None,
              "input_ids":r["job"]["parents"] if r else [],"output_id":r["receipt_id"] if r else None}
         if r and k in ("G2_HYPOTHESIS","MEMORY"):out["decision"]=r["result"].get("decision")
         rows.append(out)
     return rows
+def _freeze_pins(cp,ident):
+    return {"job_id":ident,"checkpoint_sha256":cp["checkpoint_sha256"],
+            "hypothesis_sha256":fingerprint(cp["hypothesis"])}
+
+def _checked_freeze(binding,cp,ident):
+    if type(binding) is not dict or set(binding)!={"url","job_id","checkpoint_sha256","hypothesis_sha256"}:
+        raise ValueError("explicit frozen job/checkpoint/hypothesis binding required")
+    ref=binding["url"]
+    if type(ref) is not str or not re.fullmatch(r"https://github\.com/trung-via/AI-Probability-Engine/issues/13#issuecomment-[0-9]+",ref):
+        raise ValueError("invalid research freeze reference")
+    if cp["status"]!="WAIT_DATA" or any(binding[k]!=v for k,v in _freeze_pins(cp,ident).items()):
+        raise ValueError("stale or different frozen research intent")
+    return binding
+
 def ask_research(question,data_dir,job_dir,*,run=True,freeze_ref=None):
     parsed=q.parse_question(question);out=q.result_base(question,parsed);e=parsed["event"]
     out.update(mode="PUBLIC_HISTORICAL_RESEARCH_ONLY",research=None)
@@ -120,6 +137,7 @@ def ask_research(question,data_dir,job_dir,*,run=True,freeze_ref=None):
     directory=Path(job_dir);ledger=directory/(ident+".sqlite")
     out["job"]={"job_id":ident,"ledger_path":str(ledger),"checkpoint_sha256":None,"receipt_ids":{}}
     if not ledger.exists():
+        if freeze_ref is not None and run:raise ValueError("freeze binding requires an existing research job")
         if not run:
             out.update(status="READY",reason=None,answer_vi="Historical research ready; no job created.");return out
         directory.mkdir(parents=True,exist_ok=True)
@@ -129,10 +147,11 @@ def ask_research(question,data_dir,job_dir,*,run=True,freeze_ref=None):
     if cp["batch_sha256"]!=expected["batch_sha256"]:raise ValueError("research batch mismatch")
     if run:
         # First call may reach G2, but cannot attach a ref supplied before G2 was already recorded.
-        if cp["status"]=="WAIT_DATA" and freeze_ref:
+        if freeze_ref is not None:
+            binding=_checked_freeze(freeze_ref,cp,ident)
             bp,bs,braw=_build(root,other,"B",[cp["hypothesis"]["candidate"]])
-            cp=supervisor.attach_transfer(ledger,bp,bs,raw_path=braw,freeze_ref=freeze_ref,
-              freeze_hypothesis_sha256=fingerprint(cp["hypothesis"]),expected_checkpoint_sha256=cp["checkpoint_sha256"])
+            cp=supervisor.attach_transfer(ledger,bp,bs,raw_path=braw,freeze_ref=binding["url"],
+              freeze_hypothesis_sha256=binding["hypothesis_sha256"],expected_checkpoint_sha256=binding["checkpoint_sha256"])
         for _ in range(4):
             if cp["status"]!="READY":break
             cp=supervisor.run_next(ledger,expected_checkpoint_sha256=cp["checkpoint_sha256"])
@@ -140,6 +159,7 @@ def ask_research(question,data_dir,job_dir,*,run=True,freeze_ref=None):
     out["job"].update(checkpoint_sha256=cp["checkpoint_sha256"],receipt_ids=cp["receipts"])
     research={"status":cp["status"],"stages":_stages(cp,receipts),"hypothesis":cp["hypothesis"],
               "transfer":{"place":other["place"],"attached":cp["transfer_attached"],"semantics":sem},
+              "freeze_pins":_freeze_pins(cp,ident) if cp["status"]=="WAIT_DATA" else None,
               "memory":receipts.get("MEMORY",{}).get("result"),
               "actual_fits":cp["actual_fits_completed"],"event_count":cp["event_count"],
               "limitation":"Historical 0/1 count-method transfer only; no query label or numerical probability; external freeze reference caller-attested, not independently authenticated by this module."}

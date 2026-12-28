@@ -19,6 +19,26 @@ CYCLE1 = ("PROSPECTIVE-02 Cycle 1 đã phát hành: 84 vị trí, 70 FORECAST, 1
           "Biên nhận gốc (chỉ đọc): https://github.com/trung-via/AI-Probability-Engine/"
           "issues/13#issuecomment-8125079027")
 
+def freeze_binding(value):
+    """Parse explicit four-field attachment reference; never invent matching pins."""
+    if value is None or value=="":return None
+    if isinstance(value,str):
+        def unique(pairs):
+            out={}
+            for k,v in pairs:
+                if k in out:raise ValueError("duplicate freeze binding key")
+                out[k]=v
+            return out
+        value=json.loads(value,object_pairs_hook=unique)
+    if not isinstance(value,dict) or set(value)!={"url","job_id","checkpoint_sha256","hypothesis_sha256"}:
+        raise ValueError("freeze binding needs url, job_id, checkpoint_sha256, hypothesis_sha256")
+    if not isinstance(value["url"],str) or not value["url"].startswith("https://github.com/") or any(
+        not isinstance(value[k],str) or re.fullmatch("[0-9a-f]{64}",value[k]) is None
+        for k in ("job_id","checkpoint_sha256","hypothesis_sha256")):
+        raise ValueError("invalid freeze binding")
+    return deepcopy(value)
+
+
 def ask_shared(question, data_dir, job_dir, *, run=True, mode="baseline", preview=None, freeze_ref=None):
     # Lazy import keeps Foundation and UI contract tests usable without optional GUI.
     from .probability_question_v2 import ask
@@ -34,14 +54,23 @@ def ask_shared(question, data_dir, job_dir, *, run=True, mode="baseline", previe
             raise ValueError("research freeze reference only in research mode")
         return ask(question, data_dir, job_dir, run=run)
     from .probability_question_research import ask_research
-    return ask_research(question, data_dir, job_dir, run=run, freeze_ref=freeze_ref)
+    return ask_research(question, data_dir, job_dir, run=run, freeze_ref=freeze_binding(freeze_ref))
 
 def result_text(result):
     if not isinstance(result, dict):
         raise ValueError("question evaluator must return an object")
     def redact(v):
         if isinstance(v, dict):
-            return {k:redact(x) for k,x in v.items() if k not in ("lease", "lease_token", "token")}
+            out={}
+            for k,x in v.items():
+                if k in ("lease","lease_token","token"):continue
+                if k=="failures" and isinstance(x,dict):
+                    out[k]={jid:{"status":"UNKNOWN","reason":(
+                        "EXPIRED_LEASE_NO_REPLAY" if isinstance(v,dict) and v.get("reason") in
+                        ("EXPIRED_LEASE_NO_REPLAY","expired START; no replay","expired lease; no replay")
+                        else "UNKNOWN_EFFECT_REDACTED")} for jid,v in x.items()}
+                else:out[k]=redact(x)
+            return out
         if isinstance(v,list):return [redact(x) for x in v]
         return v
     return json.dumps(redact(result), ensure_ascii=False, indent=2, allow_nan=False)
@@ -302,13 +331,29 @@ def main(argv=None):
     p.add_argument("--research-summary")
     p.add_argument("--historical-ledger",action="append",default=[],help="Explicit public historical Supervisor V2 ledger; never a prospective ledger.")
     p.add_argument("--mode",choices=("baseline","research"),default="baseline")
-    p.add_argument("--freeze-ref",help="Explicit preregistered research transfer reference; no automatic attach.")
+    p.add_argument("--freeze-ref",help="JSON freeze binding {url,job_id,checkpoint_sha256,hypothesis_sha256}; no automatic attach.")
+    p.add_argument("--question",help="CLI-only exact question; shared evaluator, no GUI.")
+    p.add_argument("--read-only",action="store_true",help="CLI --question status only; never start a job.")
     p.add_argument("--demo-question",help="Optional one-time local reproducible GUI demonstration.")
     p.add_argument("--result-out",help="Exclusive-create JSON receipt of the next GUI result.")
     p.add_argument("--exit-after-result",action="store_true",help="For unattended local smoke test only.")
     a=p.parse_args(argv)
     if a.exit_after_result and not a.demo_question: p.error("--exit-after-result requires --demo-question")
     if a.result_out and Path(a.result_out).exists():p.error("result-out already exists")
+    if a.read_only and not a.question:p.error("--read-only requires --question")
+    if a.question:
+        if a.demo_question or a.exit_after_result:p.error("--question is CLI-only")
+        from .probability_question_v2 import preview_question
+        preview=preview_question(a.question.strip())
+        if preview["status"]!="PARSED":result=preview
+        else:
+            try:
+                result=ask_shared(preview["question"],a.data_dir,a.job_dir,run=not a.read_only,
+                                  mode=a.mode,preview=preview,freeze_ref=freeze_binding(a.freeze_ref))
+            except ValueError:p.error("invalid question or research freeze binding")
+        if a.result_out:persist_result(result,a.result_out)
+        else:print(result_text(result))
+        return
     summaries=summary_sections(a.research_summary,historical_ledgers=historical_paths(a.job_dir,a.historical_ledger),tolerate_manual_errors=True)
     import tkinter as tk
     from tkinter import ttk, messagebox
@@ -354,7 +399,7 @@ def main(argv=None):
     ttk.Label(settings,text="Historical mode").pack(side="left")
     mode=tk.StringVar(value=a.mode)
     ttk.Combobox(settings,values=("baseline","research"),state="readonly",textvariable=mode,width=12).pack(side="left",padx=6)
-    ttk.Label(settings,text="Research freeze ref (optional)").pack(side="left")
+    ttk.Label(settings,text="Research freeze JSON (optional)").pack(side="left")
     freeze=tk.StringVar(value=a.freeze_ref or "")
     ttk.Entry(settings,textvariable=freeze).pack(side="left",fill="x",expand=True)
     status=tk.StringVar(value="Sẵn sàng · chưa tạo job")
@@ -405,13 +450,13 @@ def main(argv=None):
                 preview()
                 status.set("Preview changed - confirm exact parsed event; no job yet.")
                 return
-            if not controller.submit(q,mode=opts[0],preview=pending_preview,freeze_ref=opts[1]):return
+            if not controller.submit(q,mode=opts[0],preview=pending_preview,freeze_ref=freeze_binding(opts[1])):return
             last_result=None
             status.set("SUBMITTED — đang kiểm tra nguồn/job; không tự lặp")
             show(answer,"Đang chạy evaluator cùng CLI. Chờ biên nhận thực.")
             show(receipt,"Chưa có receipt.")
             submit_button.state(["disabled"])
-        except Exception as exc:messagebox.showerror("Câu hỏi",str(exc))
+        except Exception:messagebox.showerror("Câu hỏi","Invalid preview or research freeze binding; no automatic replay.")
     submit_button=ttk.Button(controls,text="Hỏi APE",command=submit);submit_button.pack(side="right",padx=4)
     ttk.Button(controls,text="Đọc trạng thái",command=controller.read_status).pack(side="right",padx=4)
     ttk.Button(controls,text="Preview / clarify",command=preview).pack(side="right",padx=4)
