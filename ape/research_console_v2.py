@@ -92,8 +92,21 @@ def validate_paired_display(result):
         cp=job.get("checkpoint") or {}
         if pair["p_baseline"] is None or event is None or pair.get("event_sha256")!=fingerprint(event):
             raise ValueError("candidate is not bound to exact event")
-        if not job.get("receipt_id") or pair.get("receipt_id")!=job["receipt_id"] or pair.get("checkpoint_sha256")!=cp.get("checkpoint_sha256"):
-            raise ValueError("candidate is not bound to exact historical receipt")
+        receipts=cp.get("receipts")
+        if (cp.get("status")!="COMPLETE" or not isinstance(receipts,dict) or len(receipts)!=1
+                or not job.get("receipt_id") or job["receipt_id"] not in receipts.values()
+                or pair.get("receipt_id")!=job["receipt_id"] or not cp.get("checkpoint_sha256")
+                or pair.get("checkpoint_sha256")!=cp["checkpoint_sha256"]):
+            raise ValueError("numeric pair is not bound to a terminal native historical receipt")
+        try:
+            cutoff=datetime.fromisoformat(pair["cutoff"].replace("Z","+00:00"))
+            as_of=datetime.fromisoformat(result["as_of"].replace("Z","+00:00"))
+            origin=datetime.fromisoformat(event["origin"]).replace(tzinfo=timezone.utc)
+            if (event.get("timezone")!="UTC" or cutoff.utcoffset()!=timezone.utc.utcoffset(None)
+                    or as_of.utcoffset()!=timezone.utc.utcoffset(None) or cutoff!=as_of or as_of!=origin):
+                raise ValueError("paired cutoff disagrees with event or baseline")
+        except (AttributeError,KeyError,TypeError,ValueError) as exc:
+            raise ValueError("numeric pair has invalid historical cutoff binding") from exc
         source_sha=((result.get("source") or {}).get("normalized") or {}).get("sha256")
         if not source_sha or pair.get("source_sha256")!=source_sha:
             raise ValueError("candidate is not bound to normalized historical source")
