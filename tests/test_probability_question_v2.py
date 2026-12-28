@@ -146,5 +146,32 @@ class TestQuestions(unittest.TestCase):
    q=f"Xác suất lượng mưa De Bilt UTC có {phrase} vượt 3 mm trong 7 ngày tiếp theo tại 2023-12-01?"
    e=self.parse(q);self.assertEqual((e["count"],e["count_comparison"]),(2,op))
    self.assertTrue(v.executable_certificate(v.norm(q),e))
-if __name__=="__main__":unittest.main()
+ def test_p330_day_relation_and_closed_threshold(self):
+  e=self.parse("O De Bilt, ngay hom sau 2021-03-11 UTC, nhiet do trung binh dung bang 3 C co xac suat the nao?")
+  self.assertEqual((e["origin"],e["horizon"],e["comparison"]),("2021-03-11",1,"=="))
+  e=self.parse("Xac suat nhiet do trung binh Bern ngay ke tiep sau 2021-03-11 UTC nam trong khoang 3 den 5 C, tinh ca hai dau?")
+  self.assertEqual((e["comparison"],e["threshold"],e["upper"]),("between",3,5))
+  for value,expected in [(2.99,0),(3,1),(5,1),(5.01,0)]:
+   self.assertEqual(v.label(e,{date(2021,3,12):value},date(2021,3,11)),expected)
+  for qualifier in ("khong tinh hai dau","chi tinh dau trai","tru dau phai","neu gio manh"):
+   r=v.parse_question("Xac suat nhiet do trung binh Bern ngay mai 2021-03-11 UTC nam trong khoang 3 den 5 C "+qualifier)
+   self.assertNotEqual(r["status"],"PARSED",r)
+ def test_p330_daily_rain_unit_not_rate_or_total(self):
+  e=self.parse("Xac suat luong mua De Bilt UTC ngay mai vuot 1 cm/ngay tai 2021-01-01?")
+  self.assertEqual((e["unit"],e["threshold"]),("mm",10))
+  for suffix in ("/gio","/ngay/gio","/m2","/ngay/km"):
+   self.assertNotEqual(v.parse_question("Xac suat luong mua De Bilt UTC ngay mai vuot 1 cm"+suffix+" tai 2021-01-01?")["status"],"PARSED")
+  self.assertNotEqual(v.parse_question("Xac suat tong luong mua De Bilt UTC trong 7 ngay vuot 10 mm/ngay tai 2022-01-01?")["status"],"PARSED")
+ def test_p330_fixed_weeks_and_calendar(self):
+  e=self.parse("Xac suat tong luong mua De Bilt UTC trong vong 2 tuan vuot 15 mm tai 2022-01-01?")
+  self.assertEqual(e["horizon"],14)
+  e=self.parse("Xac suat tong luong mua De Bilt UTC trong vong mot tuan vuot 15 mm tai 2022-01-01?")
+  self.assertEqual(e["horizon"],7)
+  self.assertEqual(v.parse_question("Xac suat tong luong mua De Bilt UTC trong 1 thang vuot 15 mm tai 2022-01-01?")["reason"],"CALENDAR_WINDOW_REQUIRED")
+  self.assertNotEqual(v.parse_question("Xac suat tong luong mua De Bilt UTC trong 1 tuan trong 8 ngay vuot 15 mm tai 2022-01-01?")["status"],"PARSED")
+  e=self.parse("Xac suat tong luong mua De Bilt UTC trong khoang tu ngay 2022-01-02 den ngay 2022-01-08, gom hai dau vuot 15 mm tai 2022-01-01?")
+  self.assertEqual(e["horizon"],7)
+  for modified in ("UTC+7","ICT","gio dia phuong"):
+   self.assertNotEqual(v.parse_question("Xac suat tong luong mua De Bilt "+modified+" trong 1 tuan vuot 15 mm tai 2022-01-01?")["status"],"PARSED")
 
+if __name__=="__main__":unittest.main()

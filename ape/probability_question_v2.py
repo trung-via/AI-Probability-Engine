@@ -11,6 +11,7 @@ from . import research_supervisor_v2 as supervisor
 
 VERSION="APE.ProbabilityQuestion.v2"
 DAY=dt.timedelta(days=1)
+WEEK=r"\b(?:trong\s+(?:vong\s+)?(\d{1,2})\s*tuan|trong\s+(?:vong\s+)?(mot)\s*tuan)\b"
 D=dt.date
 MAX_ORIGIN=D(2023,12,31)
 MIN_ORIGIN=D(2021,1,1)
@@ -29,12 +30,12 @@ SOURCES={"BER":("MeteoSwiss","SwissMetNet Bern / Zollikofen (BER)","https://data
          "HCMC":("NASA POWER","NASA POWER SYN1DEG HCMC grid","https://power.larc.nasa.gov/api/temporal/daily/point","NASA POWER public data; attribution",8)}
 NUM=r"[-+]?\d+(?:[.,]\d+)?"
 DATE=r"(?:\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4}|\d{1,2}-\d{1,2}-\d{4}|\d{1,2}\s+thang\s+\d{1,2}\s+nam\s+\d{4})"
-UNITS=r"(?:kwh\s*/\s*m(?:2|²)(?:\s*/\s*(?:ngay|day))?|(?:do\s*)?°?\s*[cf]\b|mm\b|cm\b|diem\s*phan\s*tram|%|phan\s*tram)"
+UNITS=r"(?:kwh\s*/\s*m(?:2|²)(?:\s*/\s*(?:ngay|day))?|(?:do\s*)?°?\s*[cf]\b|(?:mm|cm)\b(?:\s*/\s*(?:ngay|day)\b)?|diem\s*phan\s*tram|%|phan\s*tram)"
 OPS=(("khong vuot qua|khong vuot|khong qua|khong lon hon|khong cao hon|khong nhieu hon|bang hoac nho hon|bang hoac thap hon|nho hon hoac bang|be hon hoac bang|thap hon hoac bang|nhieu nhat|toi da|<=", "<="),
      ("khong duoi|khong nho hon|khong thap hon|khong it hon|bang hoac lon hon|bang hoac cao hon|lon hon hoac bang|cao hon hoac bang|toi thieu|it nhat|>=", ">="),
      ("vuot qua|vuot|cao hon|lon hon|nhieu hon|tren|>", ">"),
      ("thap hon|nho hon|be hon|it hon|duoi|<", "<"),
-     ("chinh xac|bang|=", "=="))
+     ("chinh xac|dung bang|bang|==|=", "=="))
 def norm(s):
     s=unicodedata.normalize("NFKD",s.casefold().replace("đ","d"))
     s="".join(c for c in s if not unicodedata.combining(c))
@@ -60,6 +61,7 @@ def unit(raw,variable,aggregation):
     if a in ("do°c","doc","°c","c"): u="C"
     elif a in ("do°f","dof","°f","f"): u="F"
     elif a in ("mm","cm"):u=a
+    elif a in ("mm/ngay","cm/ngay","mm/day","cm/day") and aggregation in ("daily","count","consecutive"):u=a.split("/")[0]
     elif a in ("kwh/m2/ngay","kwh/m2/day","kwh/m2"):u="kWh/m2/day" if a.endswith(("/ngay","/day")) else "kWh/m2"
     elif a in ("phantram","%"):u="%"
     elif a=="diemphantram":u="percentage_point"
@@ -76,7 +78,7 @@ def conversion(x,u,aggregation):
 def cmp_parse(s,variable,aggregation,*,with_span=False):
     matches=[]
     # Explicit inclusive range.
-    for m in re.finditer(r"\b(?:tu|trong khoang|khoang)\s+("+NUM+r")\s*(?:("+UNITS+r")\s*)?(?:den|toi)\s*("+NUM+r")\s*("+UNITS+r")",s):
+    for m in re.finditer(r"\b(?:nam trong khoang|tu|trong khoang|khoang)\s+("+NUM+r")\s*(?:("+UNITS+r")\s*)?(?:den|toi)\s*("+NUM+r")\s*("+UNITS+r")(?:\s*,?\s*(?:tinh ca hai dau|gom hai dau|bao gom ca hai dau)\b)?",s):
         if m[2] and unit(m[2],variable,aggregation)!=unit(m[4],variable,aggregation):
             return None,"MIXED_RANGE_UNITS"
         matches.append((m.start(),m.end(),"between",num(m[1]),num(m[3]),m[4]))
@@ -93,6 +95,8 @@ def cmp_parse(s,variable,aggregation,*,with_span=False):
     start,end,op,x,y,raw=keep[0]
     if re.match(r"\s*(?:[/·*^]|per\b|tren\s+(?:km|m|gio|giay|phut)\b)",s[end:]):
         return None,"UNSUPPORTED_UNIT_SUFFIX"
+    tail=re.match(r"\s*(tro len|tro xuong)\b",s[end:])
+    if tail:return None,"CONTRADICTORY_THRESHOLD_QUALIFIERS"
     u=unit(raw,variable,aggregation)
     if not u:return None,"INVALID_UNIT"
     x,u2=conversion(x,u,aggregation)
@@ -121,16 +125,17 @@ def executable_certificate(text,e):
     if not take(r"\b(?:xac suat|kha nang|co hoi)\b|\bp(?=\s*\()"):return False
     # Only one coherent reference date plus an optional explicit target range.
     # Remove the entire target range, if present, before ordinary horizon.
-    target_range=r"\btu\s+(?:ngay\s+)?"+DATE+r"\s+(?:den|toi)\s+(?:ngay\s+)?"+DATE
+    target_range=r"\b(?:trong khoang\s+)?tu\s+(?:ngay\s+)?"+DATE+r"\s+(?:den|toi)\s+(?:ngay\s+)?"+DATE
     saw_range=bool(re.search(target_range,s))
-    if saw_range:take(target_range)
-    if not take(DATE):return False
+    if saw_range:take(target_range+r"(?:\s*,?\s*(?:tinh ca hai dau|gom hai dau|bao gom ca hai dau)\b)?")
+    if not take(r"(?:\b(?:tu\s+(?:moc\s+)?|sau\s+moc\s+))?"+DATE):return False
     horizon=r"\b\d{1,3}\s*ngay\s+(?:tiep theo|ke tiep|toi|sap toi|sau do|sau)\b"
     if re.search(horizon,s):take(horizon)
     elif re.search(r"\b(?:ngay mai|ngay hom sau|ngay ke tiep|ngay tiep theo)\b",s):
-        take(r"\b(?:ngay mai|ngay hom sau|ngay ke tiep|ngay tiep theo)\b")
+        take(r"\b(?:ngay mai|ngay hom sau|ngay ke tiep|ngay tiep theo)(?:\s+(?:sau(?:\s+moc)?|tinh tu|ke tu))?\b")
     elif re.search(r"\btrong\s+(?:vong\s+)?\d{1,3}\s*ngay\b",s):
         take(r"\btrong\s+(?:vong\s+)?\d{1,3}\s*ngay\b")
+    elif re.search(WEEK,s):take(WEEK)
     elif not saw_range:return False
     if not take(r"\b(?:gio\s+)?(?:utc|gmt)\b"):return False
     if not alias(PLACES[e["place"]]):return False
@@ -159,7 +164,7 @@ def executable_certificate(text,e):
     a,b=value[4:];s=s[:a]+" "+s[b:]
     # Explicitly inert punctuation and link phrases only. No numbers, comparisons,
     # percentages, slashes, or unknown weather modifiers may survive.
-    fillers=("cho toi biet","la bao nhieu","bao nhieu","xin hoi","hay tinh","tinh xac suat",
+    fillers=("co xac suat the nao","co kha nang the nao","cho toi","the nao","lay moc","tu moc","tinh tu","dem duoc","thi","cho toi biet","la bao nhieu","bao nhieu","xin hoi","hay tinh","tinh xac suat",
              "tinh tu","ke tu","hoi cuu","as of","as-of","tai ngay","vao ngay","ngay goc",
              "thoi diem","moc","ngay","tai","o","vao","trong","vong","cho","cua","co","se","duoc",
              "xin","hay","tinh","hoi","ban","la")
@@ -232,8 +237,9 @@ def parse_question(question):
     if not horizons:
         horizons=[int(m[1]) for m in re.finditer(r"\btrong\s+(?:vong\s+)?(\d{1,3})\s*ngay\b",s)]
     if re.search(r"\b(?:ngay mai|ngay hom sau|ngay ke tiep)\b",s) or (not horizons and re.search(r"\bngay tiep theo\b",s)):horizons.append(1)
+    horizons.extend(7*int(m[1] or 1) for m in re.finditer(WEEK,s))
     if n_range is not None:horizons.append(n_range)
-    if not horizons:return done("CLARIFY",reason="HORIZON_REQUIRED")
+    if not horizons:return done("CLARIFY",reason="CALENDAR_WINDOW_REQUIRED" if re.search(r"\b(?:tuan|thang)\s*(?:toi|tiep theo|ke tiep)\b|\b(?:trong|vong)\s+(?:mot|\d+)\s*thang\b",s) else "HORIZON_REQUIRED")
     if len(set(horizons))!=1:return done("CLARIFY",reason="CONFLICTING_HORIZON")
     h=horizons[0]
     if not 1<=h<=31:return done("INVALID",reason="HORIZON_OUTSIDE_1_31")
@@ -248,6 +254,7 @@ def parse_question(question):
     waiting=bool(re.search(r"\b(thoi gian cho|bao lau)\b",s))
     # Remove dates/horizon to avoid treating them as threshold or count.
     mclean=re.sub(DATE," ",main)
+    mclean=re.sub(WEEK," ",mclean)
     mclean=re.sub(r"(it nhat|toi thieu|chinh xac|dung|nhieu nhat|toi da)\s+mot\s+ngay",r"\1 1 ngay",mclean)
     mclean=re.sub(r"\b\d{1,3}\s*ngay\s+(?:tiep theo|ke tiep|toi|sap toi|sau do|sau)\b"," ",mclean)
     mclean=re.sub(r"\btrong\s+(?:vong\s+)?\d{1,3}\s*ngay\b"," ",mclean)
@@ -405,8 +412,10 @@ def result_base(question,parsed):
 def message_for(reason):
     return {"TIMEZONE_REQUIRED":"Vui lòng xác định UTC.","ORIGIN_DATE_REQUIRED":"Vui lòng ghi ngày gốc hồi cứu.",
             "LOCATION_REQUIRED_OR_UNSUPPORTED":"Vui lòng xác định địa điểm được hỗ trợ.",
+            "CALENDAR_WINDOW_REQUIRED":"Ghi ngay bat dau va ket thuc UTC, cung ngay goc; tuan/thang lich khong phai so ngay co dinh.",
             "HORIZON_REQUIRED":"Vui lòng xác định số ngày hoặc ngày mai.",
             "AGGREGATION_REQUIRED":"Vui lòng xác định tổng, số ngày, tất cả hay liên tiếp.",
+            "UNCONSUMED_SEMANTIC_QUALIFIER":"Vui long viet lai phan dieu kien, thoi gian hoac nguong chua ro; khong the bo qua tu du.",
             "MISSING_OR_MULTIPLE_THRESHOLD":"Vui lòng xác định một ngưỡng, phép so sánh và đơn vị.",
             "PROBABILITY_UNRELIABLE":"Thiếu số ca dương/âm đủ để trả xác suất tham chiếu."}.get(reason,"Không thể trả xác suất có căn cứ trong phạm vi này: "+str(reason)+".")
 def ask(question,data_dir,job_dir,*,run=True):
