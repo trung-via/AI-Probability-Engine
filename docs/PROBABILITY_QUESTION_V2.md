@@ -76,3 +76,34 @@ provider, LLM, job or probability from the dialogue layer.
 CLI: \`--question FULL_TEXT --dialogue-start --out state.json\`; \`--dialogue-in state.json --reply SHORT_TEXT --out next.json\`; \`--dialogue-in next.json --confirm-dialogue EXACT_CURRENT_ID --data-dir PACK --job-dir JOBS --out result.json\`. Explicit full restatement is required after an unresolved reply, so subsequent partial correction cannot revive an ambiguous old intent.
 
 Follow-up: UTC and a truly missing explicit origin can be answered in either order; per-field source turn records the answer actually provided, not the currently requested field. Exact punctuation-tolerant cancellation phrases remain terminal until explicit new intent. An unsupported locality may be corrected only with an explicit place replacement on a fully certified prior event; residual qualifiers, unsupported other corrections and implicit substitutions still block.
+
+## P420 REAL36: conservative natural short replies and cancellation
+
+The finite dialogue grammar recognizes neutral polite wrappers ("vui long",
+"nhe"), explicit field changes ("sua nguong sang ...", "doi sang LOCATION",
+"ngay goc chuyen sang DATE", "doi thoi han sang N ngay") and explicit short
+missing-value answers ("tai LOCATION", "moc la DATE", "theo UTC"). Exact
+cancellation phrases and cancel-first clauses block confirmation even when a
+following clause asks another question. Accented affirmation "đúng" is not
+" dừng "; ambiguous accentless "dung" is not interpreted as either confirmation
+or cancellation. No short affirmative is a confirmation token.
+
+A change reparses the entire statement and checks nonchanged semantic fields.
+Field provenance records the explicitly supplied field and preserves untouched
+comparison/units when unchanged. Residual conditions, unknown corrections,
+ambiguity and unsupported contexts remain NOT_READY. Stale confirmation is
+rejected against the latest state; no default/source estimator change.
+
+### Explicit grid grammar (query adapter integration separate)
+
+The only new ICT event template is an explicitly named ERA5 **grid cell**
+10.75,106.75 near TP.HCM, Sunday as retrospective origin, following Mon–Sun ICT
+week, at least three days each with at least 1 mm rain. Example:
+`Xac suat o luoi ERA5 10.75,106.75 TP.HCM ICT co it nhat 3 ngay luong mua tu 1 mm tro len trong 7 ngay tiep theo tu thu Hai den Chu Nhat, ngay goc 2019-05-05?`
+Origin window 2019-01-01 through Sunday 2023-12-24, Sunday only.
+The preview interval end is ISO +07:00. This is semantic preview, not a
+source-ready receipt or a claim about a station/all-city weather.
+Other grid cells, station terms, local-day mismatches, changed thresholds or
+horizons, current dates and residual qualifiers do not fall through to UTC
+weather semantics. Actual data pack and mature-history admission remain the
+responsibility of the existing downstream evaluator.

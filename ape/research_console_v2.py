@@ -10,7 +10,7 @@ import time
 import re
 import sqlite3
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 SECTIONS = ("Hỏi APE", "Nghiên cứu", "Năng lực", "Tự học", "Dữ liệu", "Dự báo thực (chỉ đọc)")
@@ -43,7 +43,7 @@ def freeze_binding(value):
 def ask_shared(question, data_dir, job_dir, *, run=True, mode="baseline", preview=None, freeze_ref=None, dialogue=None, confirmation_id=None):
     # Lazy import keeps Foundation and UI contract tests usable without optional GUI.
     from .probability_question_v2 import ask
-    if mode not in ("baseline", "research", "paired"):
+    if mode not in ("baseline", "research", "paired", "paired_research"):
         raise ValueError("unsupported question mode")
     if dialogue is not None:
         from .probability_question_v2 import validate_dialogue
@@ -61,15 +61,162 @@ def ask_shared(question, data_dir, job_dir, *, run=True, mode="baseline", previe
         if freeze_ref is not None:
             raise ValueError("research freeze reference only in research mode")
         return ask(question, data_dir, job_dir, run=run)
-    if mode == "paired":
+    if mode in ("paired","paired_research"):
         if freeze_ref is not None:
             raise ValueError("research transfer freeze reference is not valid in paired mode")
         from .probability_question_research import ask_paired
-        result=ask_paired(question,data_dir,job_dir,run=run)
+        result=ask_paired(question,data_dir,job_dir,run=run,**({"research_selection":True} if mode=="paired_research" else {}))
         validate_paired_display(result)
         return result
     from .probability_question_research import ask_research
     return ask_research(question, data_dir, job_dir, run=run, freeze_ref=freeze_binding(freeze_ref))
+
+def _finite_probability(value):
+    if value is not None and (type(value) not in (int,float) or not math.isfinite(value) or not 0<=value<=1):
+        raise ValueError("invalid paired probability")
+
+
+def _aware_time(value):
+    if not isinstance(value,str):raise ValueError("missing bound time")
+    t=datetime.fromisoformat(value.replace("Z","+00:00"))
+    if t.tzinfo is None:raise ValueError("unqualified historical cutoff")
+    return t
+
+
+def _validate_research_display(pair,result):
+    """Validate receipt-bound presentation structure, not external authenticity."""
+    from .core import fingerprint
+    from .paired_probability_v1 import RESEARCH_MODELS,RESEARCH_MDE
+    from .paired_memory_v1 import SCHEMA as MEMORY_SCHEMA, MODELS as MEMORY_MODELS
+
+    event=result.get("event") or {}
+    sampled_daily=(event.get("aggregation")=="daily" and type(event.get("horizon")) is int and event.get("horizon")==1
+                   and event.get("timezone")=="UTC" and event.get("place") in ("BER","DE_BILT","HCMC"))
+    def bounded_score(p):
+        _finite_probability(p)
+        if p is None:raise ValueError("missing numeric research comparator")
+    def require_daily():
+        if not sampled_daily or pair.get("status")!="PAIRED" or pair.get("p_baseline") is None or not pair.get("receipt_id") or pair.get("query_label_used") is not False:
+            raise ValueError("research selection/Memory requires complete sampled daily UTC pair")
+
+    selection=pair.get("research_selection")
+    if selection is not None:
+        require_daily()
+        if (not isinstance(selection,dict) or selection.get("version")!="APE.QuestionResearchSelection.v1"
+                or selection.get("selection_sha256")!=fingerprint({k:v for k,v in selection.items() if k!="selection_sha256"})):
+            raise ValueError("unbound research selection projection")
+        models=selection.get("model_probabilities")
+        expected_models=set(RESEARCH_MODELS)|{"recent8_calibrated"}
+        if not isinstance(models,dict) or set(models)!=expected_models:
+            raise ValueError("invalid selected model roster")
+        for p in models.values():bounded_score(p)
+        bounded_score(selection.get("selected_p"))
+        if (selection.get("event_id")!=pair.get("event_sha256") or selection.get("source_sha256")!=pair.get("source_sha256")
+                or selection.get("source_snapshot_sha256")!=pair.get("source_snapshot_sha256") or selection.get("horizon")!=event.get("horizon")
+                or selection.get("receipt_id")!=pair.get("receipt_id") or selection.get("checkpoint_sha256")!=pair.get("checkpoint_sha256")
+                or selection.get("availability_proxy_days")!=pair.get("data_availability_proxy_days")):
+            raise ValueError("research selection differs from native event/source/horizon/receipt")
+        if _aware_time(selection.get("as_of"))!=_aware_time(pair["cutoff"]):raise ValueError("research cutoff differs")
+        if _aware_time(selection.get("available_at"))>_aware_time(pair["cutoff"]):raise ValueError("research selection uses future availability")
+        for name,key in (("empirical","p_baseline"),("recent8_raw","candidate_raw_p"),("recent8_calibrated","p_candidate")):
+            if models[name]!=pair.get(key):raise ValueError("selection comparator differs from paired probability")
+        if not math.isclose(models["shrink_recent8"],.25*models["recent8_raw"]+.75*models["empirical"],rel_tol=0,abs_tol=1e-12):
+            raise ValueError("shrink comparator differs from declared formula")
+        n=selection.get("query_season_n");fallback=selection.get("query_season_fallback")
+        if (type(n) is not int or n<0 or type(fallback) is not bool or fallback!=(n<6)
+                or (fallback and models["seasonal_doy_45"]!=models["empirical"])):
+            raise ValueError("seasonal fallback differs from declared rule")
+        scores=selection.get("selection_brier")
+        if (not isinstance(scores,dict) or set(scores)!=set(RESEARCH_MODELS)
+                or type(selection.get("minimum_development_gain")) not in (int,float)
+                or selection["minimum_development_gain"]!=RESEARCH_MDE):
+            raise ValueError("selection scores or MDE differ from declared rule")
+        for value in scores.values():bounded_score(value)
+        preferred=min(RESEARCH_MODELS,key=lambda m:scores[m])
+        chosen=preferred if scores["empirical"]-scores[preferred]>=RESEARCH_MDE else "empirical"
+        if (chosen!=selection.get("selected_model_id") or models[chosen]!=selection["selected_p"]
+                or selection.get("reason")!=("DEV_MDE_MET" if chosen!="empirical" else "DEV_BASELINE_RETAINED")):
+            raise ValueError("selected probability/reason differs from development rule")
+        if (type(selection.get("selection_n")) is not int or selection["selection_n"]!=(pair.get("calibration") or {}).get("n")):
+            raise ValueError("selection count differs from native calibration block")
+        valid=selection.get("validation") or {};native=pair.get("validation") or {}
+        per=valid.get("per_model")
+        if (valid.get("is_held_not_selection") is not True or valid.get("n")!=native.get("n")
+                or valid.get("positive")!=native.get("positive_count")
+                or not isinstance(per,dict) or set(per)!=expected_models):
+            raise ValueError("held comparison structure differs from native paired block")
+        for entry in per.values():
+            if not isinstance(entry,dict):raise ValueError("invalid held model comparison")
+            bounded_score(entry.get("brier"))
+        for m,k in (("empirical","baseline_brier"),("recent8_raw","candidate_raw_brier"),("recent8_calibrated","candidate_brier")):
+            bounded_score(native.get(k))
+            if not math.isclose(per[m]["brier"],native[k],rel_tol=0,abs_tol=1e-12):
+                raise ValueError("held comparator differs from paired validation")
+
+    memory=pair.get("memory") or {}
+    routes=[memory.get(k) for k in ("off_route","on_route")]
+    if any(r is not None for r in routes):
+        require_daily()
+        if not all(isinstance(r,dict) for r in routes):raise ValueError("incomplete Memory comparison")
+        family=fingerprint({k:v for k,v in event.items() if k!="origin"})
+        comparator={"empirical":pair["p_baseline"],"recent8_raw":pair.get("candidate_raw_p")}
+        for route,mode in zip(routes,("NONE","SELECTIVE")):
+            if (route.get("route_sha256")!=fingerprint({k:v for k,v in route.items() if k!="route_sha256"})
+                    or route.get("schema")!=MEMORY_SCHEMA or route.get("mode")!=mode
+                    or route.get("family")!=family or route.get("frequency")!="SAMPLED_DAILY_EVENT"
+                    or "fixed_at" not in route or route["fixed_at"] is not None
+                    or route.get("query_label_used") is not False or route.get("automatic_dispatch") is not False
+                    or route.get("evidence_scope")!="retrospective_reconstructed_OOS_not_native_issued_receipt"):
+                raise ValueError("Memory route digest/schema/mode/frequency/safety differs")
+            if (route.get("event_id")!=pair.get("event_sha256") or route.get("source_sha256")!=pair.get("source_sha256")
+                    or route.get("snapshot_sha256")!=pair.get("source_snapshot_sha256")
+                    or route.get("as_of")!=event.get("origin")):
+                raise ValueError("Memory route differs from native event/source/snapshot/cutoff")
+            route_cutoff=datetime.fromisoformat(route["as_of"]).replace(tzinfo=timezone.utc)
+            if route_cutoff!=_aware_time(pair["cutoff"]):raise ValueError("Memory route cutoff differs")
+            for key in ("p_before","p_after"):_finite_probability(route.get(key))
+            for key in ("called","p_changed","decision_changed"):
+                if type(route.get(key)) is not bool:raise ValueError("Memory decision flag invalid")
+            if (route.get("p_before") is None)!=(route.get("p_after") is None):
+                raise ValueError("incomplete numeric Memory route")
+            if route.get("p_before") is None:
+                if (route.get("router_model") is not None or route.get("used_model") is not None
+                        or route["called"] or route["p_changed"] or route["decision_changed"]):
+                    raise ValueError("unavailable Memory route claims change")
+            else:
+                for key,model in (("p_before",route.get("router_model")),("p_after",route.get("used_model"))):
+                    if (model not in MEMORY_MODELS or comparator[model] is None or
+                            not math.isclose(route[key],comparator[model],rel_tol=0,abs_tol=1e-12)):
+                        raise ValueError("Memory probability differs from receipt-bound comparator")
+                if (route["p_changed"]!=(route["p_before"]!=route["p_after"])
+                        or route["decision_changed"]!=(route.get("router_model")!=route.get("used_model"))):
+                    raise ValueError("Memory change flag differs")
+            reason=route.get("reason")
+            if route.get("p_before") is None:
+                expected_reason={"INSUFFICIENT_HISTORY"}
+            elif mode=="NONE":expected_reason={"MODE_DISABLED"}
+            elif not route["called"]:expected_reason={"INSUFFICIENT_MATURE_EXPERIENCE"}
+            elif route["decision_changed"]:expected_reason={"MEMORY_CHANGED_ROUTING"}
+            else:expected_reason={"NO_ELIGIBLE_EXPERIENCE","ADVISORY_NO_MEMORY_RANK_UNCHANGED",
+                                  "ROUTER_ALREADY_SELECTED","MEMORY_PROPOSAL_NOT_BETTER"}
+            if reason not in expected_reason:raise ValueError("Memory route reason/state differs")
+            if (mode=="NONE" or not route["called"]) and (route["p_changed"] or route["decision_changed"]):
+                raise ValueError("disabled/unavailable Memory changed decision")
+            if mode=="NONE" and route["called"]:raise ValueError("OFF route called Memory")
+        off,on=routes
+        if (memory.get("p_before")!=on.get("p_before") or memory.get("p_after")!=on.get("p_after")
+                or memory.get("decision_changed")!=on.get("decision_changed") or memory.get("reason")!=on.get("reason")):
+            raise ValueError("Memory summary differs from ON route")
+        if (memory.get("status") not in ("CALLED","NOT_CALLED") or (memory["status"]=="CALLED")!=on["called"]):
+            raise ValueError("Memory call status differs")
+        if (off.get("p_after")!=on.get("p_before") or off.get("used_model")!=on.get("router_model")
+                or off.get("router_model")!=on.get("router_model") or not off.get("history_sha256")
+                or off.get("history_sha256")!=on.get("history_sha256")):
+            raise ValueError("Memory OFF/ON comparison base differs")
+    elif (memory.get("status")=="CALLED" or memory.get("decision_changed") is not None
+          or any(memory.get(k) is not None for k in ("p_before","p_after"))):
+        raise ValueError("Memory number or call lacks exact route witness")
+
 
 def validate_paired_display(result):
     """Validate only presentation binding; the shared evaluator owns calculation."""
@@ -79,9 +226,8 @@ def validate_paired_display(result):
     pair=result["paired_probability"]
     for key in ("p_baseline","p_candidate"):
         if key not in pair:raise ValueError("incomplete paired probability output")
-        value=pair[key]
-        if value is not None and (type(value) not in (int,float) or not math.isfinite(value) or not 0<=value<=1):
-            raise ValueError("invalid paired probability")
+    for key in ("p_baseline","p_candidate","candidate_raw_p"):
+        _finite_probability(pair.get(key))
     if pair.get("pair_sha256")!=fingerprint({k:v for k,v in pair.items() if k!="pair_sha256"}):
         raise ValueError("paired projection fingerprint differs")
     if pair["p_baseline"]!=result.get("probability"):
@@ -94,7 +240,7 @@ def validate_paired_display(result):
             raise ValueError("candidate-abstain disagrees with baseline status")
     elif pair.get("status")!="UNAVAILABLE" or result.get("status") in ("BASELINE","PAIRED"):
         raise ValueError("null pair disagrees with unavailable status")
-    if pair["p_baseline"] is not None or pair["p_candidate"] is not None:
+    if pair["p_baseline"] is not None or pair["p_candidate"] is not None or pair.get("candidate_raw_p") is not None:
         event=result.get("event")
         job=result.get("job") or {}
         cp=job.get("checkpoint") or {}
@@ -111,9 +257,11 @@ def validate_paired_display(result):
             as_of=datetime.fromisoformat(result["as_of"].replace("Z","+00:00"))
             if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}",event["origin"]):
                 raise ValueError("historical origin is not a canonical date")
-            origin=datetime.fromisoformat(event["origin"]).replace(tzinfo=timezone.utc)
-            if (event.get("timezone")!="UTC" or cutoff.utcoffset()!=timezone.utc.utcoffset(None)
-                    or as_of.utcoffset()!=timezone.utc.utcoffset(None) or cutoff!=as_of or as_of!=origin):
+            is_grid=event.get("place")=="HCMC_ERA5_GRID" and event.get("timezone") in ("ICT","Asia/Ho_Chi_Minh")
+            tz=timezone(timedelta(hours=7)) if is_grid else timezone.utc
+            origin=datetime.fromisoformat(event["origin"]).replace(tzinfo=tz)
+            allowed_offsets={timedelta(0),timedelta(hours=7)} if is_grid else {timedelta(0)}
+            if (not is_grid and event.get("timezone")!="UTC") or cutoff.utcoffset() not in allowed_offsets or as_of.utcoffset() not in allowed_offsets or cutoff!=as_of or as_of!=origin:
                 raise ValueError("paired cutoff disagrees with event or baseline")
         except (AttributeError,KeyError,TypeError,ValueError) as exc:
             raise ValueError("numeric pair has invalid historical cutoff binding") from exc
@@ -122,6 +270,7 @@ def validate_paired_display(result):
             raise ValueError("candidate is not bound to normalized historical source")
     if pair["p_candidate"] is None and not pair.get("reason"):
         raise ValueError("null candidate requires explicit reason")
+    _validate_research_display(pair,result)
     return pair
 
 
@@ -132,17 +281,25 @@ def answer_text(result):
         return str(result.get("answer_vi","Khong co cau tra loi."))
     pair=validate_paired_display(result)
     event=result.get("event") or {}
-    val=lambda key:"null" if pair[key] is None else f"{pair[key]:.4%}"
-    context=(f"{event.get('place','-')} | {event.get('origin','-')} UTC | horizon {event.get('horizon','-')} day(s)"
+    val=lambda x:"null" if x is None else f"{x:.4%}"
+    context=(f"{event.get('place','-')} | {event.get('origin','-')} {event.get('timezone','-')} | horizon {event.get('horizon','-')} day(s)"
              f" | {event.get('variable','-')} {event.get('comparison','-')} {event.get('threshold','-')} {event.get('unit','-')}")
-    source=result.get("source") or {}
-    return ("HOI CUU / HISTORICAL ONLY; no current forecast\n"+context+
-            f"\np_baseline: {val('p_baseline')}   |   p_candidate: {val('p_candidate')}"+
-            f"\nSource: {source.get('name','unavailable')} | Model: {pair.get('model','unavailable')}"+
-            f"\nReceipt: {pair.get('receipt_id') or 'unavailable'}"+
-            (f"\nReason: {pair['reason']}" if pair.get("reason") else "")+
-            f"\nMemory: {(pair.get('memory') or {}).get('status','UNAVAILABLE')}"+
-            "\nCalibration/uncertainty/Memory decision details: exact evaluator JSON below; not independent scientific validation.")
+    source=result.get("source") or {};sel=pair.get("research_selection") or {}
+    memory=pair.get("memory") or {};status=memory.get("status","UNAVAILABLE")
+    called="called" if status=="CALLED" else "not called" if status=="NOT_CALLED" else status
+    changed="changed" if memory.get("decision_changed") is True else "unchanged" if memory.get("decision_changed") is False else "not measured"
+    v=pair.get("validation") or {};bb=v.get("baseline_brier");cb=v.get("candidate_brier")
+    warning=(" | CANDIDATE WORSE (historical Brier)" if type(bb) in (int,float) and type(cb) in (int,float) and cb>bb else "")
+    out=("HOI CUU / HISTORICAL ONLY; no current forecast\n"+context+
+         f"\np_baseline: {val(pair['p_baseline'])} | raw recent8: {val(pair.get('candidate_raw_p'))} | p_candidate: {val(pair['p_candidate'])} (calibrated)")
+    if sel:out+=f"\nResearch selection: {sel.get('selected_model_id','unavailable')} = {val(sel.get('selected_p'))} | {sel.get('reason','unavailable')}"
+    out+=f"\nMemory {called}, {changed}: p before {val(memory.get('p_before'))}, after {val(memory.get('p_after'))}"
+    if memory.get("reason"):out+=f" | {memory['reason']}"
+    if type(bb) in (int,float) and type(cb) in (int,float):out+=f"\nBrier OOS n={v.get('n','?')}: baseline {bb:.4f}, calibrated {cb:.4f}{warning}"
+    out+=f"\nSource: {source.get('name','unavailable')} | proxy lag: {source.get('availability_proxy_days','?')} days"
+    out+=f"\nReceipt: {pair.get('receipt_id') or 'unavailable'}"
+    if pair.get("reason"):out+=f"\nReason: {pair['reason']}"
+    return out+"\nExperimental; baseline remains default. Full calibration/selection/Memory evidence in JSON; not scientific validation."
 
 
 def result_text(result):
@@ -248,7 +405,7 @@ def verified_snapshot(path):
                           "code_scope":"historical; paired, not a claim of superiority",
                           "scope":next((src["scope"] for src in out["sources"] if src["receipt_id"]==receipt["receipt_id"]),None),
                           "groups":result["comparison_groups"]})
-            out["paired_query_note"]="Supervisor verifies native historical receipt; paired probability is derived by shared evaluator readback, not stored as a separate native receipt."
+            out["paired_query_note"]="Supervisor verifies native historical receipt; paired and optional model selection/Memory projections are derived by shared evaluator readback, not stored as separate native receipts."
             out["research_stages"]=[]
             if version!=tech.VERSION:
                 for kind in sup.JOBS:
@@ -422,7 +579,7 @@ def main(argv=None):
     p.add_argument("--job-dir",required=True)
     p.add_argument("--research-summary")
     p.add_argument("--historical-ledger",action="append",default=[],help="Explicit public historical Supervisor V2 ledger; never a prospective ledger.")
-    p.add_argument("--mode",choices=("baseline","research","paired"),default="baseline")
+    p.add_argument("--mode",choices=("baseline","research","paired","paired_research"),default="baseline")
     p.add_argument("--freeze-ref",help="JSON freeze binding {url,job_id,checkpoint_sha256,hypothesis_sha256}; no automatic attach.")
     p.add_argument("--reply",action="append",default=[],help="Explicit short dialogue replies in order; requires --question.")
     p.add_argument("--question",help="CLI-only exact question; shared evaluator, no GUI.")
@@ -448,7 +605,7 @@ def main(argv=None):
             preview=preview_question(a.question.strip())
         if preview["status"]!="PARSED" or (dialogue is not None and dialogue["status"]!="READY_TO_CONFIRM"):
             result=dialogue if dialogue is not None else preview
-            if a.mode=="paired":
+            if a.mode in ("paired","paired_research"):
                 from .core import fingerprint
                 pair={"status":"UNAVAILABLE","p_baseline":None,"p_candidate":None,"reason":result.get("reason") or result["status"]}
                 result={**result,"paired_probability":{**pair,"pair_sha256":fingerprint(pair)}}
@@ -505,14 +662,14 @@ def main(argv=None):
     settings=ttk.Frame(pages[0]);settings.pack(fill="x",padx=14)
     ttk.Label(settings,text="Historical mode").pack(side="left")
     mode=tk.StringVar(value=a.mode)
-    ttk.Combobox(settings,values=("baseline","research","paired"),state="readonly",textvariable=mode,width=12).pack(side="left",padx=6)
+    ttk.Combobox(settings,values=("baseline","research","paired","paired_research"),state="readonly",textvariable=mode,width=12).pack(side="left",padx=6)
     ttk.Label(settings,text="Research freeze JSON (optional)").pack(side="left")
     freeze=tk.StringVar(value=a.freeze_ref or "")
     ttk.Entry(settings,textvariable=freeze).pack(side="left",fill="x",expand=True)
     status=tk.StringVar(value="Sẵn sàng · chưa tạo job")
     controls=ttk.Frame(pages[0]);controls.pack(fill="x",padx=14,pady=5)
     ttk.Label(controls,textvariable=status,wraplength=760).pack(side="left",fill="x",expand=True)
-    answer=viewer(pages[0],5);receipt=viewer(pages[0],12)
+    answer=viewer(pages[0],8);receipt=viewer(pages[0],12)
     controller=ConsoleController(a.data_dir,a.job_dir)
     last_result=None
     pending_preview=None
@@ -639,7 +796,7 @@ def main(argv=None):
             else:
                 if out_path is not None:
                     result=pending_preview
-                    if a.mode=="paired":
+                    if a.mode in ("paired","paired_research"):
                         from .core import fingerprint
                         pair={"status":"UNAVAILABLE","p_baseline":None,"p_candidate":None,"reason":result["reason"] or result["status"]}
                         result={**result,"paired_probability":{**pair,"pair_sha256":fingerprint(pair)}}

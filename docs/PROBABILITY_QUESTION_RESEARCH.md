@@ -45,3 +45,30 @@ calibrated, 28 adverse, paired interval wholly adverse. Retain baseline.
 Latest-vintage archive, 14-day proxy lag, no independent PIT or scientific
 promotion. Read-only repeated projection identical and ledger bytes
 unchanged. Missing source returned both probabilities null, no ledger.
+
+## P420 optional selection and bounded ICT weekly grid query
+
+ask_paired(..., research_selection=True) keeps the native historical baseline
+job unchanged; its verified report yields A's explicit selection projection and B's
+same-event Memory OFF/SELECTIVE routes from the latest native TRAIN. Off/on are
+separate from the legacy calibrated recent8 and from A's selected model, use the
+same event/source/snapshot and pre-query history, and do not constitute a live
+forecast or a causal Memory improvement. Legacy paired calls are unchanged.
+
+The explicit HCMC ERA5 grid question is not a station or city-wide claim. It
+requires the existing retained Reality-31 development pre1.json (exact official
+source receipt #8159134638) and local pack materialization via
+ape.historical_ict_rain.materialize(raw_path, root). The original covers
+2014–2018, with exact raw pin and independent re-derivation of daily normalized
+rows on read. Each daily total uses preceding-hour accumulations with end times
+18:00 UTC previous date through 17:00 UTC local date; 24 known observations or
+UNKNOWN (no missing=0). Source archive excludes the allowed query window. Only a
+mature 120-day proxy and explicit Sunday origin, no more than 28 days beyond the
+pack's mature-period end, are supported by this bounded pack; do not infer
+publication vintage or transfer skill. The event is >=3 days with >=1mm in the
+following Monday–Sunday local week. Native Supervisor clock is UTC with a
+17:00Z boundary; local query date Sunday maps to preceding Saturday 17:00Z,
+target Monday 00:00 ICT to next Monday exclusive. Query label and availability
+are always null. Existing UTC daily candidate and Memory models are not
+reinterpreted for ICT weekly frequency; baseline may be returned with explicit
+candidate abstention. No new provider, scheduler, scorer or default promotion.

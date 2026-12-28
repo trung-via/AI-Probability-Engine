@@ -450,3 +450,61 @@ class TestP390Dialogue(unittest.TestCase):
   self.assertEqual(n["status"],"NOT_READY");self.assertIsNone(n["confirmation_id"])
   n=v.dialogue_turn(v.begin_dialogue(q),"doi nguong thanh 12 C")
   self.assertEqual(n["status"],"NOT_READY");self.assertIsNone(n["confirmation_id"])
+
+class TestP420DialogueAndGrid(unittest.TestCase):
+ def sample(self):
+  return "Xac suat nhiet do trung binh Bern UTC ngay mai vuot 10 C tai 2023-12-01?"
+ def test_natural_corrections_and_actual_provenance(self):
+  p=v.begin_dialogue(self.sample());first=p["confirmation_id"]
+  p=v.dialogue_turn(p,"Vui long sua nguong sang 12 C nhe.")
+  self.assertEqual(p["status"],"READY_TO_CONFIRM")
+  self.assertEqual(p["preview"]["event"]["threshold"],12)
+  self.assertEqual(p["field_provenance"]["threshold"]["turn"],1)
+  self.assertEqual(p["field_provenance"]["comparison"]["turn"],0)
+  p=v.dialogue_turn(p,"Doi sang De Bilt nhe")
+  self.assertEqual(p["preview"]["event"]["place"],"DE_BILT")
+  self.assertEqual(p["field_provenance"]["place"]["turn"],2)
+  p=v.dialogue_turn(p,"Ngay goc chuyen sang 2023-12-07.")
+  self.assertEqual(p["preview"]["event"]["origin"],"2023-12-07")
+  self.assertNotEqual(first,p["confirmation_id"])
+  with tempfile.TemporaryDirectory() as t:
+   jobs=Path(t)/"jobs"
+   with self.assertRaises(ValueError):v.confirm_dialogue(p,first,t,jobs)
+   self.assertFalse(jobs.exists())
+ def test_cancel_priority_and_affirmation_not_confirm(self):
+  q=self.sample();a=v.begin_dialogue(q)
+  for reply in ("Vui long huy cau hoi nay nhe.","Huy bo, "+q,"Thoi bo qua.","Dừng lại!"):
+   s=v.dialogue_turn(a,reply);self.assertEqual(s["status"],"CANCELLED",s);self.assertIsNone(s["confirmation_id"])
+   s=v.dialogue_turn(s,"Sua nguong sang 11 C");self.assertEqual(s["status"],"CANCELLED")
+  for reply in ("Đúng","dung","OK"):
+   s=v.dialogue_turn(a,reply);self.assertEqual(s["status"],"NOT_READY");self.assertIsNone(s["confirmation_id"])
+ def test_missing_fields_natural_reply(self):
+  p=v.begin_dialogue("Xac suat nhiet do trung binh ngay mai vuot 10 C?")
+  for reply in ("Tai Bern nhe","Moc la 2023-12-01","Theo UTC nhe"):
+   p=v.dialogue_turn(p,reply)
+  self.assertEqual(p["status"],"READY_TO_CONFIRM")
+  self.assertEqual([p["field_provenance"][k]["turn"] for k in ("place","origin","timezone")],[1,2,3])
+ def test_clear_new_intent_after_cancel(self):
+  p=v.dialogue_turn(v.begin_dialogue(self.sample()),"Huy cau hoi nay.")
+  q="Vui long tinh xac suat luong mua De Bilt UTC ngay mai vuot 3 mm tai 2023-12-01 nhe."
+  p=v.dialogue_turn(p,q);self.assertEqual(p["status"],"READY_TO_CONFIRM")
+  self.assertEqual(p["preview"]["event"]["variable"],"precipitation")
+  self.assertEqual(p["field_provenance"]["variable"]["turn"],2)
+ def test_explicit_grid_week_preview(self):
+  q="Xác suất ô lưới ERA5 10.75,106.75 TP.HCM ICT có ít nhất 3 ngày lượng mưa từ 1 mm trở lên trong 7 ngày tiếp theo từ thứ Hai đến Chủ Nhật, ngày gốc 2019-05-05?"
+  p=v.preview_question(q);self.assertEqual(p["status"],"PARSED",p)
+  self.assertEqual(p["event"],{"place":"HCMC_ERA5_GRID","variable":"precipitation","unit":"mm","timezone":"ICT","origin":"2019-05-05","horizon":7,"aggregation":"count","comparison":">=","threshold":1.0,"upper":None,"count":3,"count_comparison":">=","condition":None})
+  self.assertEqual(p["target_window"],{"first_inclusive":"2019-05-06","last_inclusive":"2019-05-12","end_exclusive":"2019-05-13T00:00:00+07:00","timezone":"ICT"})
+  self.assertTrue(v.executable_certificate(v.norm(q),p["event"]))
+  self.assertIsNone(p["probability"]);self.assertIsNone(p["job"])
+  for bad in (q.replace("10.75","10.50"),q.replace("ICT","UTC"),q.replace("ô lưới","trạm"),q.replace("3 ngày","4 ngày"),q.replace("2019-05-05","2026-12-27"),q.replace("2019-05-05","2019-05-06"),q+" nếu gió mạnh"):
+   self.assertNotEqual(v.preview_question(bad)["status"],"PARSED",bad)
+  n=v.dialogue_turn(v.begin_dialogue(q),"Doi sang Bern")
+  self.assertEqual(n["status"],"NOT_READY");self.assertIsNone(n["confirmation_id"])
+ def test_horizon_correction_preserve_count_and_ambiguous_block(self):
+  q="Xac suat luong mua De Bilt UTC co it nhat 2 ngay vuot 3 mm trong 7 ngay tai 2023-12-01?"
+  p=v.dialogue_turn(v.begin_dialogue(q),"Doi thoi han sang 9 ngay")
+  self.assertEqual(p["status"],"READY_TO_CONFIRM")
+  self.assertEqual((p["preview"]["event"]["horizon"],p["preview"]["event"]["count"]),(9,2))
+  p=v.dialogue_turn(p,"Doi nguong sang 2 mm va gio manh")
+  self.assertEqual(p["status"],"NOT_READY");self.assertIsNone(p["confirmation_id"])

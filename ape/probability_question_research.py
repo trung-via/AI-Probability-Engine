@@ -167,7 +167,7 @@ def ask_research(question,data_dir,job_dir,*,run=True,freeze_ref=None):
     out.update(status=cp["status"],reason=None if cp["status"]=="COMPLETE" else cp["status"],research=research,
                answer_vi="Nghiên cứu hồi cứu riêng; không thay xác suất baseline. "+cp["status"])
     return out
-def ask_paired(question,data_dir,job_dir,*,run=True):
+def ask_paired(question,data_dir,job_dir,*,run=True,research_selection=False):
     """Opt-in same-location paired historical probabilities.
 
     The existing baseline ask executes exactly one native technical job. The
@@ -213,7 +213,15 @@ def ask_paired(question,data_dir,job_dir,*,run=True):
         receipt=next(iter(receipts.values()))
         if receipt["receipt_id"]!=out["job"]["receipt_id"]:
             raise PairUnavailable("PAIR_RECEIPT_MISMATCH")
-        pair=derive(out["event"],out,receipt["result"],receipt["receipt_id"])
+        if out["event"]["place"]=="HCMC_ERA5_GRID":
+            # The old UTC daily projection must not reinterpret ICT weekly
+            # issuance dates or import a sampled-daily seasonal model.
+            return unavailable(out,"WEEKLY_ICT_CANDIDATE_UNSUPPORTED")
+        if research_selection:
+            pair=derive(out["event"],out,receipt["result"],receipt["receipt_id"],research_selection=True)
+            pair=_attach_memory_route(pair,out,receipt["result"])
+        else:
+            pair=derive(out["event"],out,receipt["result"],receipt["receipt_id"])
     except PairUnavailable as exc:
         return unavailable(out,str(exc))
     except (OSError,ValueError,TypeError,KeyError,ArithmeticError,sqlite3.Error,RuntimeError):
@@ -224,3 +232,35 @@ def ask_paired(question,data_dir,job_dir,*,run=True):
                          "day la nghien cuu lich su, khong thay mo hinh mac dinh."
                          %(100*pair["p_baseline"],100*pair["p_candidate"]))
     return out
+
+def _attach_memory_route(pair,out,report):
+    """Read-only same-event Memory on/off; independent of selected A model.
+    Uses only the already-verified native TRAIN, never a query label or transfer result.
+    """
+    from .paired_memory_v1 import route
+    from datetime import datetime
+    def day(value):
+        parsed=datetime.fromisoformat(value.replace("Z","+00:00"))
+        if parsed.utcoffset()!=timedelta(0) or (parsed.hour,parsed.minute,parsed.second,parsed.microsecond)!=(0,0,0,0):
+            raise ValueError("sampled UTC daily Memory only")
+        return parsed.date().isoformat()
+    e=out["event"];history=[]
+    for row in report["issuances"][-1]["source"]["train"]:
+        history.append({"origin":day(row["target"]["origin"]),"available_at":day(row["available_at"]),"label":row["label"]})
+    history.sort(key=lambda r:r["origin"])
+    args=dict(event_id=fingerprint(e),family=fingerprint({k:v for k,v in e.items() if k!="origin"}),
+              source_sha256=pair["source_sha256"],snapshot_sha256=pair["source_snapshot_sha256"],frequency="SAMPLED_DAILY_EVENT")
+    try:
+        off=route(history,e["origin"],mode="NONE",**args)
+        on=route(history,e["origin"],mode="SELECTIVE",**args)
+        if off["p_after"]!=on["p_before"] or off["used_model"]!=on["router_model"]:
+            raise ValueError("different pre-Memory router baseline")
+        memory={"status":"CALLED" if on["called"] else "NOT_CALLED","reason":on["reason"],
+                "decision_changed":on["decision_changed"],"p_before":on["p_before"],"p_after":on["p_after"],
+                "off_route":off,"on_route":on}
+    except (ValueError,TypeError,KeyError,ArithmeticError) as exc:
+        # Safe no-Memory path retains verified numerical A model evidence.
+        memory={"status":"NOT_CALLED","reason":"MEMORY_ROUTE_UNAVAILABLE:"+type(exc).__name__,
+                "decision_changed":None,"p_before":None,"p_after":None,"off_route":None,"on_route":None}
+    body={**{k:v for k,v in pair.items() if k!="pair_sha256"},"memory":memory}
+    return {**body,"pair_sha256":fingerprint(body)}

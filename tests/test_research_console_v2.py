@@ -216,6 +216,92 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn("p_candidate: null",answer_text(absent))
         self.assertIn("MISSING_SOURCE",answer_text(absent))
         with self.assertRaises(ValueError):validate_paired_display(dict(absent,paired_probability={"p_baseline":None,"p_candidate":None}))
+    def test_research_selection_memory_exact_binding_and_adverse_display(self):
+        from ape.research_console_v2 import validate_paired_display,answer_text
+        from ape.core import fingerprint
+        from copy import deepcopy
+        event={"place":"BER","origin":"2023-01-01","timezone":"UTC","aggregation":"daily","horizon":1}
+        cutoff="2023-01-01T00:00:00Z"; eid=fingerprint(event)
+        family=fingerprint({k:v for k,v in event.items() if k!="origin"})
+        seal=lambda obj,key:{**{k:v for k,v in obj.items() if k!=key},key:fingerprint({k:v for k,v in obj.items() if k!=key})}
+        models={"empirical":.4,"recent8_raw":.7,"recent8_calibrated":.6,"shrink_recent8":.475,"seasonal_doy_45":.3}
+        dev={"empirical":.2,"recent8_raw":.24,"shrink_recent8":.201,"seasonal_doy_45":.195}
+        held={"empirical": {"brier":.2},"recent8_raw":{"brier":.25},"recent8_calibrated":{"brier":.3},
+              "shrink_recent8":{"brier":.22},"seasonal_doy_45":{"brier":.21}}
+        selection=seal({"version":"APE.QuestionResearchSelection.v1","event_id":eid,"source_sha256":"s","source_snapshot_sha256":"snap",
+             "receipt_id":"r","checkpoint_sha256":"c","as_of":cutoff,"available_at":"2022-12-28T00:00:00Z","horizon":1,
+             "availability_proxy_days":14,"model_probabilities":models,"selected_model_id":"empirical","selected_p":.4,
+             "reason":"DEV_BASELINE_RETAINED","selection_n":24,"selection_brier":dev,"minimum_development_gain":.01,
+             "query_season_n":12,"query_season_fallback":False,
+             "validation":{"n":12,"positive":5,"per_model":held,"is_held_not_selection":True}},"selection_sha256")
+        route=seal({"schema":"APE.PairedMemory.v1","event_id":eid,"family":family,"source_sha256":"s","snapshot_sha256":"snap",
+                    "as_of":"2023-01-01","frequency":"SAMPLED_DAILY_EVENT","mode":"SELECTIVE","fixed_at":None,
+                    "query_label_used":False,"automatic_dispatch":False,"evidence_scope":"retrospective_reconstructed_OOS_not_native_issued_receipt",
+                    "called":True,"router_model":"empirical","used_model":"empirical","history_sha256":"hist",
+                    "p_before":.4,"p_after":.4,"p_changed":False,"decision_changed":False,"reason":"ADVISORY_NO_MEMORY_RANK_UNCHANGED"},"route_sha256")
+        off=seal(dict(route,called=False,mode="NONE",reason="MODE_DISABLED"),"route_sha256")
+        mem={"status":"CALLED","reason":route["reason"],"decision_changed":False,"p_before":.4,"p_after":.4,
+             "off_route":off,"on_route":route}
+        pair=seal({"status":"PAIRED","p_baseline":.4,"p_candidate":.6,"candidate_raw_p":.7,"reason":None,
+                   "event_sha256":eid,"receipt_id":"r","checkpoint_sha256":"c","source_sha256":"s",
+                   "source_snapshot_sha256":"snap","cutoff":cutoff,"data_availability_proxy_days":14,"query_label_used":False,"research_selection":selection,
+                   "memory":mem,"calibration":{"n":24},
+                   "validation":{"n":12,"positive_count":5,"baseline_brier":.2,"candidate_raw_brier":.25,"candidate_brier":.3}},"pair_sha256")
+        output={"status":"PAIRED","probability":.4,"event":event,"as_of":cutoff,"source":{"normalized":{"sha256":"s"}},
+                "job":{"receipt_id":"r","checkpoint":{"checkpoint_sha256":"c","status":"COMPLETE","receipts":{"j":"r"}}},"paired_probability":pair}
+        self.assertEqual(validate_paired_display(output),pair)
+        text=answer_text(output)
+        for label in ("40.0000%","60.0000%","70.0000%","CANDIDATE WORSE","Memory called, unchanged","DEV_BASELINE_RETAINED"):self.assertIn(label,text)
+        for bad in [dict(selection,available_at="2023-01-02T00:00:00Z"),dict(selection,selected_p=.9),dict(selection,event_id="wrong"),
+                    dict(selection,model_probabilities={"arbitrary_model":.99},selected_model_id="arbitrary_model",selected_p=.99),
+                    dict(selection,model_probabilities={k:v for k,v in models.items() if k!="empirical"}),
+                    dict(selection,model_probabilities=dict(models,shrink_recent8=.99)),
+                    dict(selection,selection_brier={"arbitrary_model":0}),
+                    dict(selection,selected_model_id="seasonal_doy_45",selected_p=.3,reason="DEV_MDE_MET"),
+                    dict(selection,minimum_development_gain=.001),dict(selection,reason="UNBOUND"),
+                    dict(selection,query_season_n=0,query_season_fallback=True)]:
+            forged=seal(dict(pair,research_selection=seal(bad,"selection_sha256")),"pair_sha256")
+            with self.assertRaises(ValueError):validate_paired_display(dict(output,paired_probability=forged))
+        for bad in [dict(route,snapshot_sha256="wrong"),dict(route,p_after=.8),dict(route,called=False),
+                    dict(route,mode="FIXED"),dict(route,family="other"),dict(route,frequency="MONTHLY"),
+                    dict(route,query_label_used=True),dict(route,automatic_dispatch=True),dict(route,fixed_at="2022-01-01"),
+                    dict(route,evidence_scope="NATIVE"),dict(route,reason="MEMORY_CHANGED_ROUTING"),dict(route,router_model="recent8_raw",p_before=.7,decision_changed=True)]:
+            forged=seal(dict(pair,memory=dict(mem,on_route=seal(bad,"route_sha256"))),"pair_sha256")
+            with self.assertRaises(ValueError):validate_paired_display(dict(output,paired_probability=forged))
+        for bad in [dict(off,mode="SHUFFLED"),dict(off,family="other"),dict(off,query_label_used=True),dict(off,automatic_dispatch=True),
+                    dict(off,used_model="recent8_raw",p_after=.7,p_changed=True,decision_changed=True)]:
+            forged=seal(dict(pair,memory=dict(mem,off_route=seal(bad,"route_sha256"))),"pair_sha256")
+            with self.assertRaises(ValueError):validate_paired_display(dict(output,paired_probability=forged))
+        with self.assertRaises(ValueError):validate_paired_display(dict(output,paired_probability=seal(dict(pair,query_label_used=True),"pair_sha256")))
+        # If development scores justify a different selected model, exact rule allows it.
+        select2=seal(dict(selection,selection_brier=dict(dev,seasonal_doy_45=.18),
+                          selected_model_id="seasonal_doy_45",selected_p=.3,reason="DEV_MDE_MET"),"selection_sha256")
+        self.assertEqual(validate_paired_display(dict(output,paired_probability=seal(dict(pair,research_selection=select2),"pair_sha256")))["research_selection"]["selected_p"],.3)
+        # Truthful unavailable Memory paths remain accepted.
+        null=seal(dict(route,called=False,reason="INSUFFICIENT_HISTORY",router_model=None,used_model=None,p_before=None,p_after=None),"route_sha256")
+        null_off=seal(dict(null,mode="NONE"),"route_sha256")
+        null_mem=dict(mem,status="NOT_CALLED",reason="INSUFFICIENT_HISTORY",p_before=None,p_after=None,off_route=null_off,on_route=null)
+        validate_paired_display(dict(output,paired_probability=seal(dict(pair,memory=null_mem),"pair_sha256")))
+        absent=seal(dict(pair,memory={"status":"NOT_CALLED","reason":"MEMORY_ROUTE_UNAVAILABLE:ValueError","decision_changed":None,
+                                     "p_before":None,"p_after":None,"off_route":None,"on_route":None}),"pair_sha256")
+        validate_paired_display(dict(output,paired_probability=absent))
+        # Reseal pair to match a different aggregation/time basis: no sampled-daily model may display.
+        for wrong in (dict(event,aggregation="count",horizon=7),dict(event,place="HCMC_ERA5_GRID",timezone="ICT",horizon=7)):
+            with self.assertRaises(ValueError):
+                from ape.research_console_v2 import _validate_research_display
+                _validate_research_display(pair,dict(output,event=wrong))
+
+    def test_grid_cutoff_is_actual_ict_origin_not_utc_midnight(self):
+        from ape.research_console_v2 import validate_paired_display
+        from ape.core import fingerprint
+        event={"place":"HCMC_ERA5_GRID","origin":"2019-05-19","timezone":"ICT","horizon":7}
+        pair={"status":"CANDIDATE_ABSTAIN","p_baseline":.6,"p_candidate":None,"reason":"DAILY_CANDIDATE_UNSUPPORTED",
+              "event_sha256":fingerprint(event),"receipt_id":"r","checkpoint_sha256":"c","source_sha256":"s","cutoff":"2019-05-18T17:00:00Z"}
+        seal=lambda x:{**{k:v for k,v in x.items() if k!="pair_sha256"},"pair_sha256":fingerprint({k:v for k,v in x.items() if k!="pair_sha256"})}
+        out={"status":"BASELINE","probability":.6,"event":event,"as_of":"2019-05-19T00:00:00+07:00",
+             "source":{"normalized":{"sha256":"s"}},"job":{"receipt_id":"r","checkpoint":{"checkpoint_sha256":"c","status":"COMPLETE","receipts":{"j":"r"}}},"paired_probability":seal(pair)}
+        validate_paired_display(out)
+        with self.assertRaises(ValueError):validate_paired_display(dict(out,paired_probability=seal(dict(pair,cutoff="2019-05-19T00:00:00Z"))))
     def test_mode_rejects_transfer_binding_in_paired(self):
         from ape.research_console_v2 import ask_shared
         with self.assertRaises(ValueError):ask_shared("q","a","b",mode="paired",freeze_ref={"url":"bad"})
