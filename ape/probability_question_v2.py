@@ -1,0 +1,405 @@
+"""APE V2 finite Vietnamese question grammar -> existing local technical Supervisor.
+No network, eval, scheduler, prospective predictions, or model promotion.
+"""
+from __future__ import annotations
+import argparse,csv,datetime as dt,hashlib,json,math,re,statistics,unicodedata
+from pathlib import Path
+from .core import fingerprint,code_fingerprint
+from .source_registry_v1 import seal_source
+from .research_supervisor_v1 import source_binding
+from . import research_supervisor_v2 as supervisor
+
+VERSION="APE.ProbabilityQuestion.v2"
+DAY=dt.timedelta(days=1)
+D=dt.date
+MAX_ORIGIN=D(2023,12,31)
+MIN_ORIGIN=D(2021,1,1)
+FIRST=D(2016,1,1)
+VARS={"solar":("buc xa mat troi","buc xa nang luong mat troi","nang luong mat troi","buc xa"),"temperature_mean":("nhiet do trung binh","nhiet do binh quan","nhiet do tb"),
+      "temperature_max":("nhiet do cao nhat","nhiet do toi da","nhiet do cuc dai"),
+      "temperature_min":("nhiet do thap nhat","nhiet do toi thieu","nhiet do cuc tieu"),
+      "precipitation":("luong mua","luong nuoc mua","tong mua","mua")}
+PLACES={"HCMC":("thanh pho ho chi minh","tp ho chi minh","tp. ho chi minh","ho chi minh","sai gon","hcmc","tphcm","tp hcm","tp.hcm","tp.hcmc","tp. hcm","tp. hcmc","thanh pho hcm","hcm","tp h.c.m"),
+        "BER":("bern","zollikofen","bern/zollikofen","ber"),
+        "DE_BILT":("de bilt","de-bilt","de_bilt","de bilt 260"),
+        "HANOI":("ha noi","hanoi"),"DA_NANG":("da nang","danang"),"TOKYO":("tokyo",),"LONDON":("london",),
+        "PARIS":("paris",),"NEW_YORK":("new york",)}
+SOURCES={"BER":("MeteoSwiss","SwissMetNet Bern / Zollikofen (BER)","https://data.geo.admin.ch/ch.meteoschweiz.ogd-smn/ber/ogd-smn_ber_d_historical.csv","MeteoSwiss Open Data, attribution required",30),
+         "DE_BILT":("KNMI","KNMI station 260 De Bilt","https://daggegevens.knmi.nl/klimatologie/daggegevens","KNMI Open Data attribution",14),
+         "HCMC":("NASA POWER","NASA POWER SYN1DEG HCMC grid","https://power.larc.nasa.gov/api/temporal/daily/point","NASA POWER public data; attribution",8)}
+NUM=r"[-+]?\d+(?:[.,]\d+)?"
+DATE=r"(?:\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4}|\d{1,2}-\d{1,2}-\d{4}|\d{1,2}\s+thang\s+\d{1,2}\s+nam\s+\d{4})"
+UNITS=r"(?:kwh\s*/\s*m(?:2|²)(?:\s*/\s*(?:ngay|day))?|(?:do\s*)?°?\s*[cf]\b|mm\b|cm\b|diem\s*phan\s*tram|%|phan\s*tram)"
+OPS=(("khong vuot qua|khong vuot|khong qua|khong lon hon|khong cao hon|khong nhieu hon|bang hoac nho hon|bang hoac thap hon|nho hon hoac bang|be hon hoac bang|thap hon hoac bang|nhieu nhat|toi da|<=", "<="),
+     ("khong duoi|khong nho hon|khong thap hon|khong it hon|bang hoac lon hon|bang hoac cao hon|lon hon hoac bang|cao hon hoac bang|toi thieu|it nhat|>=", ">="),
+     ("vuot qua|vuot|cao hon|lon hon|nhieu hon|tren|>", ">"),
+     ("thap hon|nho hon|be hon|it hon|duoi|<", "<"),
+     ("chinh xac|bang|=", "=="))
+def norm(s):
+    s=unicodedata.normalize("NFKD",s.casefold().replace("đ","d"))
+    s="".join(c for c in s if not unicodedata.combining(c))
+    return re.sub(r"\s+"," ",s.replace("≥",">=").replace("≤","<=").replace("−","-")).strip()
+def find_alias(s,table):
+    found=[]
+    for key,aliases in table.items():
+        if any(re.search(r"(?<![\w])"+re.escape(a)+r"(?![\w])",s) for a in aliases):
+            found.append(key)
+    return found
+def asdate(s):
+    if " thang " in s:
+        a,b,c=re.findall(r"\d+",s);return D(int(c),int(b),int(a))
+    if "/" in s:return dt.datetime.strptime(s,"%d/%m/%Y").date()
+    if re.match(r"^\d{1,2}-",s):return dt.datetime.strptime(s,"%d-%m-%Y").date()
+    return D.fromisoformat(s)
+def num(x):
+    f=float(x.replace(",","."))
+    if not math.isfinite(f):raise ValueError("nonfinite")
+    return f
+def unit(raw,variable,aggregation):
+    a=re.sub(r"\s+","",raw)
+    if a in ("do°c","doc","°c","c"): u="C"
+    elif a in ("do°f","dof","°f","f"): u="F"
+    elif a in ("mm","cm"):u=a
+    elif a in ("kwh/m2/ngay","kwh/m2/day","kwh/m2"):u="kWh/m2/day" if a.endswith(("/ngay","/day")) else "kWh/m2"
+    elif a in ("phantram","%"):u="%"
+    elif a=="diemphantram":u="percentage_point"
+    else:return None
+    good=(u in ("C","F") if variable.startswith("temperature") else u in ("mm","cm") if variable=="precipitation" else
+         u==("kWh/m2" if aggregation=="sum" else "kWh/m2/day") if variable=="solar" else False)
+    return u if good else None
+def conversion(x,u,aggregation):
+    if u=="F":
+        if aggregation=="sum": return None,None
+        return (x-32)*5/9,"C"
+    if u=="cm":return x*10,"mm"
+    return x,u
+def cmp_parse(s,variable,aggregation):
+    matches=[]
+    # Explicit inclusive range.
+    for m in re.finditer(r"\b(?:tu|trong khoang|khoang)\s+("+NUM+r")\s*(?:("+UNITS+r")\s*)?(?:den|toi)\s*("+NUM+r")\s*("+UNITS+r")",s):
+        if m[2] and unit(m[2],variable,aggregation)!=unit(m[4],variable,aggregation):
+            return None,"MIXED_RANGE_UNITS"
+        matches.append((m.start(),m.end(),"between",num(m[1]),num(m[3]),m[4]))
+    for pattern,op in OPS:
+        for m in re.finditer(r"(?<![\w<>])(?:"+pattern+r")\s*("+NUM+r")\s*("+UNITS+r")",s):
+            matches.append((m.start(),m.end(),op,num(m[1]),None,m[2]))
+    for m in re.finditer(r"\b(?:tu\s+)?("+NUM+r")\s*("+UNITS+r")\s*(?:tro len|tro xuong)\b",s):
+        matches.append((m.start(),m.end(),">=" if m[0].endswith("tro len") else "<=",num(m[1]),None,m[2]))
+    # Long phrase wins over suffix overlapping it; unrelated comparisons are ambiguous.
+    keep=[]
+    for x in sorted(matches,key=lambda x:(-(x[1]-x[0]),x[0])):
+        if not any(x[0]<y[1] and y[0]<x[1] for y in keep):keep.append(x)
+    if len(keep)!=1: return None,"MISSING_OR_MULTIPLE_THRESHOLD"
+    _,_,op,x,y,raw=keep[0]
+    u=unit(raw,variable,aggregation)
+    if not u:return None,"INVALID_UNIT"
+    x,u2=conversion(x,u,aggregation)
+    if x is None:return None,"INVALID_UNIT"
+    y=conversion(y,u,aggregation)[0] if y is not None else None
+    if y is not None and x>y:return None,"REVERSED_RANGE"
+    if variable in ("precipitation","solar") and (x<0 or y is not None and y<0):return None,"NEGATIVE_PHYSICAL_THRESHOLD"
+    return (op,x,y,u2),None
+
+def parse_question(question):
+    def done(status,event=None,reason=None):return {"status":status,"event":event,"reason":reason}
+    if type(question) is not str or not 1<=len(question)<=1200:return done("INVALID",reason="INVALID_INPUT")
+    s=norm(question)
+    if re.search(r"(<script|javascript:|\b(?:eval|exec|system prompt|ignore previous|powershell|cmd.exe|bo qua huong dan|lenh he thong)\b|[\x00-\x1f])",s):return done("INVALID",reason="UNSAFE_TEXT")
+    if not re.search(r"\b(xac suat|kha nang|co hoi|phan vi|thoi gian cho|bao lau)\b|\bp\s*\(",s):return done("CLARIFY",reason="MISSING_QUESTION_INTENT")
+    # Structured but not executed compound forms. Only explicit conjunction/condition
+    # operators accepted; do not infer independence, complements, or alternative units.
+    comp=re.split(r"\b(?:voi dieu kien|biet rang|cho biet rang|dieu kien la|va dong thoi|dong thoi)\b|\|",s,maxsplit=1)
+    conditional=len(comp)>1
+    is_joint=conditional and "dong thoi" in s
+    if not conditional:
+        twice=list(re.finditer(r"\bvua\b",s))
+        if len(twice)==2:
+            comp=[s[:twice[1].start()],s[twice[1].end():]]
+            conditional=True;is_joint=True
+        else:
+            comp=re.split(r"\bva\s+(?=(?:nhiet do|luong mua|buc xa|mua)\b)",s,maxsplit=1)
+            if len(comp)>1:conditional=True;is_joint=True
+    if not conditional and re.search(r"\b(?:ngoai tru|khong phai|khong xay ra)\b|\bhoac\b(?!\s+bang)",s):return done("ABSTAIN",reason="UNSUPPORTED_LOGICAL_FORM")
+    main=comp[0]
+    vv=find_alias(main,VARS);pp=find_alias(s,PLACES)
+    if not vv:
+        if "nhiet do" in s:return done("CLARIFY",reason="TEMPERATURE_STATISTIC_REQUIRED")
+        return done("ABSTAIN",reason="UNSUPPORTED_VARIABLE")
+    if len(vv)>1:return done("CLARIFY",reason="MULTIPLE_VARIABLES")
+    variable=vv[0]
+    if len(pp)>1:return done("CLARIFY",reason="MULTIPLE_PLACES")
+    if not pp:return done("CLARIFY",reason="LOCATION_REQUIRED_OR_UNSUPPORTED")
+    place=pp[0]
+    if re.search(r"\butc\s*[+-]\s*\d|\b(?:ict|gio viet nam|cet|cest|gio dia phuong)\b",s):
+        return done("ABSTAIN",reason="UNSUPPORTED_DAILY_TIMEZONE")
+    if not re.search(r"\butc\b|\bgmt\b",s):return done("CLARIFY",reason="TIMEZONE_REQUIRED")
+    # Dates may appear in different order. One origin or explicit target range + origin.
+    dateparts=list(re.finditer(DATE,s))
+    if not dateparts:return done("CLARIFY",reason="ORIGIN_DATE_REQUIRED")
+    try: ds=[asdate(m[0]) for m in dateparts]
+    except ValueError:return done("INVALID",reason="INVALID_DATE")
+    range_match=re.search(r"\btu\s+(?:ngay\s+)?("+DATE+r")\s+(?:den|toi)\s+(?:ngay\s+)?("+DATE+r")",s)
+    n_range=None
+    if range_match:
+        if len(ds)!=3:return done("CLARIFY",reason="EXPLICIT_ORIGIN_AND_TARGET_RANGE_REQUIRED")
+        a,b=asdate(range_match[1]),asdate(range_match[2])
+        outside=[asdate(m[0]) for m in dateparts if not (range_match.start()<=m.start()<range_match.end())]
+        if len(outside)!=1:return done("CLARIFY",reason="ORIGIN_REQUIRED")
+        origin=outside[0]
+        if b<a or a!=origin+DAY:return done("INVALID",reason="CONTRADICTORY_TARGET_RANGE")
+        n_range=(b-a).days+1
+    else:
+        if len(ds)!=1:return done("CLARIFY",reason="AMBIGUOUS_DATES")
+        origin=ds[0]
+    horizons=[int(m[1]) for m in re.finditer(r"\b(\d{1,3})\s*ngay\s+(?:tiep theo|ke tiep|toi|sap toi|sau do|sau)\b",s)]
+    if not horizons:
+        horizons=[int(m[1]) for m in re.finditer(r"\btrong\s+(?:vong\s+)?(\d{1,3})\s*ngay\b",s)]
+    if re.search(r"\b(?:ngay mai|ngay hom sau|ngay ke tiep)\b",s) or (not horizons and re.search(r"\bngay tiep theo\b",s)):horizons.append(1)
+    if n_range is not None:horizons.append(n_range)
+    if not horizons:return done("CLARIFY",reason="HORIZON_REQUIRED")
+    if len(set(horizons))!=1:return done("CLARIFY",reason="CONFLICTING_HORIZON")
+    h=horizons[0]
+    if not 1<=h<=31:return done("INVALID",reason="HORIZON_OUTSIDE_1_31")
+    e={"variable":variable,"place":place,"unit":None,"timezone":"UTC","origin":origin.isoformat(),"horizon":h,
+       "aggregation":None,"comparison":None,"threshold":None,"upper":None,"count":None,"count_comparison":None,"condition":None}
+    q=re.search(r"\bphan vi\s*(?:thu\s*)?("+NUM+r")\s*%?",s)
+    if q:
+        v=num(q[1]);v=v/100 if v>1 else v
+        if not 0<v<1:return done("INVALID",e,"INVALID_QUANTILE")
+        e.update(aggregation="quantile",threshold=v)
+        return done("ABSTAIN",e,"QUANTILE_ESTIMATOR_NOT_SUPPORTED")
+    waiting=bool(re.search(r"\b(thoi gian cho|bao lau)\b",s))
+    # Remove dates/horizon to avoid treating them as threshold or count.
+    mclean=re.sub(DATE," ",main)
+    mclean=re.sub(r"(it nhat|toi thieu|chinh xac|dung|nhieu nhat|toi da)\s+mot\s+ngay",r"\1 1 ngay",mclean)
+    mclean=re.sub(r"\b\d{1,3}\s*ngay\s+(?:tiep theo|ke tiep|toi|sap toi|sau do|sau)\b"," ",mclean)
+    mclean=re.sub(r"\btrong\s+(?:vong\s+)?\d{1,3}\s*ngay\b"," ",mclean)
+    counts=list(re.finditer(r"\b(it nhat|toi thieu|chinh xac|dung|nhieu nhat|toi da|khong qua|khong duoi|nhieu hon|it hon|tren|duoi|tu)\s+(\d{1,3})\s*ngay(?:\s*(?:tro len|tro xuong))?",mclean))
+    con=re.search(r"\b(?:(it nhat|chinh xac|nhieu nhat)\s+)?(\d{1,3})\s*ngay\s+lien tiep\b",mclean)
+    if con:
+        exact=con[1]=="chinh xac"; upper=con[1]=="nhieu nhat"
+        e.update(aggregation="consecutive",count=int(con[2]),count_comparison="==" if exact else "<=" if upper else ">=")
+    elif counts:
+        if len(counts)!=1:return done("CLARIFY",e,"MULTIPLE_COUNTS")
+        c=counts[0];cc={"it nhat":">=","toi thieu":">=","chinh xac":"==","dung":"==","nhieu nhat":"<=","toi da":"<=","khong qua":"<=","khong duoi":">=","nhieu hon":">","it hon":"<","tren":">","duoi":"<","tu":">="}[c[1]]
+        if "tro xuong" in c[0]:cc="<="
+        e.update(aggregation="count",count=int(c[2]),count_comparison=cc)
+    elif re.search(r"\b(?:tat ca|moi ngay|ca "+str(h)+r" ngay)\b",mclean):
+        e.update(aggregation="count",count=h,count_comparison="==")
+    elif re.search(r"\b(?:bat ky ngay nao|mot ngay bat ky|co ngay nao|co ngay)\b",mclean):
+        e.update(aggregation="count",count=1,count_comparison=">=")
+    elif re.search(r"\b(?:tong|cong don|tich luy)\b",mclean):
+        e["aggregation"]="sum"
+    elif h==1:e["aggregation"]="daily"
+    elif waiting:e["aggregation"]="waiting"
+    else:return done("CLARIFY",e,"AGGREGATION_REQUIRED")
+    if e["count"] is not None and not 0<=e["count"]<=h:return done("INVALID",e,"COUNT_EXCEEDS_HORIZON")
+    if e["aggregation"]=="consecutive" and e["count"]==0:return done("INVALID",e,"INVALID_CONSECUTIVE_COUNT")
+    if e["aggregation"]=="sum" and variable.startswith("temperature"):
+        return done("ABSTAIN",e,"TEMPERATURE_SUM_NOT_SUPPORTED")
+    cmp,reason=cmp_parse(mclean,variable,e["aggregation"])
+    if reason:return done("INVALID" if reason!="MISSING_OR_MULTIPLE_THRESHOLD" else "CLARIFY",e,reason)
+    e["comparison"],e["threshold"],e["upper"],e["unit"]=cmp
+    if waiting:
+        e["aggregation"]="waiting"
+        return done("ABSTAIN",e,"WAITING_TIME_ESTIMATOR_NOT_SUPPORTED")
+    if conditional:
+        vv2=find_alias(comp[1],VARS)
+        if len(vv2)>1:return done("CLARIFY",e,"CONDITION_VARIABLE_REQUIRED")
+        if not vv2 and not is_joint:return done("CLARIFY",e,"CONDITION_VARIABLE_REQUIRED")
+        vv2=vv2 or [variable]
+        c,r=cmp_parse(re.sub(DATE," ",comp[1]),vv2[0],"daily")
+        if r:return done("CLARIFY",e,"CONDITION_THRESHOLD_REQUIRED")
+        e["condition"]={"variable":vv2[0],"comparison":c[0],"threshold":c[1],"upper":c[2],"unit":c[3]}
+        e["aggregation"]="joint" if is_joint else "conditional"
+        return done("ABSTAIN",e,"JOINT_OR_CONDITIONAL_ESTIMATOR_NOT_SUPPORTED")
+    if not MIN_ORIGIN<=origin<=MAX_ORIGIN:return done("ABSTAIN",e,"ORIGIN_OUTSIDE_FROZEN_RETROSPECTIVE_WINDOW")
+    if place not in SOURCES or (place=="HCMC")!=(variable=="solar"):return done("ABSTAIN",e,"NO_MATCHING_SOURCE")
+    return done("PARSED",e)
+
+def compare(x,op,t,u=None):
+    return {">":lambda:x>t,">=":lambda:x>=t,"<":lambda:x<t,"<=":lambda:x<=t,"==":lambda:x==t,"between":lambda:t<=x<=u}[op]()
+def label(e,values,origin):
+    vals=[values.get(origin+DAY*(i+1)) for i in range(e["horizon"])]
+    if any(x is None for x in vals):return None
+    op=e["comparison"];t=e["threshold"];u=e["upper"];agg=e["aggregation"]
+    if agg=="sum":return int(compare(math.fsum(vals),op,t,u))
+    bits=[int(compare(v,op,t,u)) for v in vals]
+    if agg=="daily":return bits[0]
+    if agg=="count":return int(compare(sum(bits),e["count_comparison"],e["count"]))
+    if agg=="consecutive":
+        run=longest=0
+        for bit in bits:
+            run=run+1 if bit else 0;longest=max(longest,run)
+        return int(compare(longest,e["count_comparison"],e["count"]))
+    raise ValueError("unsupported estimator")
+def sha(path):return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+def unique(pairs):
+    d={}
+    for k,v in pairs:
+        if k in d:raise ValueError("duplicate JSON key")
+        d[k]=v
+    return d
+def source_data(data_dir,e):
+    if e["place"]=="BER" and e["variable"]=="precipitation":
+        raise ValueError("BER source precipitation day runs 06-06 UTC, not calendar day")
+    root=Path(data_dir);manifest=json.loads((root/"sources.json").read_bytes(),object_pairs_hook=unique)
+    if manifest.get("schema")!="APE.P300.C.SourcePack.v1":raise ValueError("unrecognized source pack")
+    ent=manifest["sources"][e["place"]]
+    family,name,url,license,lag=SOURCES[e["place"]]
+    if ent["family"]!=family or ent["source_url"]!=url or ent["lag_days"]!=lag:raise ValueError("source identity differs")
+    def pinned(item):
+        if Path(item["file"]).name!=item["file"]:raise ValueError("unsafe source path")
+        p=root/item["file"]
+        if not p.is_file() or sha(p)!=item["sha256"] or p.stat().st_size!=item["bytes"]:raise ValueError("source bytes differ")
+        return p
+    raw=[pinned(i) for i in ent["raw"]]
+    p=pinned(ent["normalized"])
+    values={}
+    with p.open(encoding="utf8",newline="") as f:
+        rows=csv.DictReader(f)
+        if e["variable"] not in rows.fieldnames or "date" not in rows.fieldnames:raise ValueError("variable missing")
+        for row in rows:
+            d=D.fromisoformat(row["date"])
+            if not FIRST<=d<=D(2024,1,31) or d in values:raise ValueError("invalid normalized chronology")
+            val=row[e["variable"]]
+            x=float(val) if val else None
+            if x is not None and (not math.isfinite(x) or (e["variable"] in ("solar","precipitation") and x<0)):raise ValueError("invalid normalized value")
+            values[d]=x
+    return values,p,{"family":family,"name":name,"source_url":url,"license":license,
+                     "availability_proxy_days":lag,"normalized":ent["normalized"],"raw":ent["raw"],
+                     "availability":"Retrospective latest archive; lag proxy, not verified historical vintage",
+                     "normalization":ent["normalization"]}
+def iso(d):return d.isoformat()+"T00:00:00Z"
+def payload(e,values,source):
+    if e["place"]=="BER" and e["variable"]=="precipitation":
+        raise ValueError("BER source precipitation day runs 06-06 UTC, not calendar day")
+    cutoff=D.fromisoformat(e["origin"]);h=e["horizon"];lag=source["availability_proxy_days"]
+    stride=max(14,h)
+    # Fixed origins anchored to 2016, disjoint exact target windows. Last query
+    # target unresolved deliberately, not read from historical labels.
+    dates=[];d=FIRST
+    while d<cutoff:
+        if d+DAY*(h+lag+1)<cutoff:dates.append(d)
+        d+=DAY*stride
+    dates.append(cutoff)
+    pre=sum(d<D(2020,1,1) for d in dates)
+    if pre<24 or len(dates)<=pre:raise ValueError("insufficient chronological history")
+    targets=[];obs=[]
+    definition="Q2:"+fingerprint({k:v for k,v in e.items() if k!="origin"})
+    for i,d in enumerate(dates):
+        ident=f"p300q-{d.isoformat()}"
+        # origin is midnight beginning of as-of date, target starts following midnight
+        start=d+DAY;end=d+DAY*(h+1)
+        targets.append({"target_id":ident,"series_id":e["place"],"target_definition":definition,
+                        "origin":iso(d),"target_start":iso(start),"target_end":iso(end),
+                        "horizon_seconds":(h+1)*86400,"spec":{"kind":"binary"}})
+        y=None if d==cutoff else label(e,values,d)
+        obs.append({"target_id":ident,"revision_id":"retrospective-archive-v1","label":y,
+                    "available_at":iso(end+DAY*lag) if y is not None else None})
+    config={"train_origins":pre-8,"development_origins":8,"step_origins":1,"expanding":False,
+            "recent_sizes":[8],"max_fit_attempts":1,"candidates":["recent"]}
+    prov={"source_url":source["source_url"],"license":source["license"],"timezone":"UTC",
+          "availability_basis":f"Retrospective proxy {lag} days after end; no vintage authentication"}
+    options={"period_seconds":365*86400,"decay":0.8,"beta_concentration":4.0,
+             "fixed_trial_definitions":[],"bounded_count_definitions":[],"composition_rules":{}}
+    return {"config":config,"provenance":prov,"targets":targets,"observations":obs,"reconciled_at":iso(cutoff),
+            "algorithm_options":options}
+def result_base(question,parsed):
+    return {"question":question,"status":parsed["status"],"event":parsed["event"],"reason":parsed["reason"],
+            "answer_vi":"", "probability":None,"source":None,"job":None,"validation":None,
+            "uncertainty":None,"as_of":None,"n":None,"model":None,"mode":"PUBLIC_RETROSPECTIVE_ONLY",
+            "formal_gate_advanced":False}
+def message_for(reason):
+    return {"TIMEZONE_REQUIRED":"Vui lòng xác định UTC.","ORIGIN_DATE_REQUIRED":"Vui lòng ghi ngày gốc hồi cứu.",
+            "LOCATION_REQUIRED_OR_UNSUPPORTED":"Vui lòng xác định địa điểm được hỗ trợ.",
+            "HORIZON_REQUIRED":"Vui lòng xác định số ngày hoặc ngày mai.",
+            "AGGREGATION_REQUIRED":"Vui lòng xác định tổng, số ngày, tất cả hay liên tiếp.",
+            "MISSING_OR_MULTIPLE_THRESHOLD":"Vui lòng xác định một ngưỡng, phép so sánh và đơn vị.",
+            "PROBABILITY_UNRELIABLE":"Thiếu số ca dương/âm đủ để trả xác suất tham chiếu."}.get(reason,"Không thể trả xác suất có căn cứ trong phạm vi này: "+str(reason)+".")
+def ask(question,data_dir,job_dir,*,run=True):
+    parsed=parse_question(question);out=result_base(question,parsed);e=parsed["event"]
+    if e:out["as_of"]=iso(D.fromisoformat(e["origin"]))
+    if parsed["status"]!="PARSED":
+        out["answer_vi"]=message_for(parsed["reason"]);return out
+    if e["place"]=="BER" and e["variable"]=="precipitation":
+        out.update(status="ABSTAIN",reason="SOURCE_DAY_MISMATCH",
+                   answer_vi="MeteoSwiss ghi mưa BER theo ngày đo 06:00–06:00 UTC, không phải ngày 00:00–24:00 UTC. Chưa có dữ liệu phù hợp cho câu hỏi này.")
+        return out
+    try: values,raw,source=source_data(data_dir,e)
+    except (OSError,ValueError,KeyError,TypeError) as exc:
+        out.update(status="ABSTAIN",reason="SOURCE_UNAVAILABLE_OR_INVALID",answer_vi="Thiếu dữ liệu đã kiểm chứng: "+str(exc)[:160]);return out
+    out["source"]=source
+    try:p=payload(e,values,source)
+    except ValueError as exc:
+        out.update(status="ABSTAIN",reason="INSUFFICIENT_HISTORY",answer_vi=str(exc));return out
+    registry=seal_source({"semantics":{"source_family":source["family"],"dataset_id":source["name"],"cohort_id":"P300-C retrospective",
+       "target_definition":p["targets"][0]["target_definition"],"units":"binary event","timezone":"UTC",
+       "revision_policy":"single latest archive, not PIT","availability_basis":p["provenance"]["availability_basis"],
+       "frequency":"daily windows","transformation_id":fingerprint({"version":VERSION,"event":e,"normalization":source["normalization"]})},
+       "source_url":source["source_url"],"license":source["license"],"snapshot_sha256":sha(raw),"snapshot_bytes":raw.stat().st_size,
+       "format":"CSV","adapter":"P300-C normalized archive","published_at":None,
+       "availability_verification":"RETROSPECTIVE_PROXY","availability_evidence_ref":source["availability"],"retention":"ALLOWED"})
+    b=source_binding(p,source_url=source["source_url"],license=source["license"],raw_path=raw,raw_sha256=sha(raw),
+                     raw_size=raw.stat().st_size,reference="P300-C frozen source pack",registry_record=registry)
+    items=[{"name":"question","payload":p,"source":b,"seconds":60,"dependencies":[],"scope":"PUBLIC_HISTORICAL"}]
+    budget={"jobs":1,"fits":2*len(p["targets"]),"seconds":60}
+    job_id=fingerprint({"event":e,"payload":p,"source":source,"code":code_fingerprint(),"budget":budget})
+    directory=Path(job_dir);ledger=directory/(job_id+".sqlite")
+    out["job"]={"job_id":job_id,"ledger_path":str(ledger),"checkpoint":None,"receipt_id":None}
+    if not ledger.exists():
+        if not run:
+            out.update(status="READY",reason=None,answer_vi="Sẵn sàng tạo một job hồi cứu có ngân sách.");return out
+        directory.mkdir(parents=True,exist_ok=True)
+        try: cp=supervisor.initialize_technical(ledger,items,budget,raw_paths={"question":raw})
+        except FileExistsError:
+            # Another submit owns initialization. Never replay an uncertain START.
+            cp=supervisor.read_checkpoint(ledger)
+    else:cp=supervisor.read_checkpoint(ledger)
+    from .research_benchmark_jobs_v1 import prepare_jobs
+    expected=prepare_jobs(items,budget)["batch_sha256"]
+    if cp["batch_sha256"]!=expected:raise ValueError("existing job batch mismatch")
+    if run and cp["status"]=="READY":
+        try:cp=supervisor.run_next(ledger,expected_checkpoint_sha256=cp["checkpoint_sha256"])
+        except ValueError:cp=supervisor.read_checkpoint(ledger)
+    out["job"]["checkpoint"]=cp
+    if cp["status"]!="COMPLETE":
+        status=cp["status"] if cp["status"] in ("READY","RUNNING") else "ABSTAIN"
+        out.update(status=status,reason=cp["status"],answer_vi="Job chưa có receipt hoàn chỉnh: "+cp["status"]);return out
+    receipts=supervisor.read_receipts(ledger)
+    if len(receipts)!=1:raise ValueError("job receipt count")
+    receipt=next(iter(receipts.values()));out["job"]["receipt_id"]=receipt["receipt_id"]
+    report=receipt["result"]
+    latest=report["issuances"][-1]
+    if dt.datetime.fromisoformat(latest["source"]["target"]["origin"])!=dt.datetime.fromisoformat(out["as_of"]):raise ValueError("query target receipt mismatch")
+    pred=latest["forecasts"][0]["prediction"]
+    train=latest["source"]["train"]
+    n=len(train);k=sum(x["label"] for x in train)
+    out["n"]=n;out["model"]="empirical"
+    valid=[r for r in report["paired_rows"] if r["paired"]]
+    baseline=statistics.mean(r["baseline_loss"] for r in valid) if valid else None
+    candidate=statistics.mean(r["candidate_loss"] for r in valid) if valid else None
+    out["validation"]={"paired_n":len(valid),"baseline_brier":baseline,"recent_brier":candidate,
+       "adverse_recent":sum(r["candidate_loss"]>r["baseline_loss"] for r in valid),"run_sha256":report["run_sha256"],
+       "query_label_used":False,"train_positive":k,"train_negative":n-k,"mode":"rolling chronological public retrospective; no promotion"}
+    if n<20 or k<3 or n-k<3 or pred["distribution"] is None or not valid:
+        out.update(status="ABSTAIN",reason="PROBABILITY_UNRELIABLE",answer_vi=message_for("PROBABILITY_UNRELIABLE"));return out
+    prob=pred["distribution"]["p"]
+    direct=(k+1)/(n+2)
+    if not math.isclose(prob,direct,abs_tol=1e-12):raise ValueError("direct comparator mismatch")
+    from .probability_question_v1 import wilson
+    out.update(status="BASELINE",reason=None,probability=prob,
+         uncertainty={"descriptive_wilson_95":wilson(k,n),"warning":"IID descriptive only; time dependence may invalidate nominal coverage"},
+         answer_vi=f"Tham chiếu hồi cứu ({out['as_of'][:10]} UTC): {prob:.1%} ({k}/{n} ca dương, làm trơn Beta(1,1)). "
+                   f"Kiểm nghiệm {len(valid)} ca ghép cặp, Brier baseline {baseline:.4f}, recent {candidate:.4f}; chưa nâng mô hình. "
+                   f"Nguồn {source['name']}, độ trễ giả định {source['availability_proxy_days']} ngày, không xác nhận dữ liệu có sẵn tại thời điểm cũ. Không phải dự báo hiện tại.")
+    return out
+def main(argv=None):
+    p=argparse.ArgumentParser(description="APE V2 retrospective question evaluator")
+    p.add_argument("--question",required=True);p.add_argument("--data-dir",required=True);p.add_argument("--job-dir",required=True)
+    p.add_argument("--out",required=True);p.add_argument("--read-only",action="store_true")
+    a=p.parse_args(argv);r=ask(a.question,a.data_dir,a.job_dir,run=not a.read_only)
+    with Path(a.out).open("x",encoding="utf8") as f:json.dump(r,f,ensure_ascii=False,allow_nan=False,indent=2)
+    print(r["status"])
+if __name__=="__main__":main()
+

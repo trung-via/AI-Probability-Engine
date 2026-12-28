@@ -1,0 +1,214 @@
+"""Local, no-service question console: all writes delegate to V2's shared evaluator."""
+from __future__ import annotations
+import argparse
+import json
+import queue
+import threading
+from pathlib import Path
+
+SECTIONS = ("Hỏi APE", "Nghiên cứu", "Năng lực", "Tự học", "Dữ liệu", "Dự báo thực (chỉ đọc)")
+NOTICE = ("Hồi cứu công khai · Không phải dự báo hôm nay · "
+          "Không truy xuất outcome, không khởi chạy lịch hoặc dịch vụ.")
+CYCLE1 = ("PROSPECTIVE-02 Cycle 1 đã phát hành: 84 vị trí, 70 FORECAST, 14 ABSTAIN. "
+          "Biên nhận gốc (chỉ đọc): https://github.com/trung-via/AI-Probability-Engine/"
+          "issues/13#issuecomment-8125079027")
+
+def ask_shared(question, data_dir, job_dir, *, run=True):
+    # Lazy import keeps Foundation and UI contract tests usable without optional GUI.
+    from .probability_question_v2 import ask
+    return ask(question, data_dir, job_dir, run=run)
+
+def result_text(result):
+    if not isinstance(result, dict):
+        raise ValueError("question evaluator must return an object")
+    return json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False)
+
+def summary_sections(path=None):
+    """Display only caller-supplied, explicitly attributed summary text, not fabricated metrics."""
+    if path is None:
+        summary = {}
+    else:
+        def unique(items):
+            out = {}
+            for k,v in items:
+                if k in out: raise ValueError("duplicate summary key")
+                out[k] = v
+            return out
+        raw = Path(path).read_bytes()
+        if len(raw) > 128*1024: raise ValueError("summary too large")
+        summary = json.loads(raw, object_pairs_hook=unique)
+    keys = ("research","capabilities","learning","data")
+    if not isinstance(summary,dict) or set(summary)-set(keys):
+        raise ValueError("unsupported console summary keys")
+    out = {}
+    for key in keys:
+        row = summary.get(key)
+        if row is None:
+            out[key] = "UNAVAILABLE — chưa có biên nhận tóm tắt được cung cấp."
+            continue
+        if (not isinstance(row, dict) or set(row)!={"text","receipts"} or
+            not isinstance(row["text"],str) or len(row["text"])>6000 or
+            not isinstance(row["receipts"],list) or len(row["receipts"])>30 or
+            any(not isinstance(r,str) or len(r)>1000 for r in row["receipts"])):
+            raise ValueError("invalid console summary")
+        out[key] = "Tóm tắt do người gọi cung cấp (không tự xác minh):\n" + row["text"] + "\nBiên nhận:\n" + "\n".join(row["receipts"])
+    return out
+
+class ConsoleController:
+    """The GUI never creates jobs itself; the evaluator owns idempotency and authorization."""
+    def __init__(self,data_dir,job_dir,evaluator=ask_shared):
+        self.data_dir=Path(data_dir)
+        self.job_dir=Path(job_dir)
+        self.evaluator=evaluator
+        self._messages=queue.Queue()
+        self._worker=None
+        self._reader=None
+        self._request=None
+        self._token=0
+    @property
+    def active(self):
+        return self._worker is not None
+    def submit(self, question):
+        if self.active:
+            return False
+        if not isinstance(question,str) or not question.strip():
+            raise ValueError("empty question")
+        self._request=question.strip()
+        request=self._request
+        self._token+=1
+        token=self._token
+        def work():
+            try:
+                result=self.evaluator(request,self.data_dir,self.job_dir,run=True)
+                result_text(result)
+                self._messages.put((token,"RESULT",result))
+            except Exception as exc:
+                # Unknown effects must not trigger automatic retries.
+                self._messages.put((token,"ERROR",{"type":type(exc).__name__,"message":str(exc)[:600]}))
+        self._worker=threading.Thread(target=work,daemon=False)
+        self._worker.start()
+        return True
+    def read_status(self):
+        """Only query a read-only evaluator path for the last submitted request."""
+        if self._request is None or self._reader is not None:return False
+        request=self._request
+        token=self._token
+        def read():
+            try:
+                result=self.evaluator(request,self.data_dir,self.job_dir,run=False)
+                result_text(result)
+                self._messages.put((token,"STATUS",result))
+            except Exception as exc:
+                self._messages.put((token,"STATUS_ERROR",{"type":type(exc).__name__}))
+        self._reader=threading.Thread(target=read,daemon=True)
+        self._reader.start()
+        return True
+    def drain(self):
+        items=[]
+        while True:
+            try: token,kind,value=self._messages.get_nowait()
+            except queue.Empty:break
+            if kind in ("STATUS","STATUS_ERROR"):self._reader=None
+            if token!=self._token:continue
+            if kind in ("RESULT","ERROR"):self._worker=None
+            items.append((kind,value))
+        return items
+
+def main(argv=None):
+    p=argparse.ArgumentParser(description=NOTICE)
+    p.add_argument("--data-dir",required=True)
+    p.add_argument("--job-dir",required=True)
+    p.add_argument("--research-summary")
+    p.add_argument("--demo-question",help="Optional one-time local reproducible GUI demonstration.")
+    p.add_argument("--result-out",help="Exclusive-create JSON receipt of the next GUI result.")
+    p.add_argument("--exit-after-result",action="store_true",help="For unattended local smoke test only.")
+    a=p.parse_args(argv)
+    if a.exit_after_result and not a.demo_question: p.error("--exit-after-result requires --demo-question")
+    if a.result_out and Path(a.result_out).exists():p.error("result-out already exists")
+    summaries=summary_sections(a.research_summary)
+    import tkinter as tk
+    from tkinter import ttk, messagebox
+    win=tk.Tk()
+    win.title("APE Research Console V2")
+    win.geometry("1120x780")
+    win.configure(bg="#12202a")
+    style=ttk.Style(win)
+    style.theme_use("clam")
+    style.configure("TFrame",background="#12202a")
+    style.configure("TLabel",background="#12202a",foreground="#edf7f8",font=("Segoe UI",12))
+    style.configure("TNotebook.Tab",font=("Segoe UI",11),padding=(11,7))
+    style.configure("TButton",font=("Segoe UI",11),padding=7)
+    ttk.Label(win,text="APE  /  Xác suất & Nghiên cứu",font=("Segoe UI",23,"bold")).pack(anchor="w",padx=18,pady=(14,4))
+    ttk.Label(win,text=NOTICE,foreground="#ffd99a",wraplength=1060).pack(anchor="w",padx=18,pady=(0,10))
+    tabs=ttk.Notebook(win);tabs.pack(fill="both",expand=True,padx=14,pady=(0,14))
+    pages=[]
+    for name in SECTIONS:
+        page=ttk.Frame(tabs);tabs.add(page,text=name);pages.append(page)
+    def viewer(parent,height=12):
+        frame=ttk.Frame(parent);frame.pack(fill="both",expand=True,padx=14,pady=8)
+        body=tk.Text(frame,bg="#203544",fg="#eaf4f6",wrap="word",font=("Segoe UI",11),height=height,padx=10,pady=8)
+        sb=ttk.Scrollbar(frame,orient="vertical",command=body.yview);body.configure(yscrollcommand=sb.set)
+        sb.pack(side="right",fill="y");body.pack(side="left",fill="both",expand=True)
+        return body
+    def show(widget,text):
+        widget.configure(state="normal");widget.delete("1.0","end");widget.insert("1.0",text);widget.configure(state="disabled")
+    for index,key in enumerate(("research","capabilities","learning","data"),start=1):
+        show(viewer(pages[index]),summaries[key])
+    show(viewer(pages[5]),CYCLE1+"\n\nChỉ hiển thị biên nhận bất biến; không đụng lịch gốc hay dữ liệu outcome.")
+    ttk.Label(pages[0],text="Nhập câu hỏi có miền, đơn vị, mốc và horizon được hỗ trợ:").pack(anchor="w",padx=14,pady=(12,4))
+    query=tk.Text(pages[0],height=3,font=("Segoe UI",12),wrap="word");query.pack(fill="x",padx=14,pady=4)
+    status=tk.StringVar(value="Sẵn sàng · chưa tạo job")
+    controls=ttk.Frame(pages[0]);controls.pack(fill="x",padx=14,pady=5)
+    ttk.Label(controls,textvariable=status,wraplength=760).pack(side="left",fill="x",expand=True)
+    answer=viewer(pages[0],5);receipt=viewer(pages[0],12)
+    controller=ConsoleController(a.data_dir,a.job_dir)
+    last_result=None
+    out_path=Path(a.result_out) if a.result_out else None
+    def open_receipt():
+        if last_result is not None:show(receipt,result_text(last_result))
+    ttk.Button(controls,text="Mở receipt",command=open_receipt).pack(side="right",padx=4)
+    def submit():
+        nonlocal last_result
+        try:
+            if not controller.submit(query.get("1.0","end").strip()):return
+            last_result=None
+            status.set("SUBMITTED — đang kiểm tra nguồn/job; không tự lặp")
+            show(answer,"Đang chạy evaluator cùng CLI. Chờ biên nhận thực.")
+            show(receipt,"Chưa có receipt.")
+            submit_button.state(["disabled"])
+        except Exception as exc:messagebox.showerror("Câu hỏi",str(exc))
+    submit_button=ttk.Button(controls,text="Hỏi APE",command=submit);submit_button.pack(side="right",padx=4)
+    ttk.Button(controls,text="Đọc trạng thái",command=controller.read_status).pack(side="right",padx=4)
+    def poll():
+        nonlocal last_result,out_path
+        for kind,value in controller.drain():
+            if kind=="RESULT":
+                last_result=value
+                status.set(str(value.get("status","UNKNOWN"))+" — "+str((value.get("job") or {}).get("job_id","không có job")))
+                show(answer,str(value.get("answer_vi","Không có câu trả lời.")))
+                open_receipt()
+                submit_button.state(["!disabled"])
+                if out_path is not None:
+                    with out_path.open("x",encoding="utf-8") as f:f.write(result_text(value)+"\n")
+                    out_path=None
+                if a.exit_after_result:win.after(300,win.destroy);return
+            elif kind=="ERROR":
+                status.set("UNKNOWN / lỗi — không tự gửi lại. Đọc và đối soát job trước khi thử lại.")
+                show(answer,result_text(value));submit_button.state(["!disabled"])
+                if a.exit_after_result:win.after(300,win.destroy);return
+            elif kind=="STATUS":
+                job=value.get("job") or {}
+                status.set("READ ONLY · "+str(value.get("status","UNKNOWN"))+" "+str(job.get("job_id","")))
+            elif kind=="STATUS_ERROR":
+                status.set("Chưa đọc được trạng thái; yêu cầu gốc vẫn chạy, không replay.")
+        win.after(100,poll)
+    def close():
+        if controller.active:
+            messagebox.showinfo("Job đang chạy","Chờ job gốc hoàn tất; không tắt hay gửi lại khi trạng thái chưa rõ.")
+        else:win.destroy()
+    win.protocol("WM_DELETE_WINDOW",close)
+    win.after(100,poll)
+    if a.demo_question:
+        query.insert("1.0",a.demo_question);win.after(250,submit)
+    win.mainloop()
+if __name__=="__main__":main()
