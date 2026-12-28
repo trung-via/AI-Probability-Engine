@@ -65,12 +65,23 @@ def verified_snapshot(path):
             if live:
                 live={"job_id":live["job"]["job_id"],"kind":live["job"]["kind"],
                       "expiry_ns":live["expiry_ns"]}
+            failures=cp.get("failures")
+            if failures is not None:
+                failures={jid:{"status":"UNKNOWN","reason":(
+                    "EXPIRED_LEASE_NO_REPLAY" if failure["reason"] in ("expired START; no replay","expired lease; no replay")
+                    else "UNKNOWN_EFFECT_REDACTED")}
+                    for jid,failure in failures.items()}
+            resource=cp.get("resource_observation")
+            if resource is not None:
+                resource={"available_workers":resource["available_workers"],
+                          "sampled_free_memory_bytes":resource["sampled_free_memory_bytes"],
+                          "observation_ref_present":bool(resource["observation_ref"])}
             out.update(state="VERIFIED_LOCAL_HISTORICAL",checkpoint_sha256=cp["checkpoint_sha256"],
                        queue_status=cp["status"],event_count=cp["event_count"],
                        reserved_jobs=cp["reserved_jobs"],actual_fits_completed=cp["actual_fits_completed"],
                        elapsed_ms_completed=cp["elapsed_ms_completed"],active_job=live,
-                       next_job=cp["next_job"],failures=cp.get("failures"),
-                       resource_observation=cp.get("resource_observation"),
+                       next_job=cp["next_job"],failures=failures,
+                       resource_observation=resource,
                        resource_note="Caller sample; OS-wide worker count not verified. No hard OS cap.",
                        receipt_ids=cp["receipts"],sources=[],comparisons=[],memory=None)
             if version==tech.VERSION:
@@ -139,8 +150,8 @@ def live_sections(paths):
       "data":format_rows("Recorded source provenance / availability and receipt binding",("sources",),"sources")
     }
 
-def summary_sections(path=None, *, historical_ledgers=()):
-    """Separate verified local historical ledgers from caller-authored summaries."""
+def _manual_sections(path=None):
+    """Strict validation of caller-authored text. Never a verified receipt."""
     if path is None:
         summary = {}
     else:
@@ -168,10 +179,24 @@ def summary_sections(path=None, *, historical_ledgers=()):
             any(not isinstance(r,str) or len(r)>1000 for r in row["receipts"])):
             raise ValueError("invalid console summary")
         out[key] = "Tóm tắt do người gọi cung cấp (không tự xác minh):\n" + row["text"] + "\nBiên nhận:\n" + "\n".join(row["receipts"])
+    return out
+
+def summary_sections(path=None, *, historical_ledgers=(), tolerate_manual_errors=False):
+    """Report verified ledgers even if independent mutable manual input is invalid."""
+    keys=("research","capabilities","learning","data")
+    try:
+        out=_manual_sections(path)
+    except (OSError,UnicodeError,ValueError,TypeError):
+        if not historical_ledgers and not tolerate_manual_errors:raise
+        out={key:"UNAVAILABLE - MANUAL / UNVERIFIED summary could not be read." for key in keys}
     if historical_ledgers:
         verified=live_sections(historical_ledgers)
         out={k:verified[k]+"\n\n--- MANUAL / UNVERIFIED ---\n"+out[k] for k in keys}
     return out
+
+def persist_result(result,path):
+    with Path(path).open("x",encoding="utf-8") as f:
+        f.write(result_text(result)+"\n")
 
 class ConsoleController:
     """The GUI never creates jobs itself; the evaluator owns idempotency and authorization."""
@@ -245,7 +270,7 @@ def main(argv=None):
     a=p.parse_args(argv)
     if a.exit_after_result and not a.demo_question: p.error("--exit-after-result requires --demo-question")
     if a.result_out and Path(a.result_out).exists():p.error("result-out already exists")
-    summaries=summary_sections(a.research_summary,historical_ledgers=historical_paths(a.job_dir,a.historical_ledger))
+    summaries=summary_sections(a.research_summary,historical_ledgers=historical_paths(a.job_dir,a.historical_ledger),tolerate_manual_errors=True)
     import tkinter as tk
     from tkinter import ttk, messagebox
     win=tk.Tk()
@@ -274,7 +299,11 @@ def main(argv=None):
         widget.configure(state="normal");widget.delete("1.0","end");widget.insert("1.0",text);widget.configure(state="disabled")
     summary_viewers={}
     def refresh_summaries():
-        latest=summary_sections(a.research_summary,historical_ledgers=historical_paths(a.job_dir,a.historical_ledger))
+        try:
+            latest=summary_sections(a.research_summary,historical_ledgers=historical_paths(a.job_dir,a.historical_ledger),tolerate_manual_errors=True)
+        except Exception:
+            # Refresh failures must not misrepresent old snapshots as current.
+            latest={k:"UNAVAILABLE - read-only summary refresh failed." for k in summary_viewers}
         for key,body in summary_viewers.items():show(body,latest[key])
     for index,key in enumerate(("research","capabilities","learning","data"),start=1):
         ttk.Button(pages[index],text="Refresh / read-only",command=refresh_summaries).pack(anchor="e",padx=14)
@@ -312,11 +341,15 @@ def main(argv=None):
                 status.set(str(value.get("status","UNKNOWN"))+" — "+str((value.get("job") or {}).get("job_id","không có job")))
                 show(answer,str(value.get("answer_vi","Không có câu trả lời.")))
                 open_receipt()
-                refresh_summaries()
                 submit_button.state(["!disabled"])
                 if out_path is not None:
-                    with out_path.open("x",encoding="utf-8") as f:f.write(result_text(value)+"\n")
+                    # Receipt persistence precedes any mutable, optional summary refresh.
+                    try:
+                        persist_result(value,out_path)
+                    except (OSError,ValueError):
+                        status.set("RESULT available; requested receipt export failed; do not replay.")
                     out_path=None
+                refresh_summaries()
                 if a.exit_after_result:win.after(300,win.destroy);return
             elif kind=="ERROR":
                 status.set("UNKNOWN / lỗi — không tự gửi lại. Đọc và đối soát job trước khi thử lại.")

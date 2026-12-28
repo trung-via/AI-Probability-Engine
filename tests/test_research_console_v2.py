@@ -86,6 +86,12 @@ class ConsoleTests(unittest.TestCase):
             self.assertIn("UNAVAILABLE - no verified memory receipt",summary["learning"])
             self.assertIn("SYNTHETIC_FIXTURE",summary["data"])
             self.assertIn("COMPLETE",summary["research"])
+            malformed=root/"manual.json"; malformed.write_text("{",encoding="utf8")
+            mixed=summary_sections(malformed,historical_ledgers=[q])
+            self.assertIn("COMPLETE",mixed["research"])
+            self.assertIn("MANUAL / UNVERIFIED summary could not be read",mixed["research"])
+            empty=summary_sections(malformed,tolerate_manual_errors=True)
+            self.assertIn("UNAVAILABLE",empty["research"])
             self.assertEqual(q.read_bytes(),original)
             stale=root/"old.sqlite";stale.write_bytes(original)
             from unittest.mock import patch
@@ -117,6 +123,33 @@ class ConsoleTests(unittest.TestCase):
             self.assertIn("not causal ablation",summary_sections(historical_ledgers=[case.q])["learning"])
             self.assertEqual(case.q.read_bytes(),original)
         finally:case.tearDown()
+
+    def test_expired_failure_is_redacted_and_export_not_replayed(self):
+        from ape import research_supervisor_v2 as sup
+        from test_research_benchmark_jobs_v1 import technical_fixture
+        from unittest.mock import patch
+        from ape.research_console_v2 import verified_snapshot,persist_result
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); q=root/"job.sqlite"
+            item,raw=technical_fixture(root,"binary",["recent","binary_logistic_trend"])
+            cp=sup.initialize_technical(q,[item],{"jobs":1,"fits":1000,"seconds":20},raw_paths={item["name"]:raw})
+            with patch.object(sup,"run_v3",side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    sup.run_next(q,expected_checkpoint_sha256=cp["checkpoint_sha256"])
+            start=sup.read_checkpoint(q); token=start["active_job"]["lease"]
+            self.assertNotIn(token,result_text(verified_snapshot(q)))
+            with patch.object(sup.time,"time_ns",return_value=start["active_job"]["expiry_ns"]+1):
+                end=sup.resume(q,expected_checkpoint_sha256=start["checkpoint_sha256"])
+            before=q.read_bytes()
+            info=verified_snapshot(q);txt=result_text(info)
+            self.assertNotIn(token,txt)
+            self.assertIn("EXPIRED_LEASE_NO_REPLAY",txt)
+            self.assertIn("UNKNOWN",txt)
+            self.assertEqual(q.read_bytes(),before)
+            out=root/"export.json";persist_result({"status":"BASELINE"},out)
+            self.assertEqual(json.loads(out.read_bytes()),{"status":"BASELINE"})
+            with self.assertRaises(FileExistsError):persist_result({"status":"other"},out)
+            self.assertEqual(json.loads(out.read_bytes()),{"status":"BASELINE"})
 
     def test_receipt_json_rejects_nan(self):
         with self.assertRaises(ValueError):result_text({"probability":float("nan")})
