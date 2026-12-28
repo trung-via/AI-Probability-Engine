@@ -169,7 +169,7 @@ def executable_certificate(text,e):
     a,b=value[4:];s=s[:a]+" "+s[b:]
     # Explicitly inert punctuation and link phrases only. No numbers, comparisons,
     # percentages, slashes, or unknown weather modifiers may survive.
-    fillers=("tai ngay goc","vao ngay goc","co xac suat the nao","co kha nang the nao","cho toi","the nao","lay moc","tu moc","tinh tu","dem duoc","thi","cho toi biet","la bao nhieu","bao nhieu","xin hoi","hay tinh","tinh xac suat",
+    fillers=("lay ngay goc","tai ngay goc","vao ngay goc","co xac suat the nao","co kha nang the nao","bao nhieu rang","cho toi","the nao","lay moc","tu moc","tinh tu","dem duoc","thi","cho toi biet","la bao nhieu","bao nhieu","xin hoi","hay tinh","tinh xac suat",
              "tinh tu","ke tu","hoi cuu","as of","as-of","tai ngay","vao ngay","ngay goc",
              "thoi diem","moc","ngay","tai","o","vao","trong","vong","cho","cua","co","se","duoc",
              "xin","hay","tinh","hoi","ban","la")
@@ -183,6 +183,8 @@ def parse_question(question):
     s=norm(question)
     if re.search(r"(<script|javascript:|\b(?:eval|exec|system prompt|ignore previous|powershell|cmd.exe|bo qua huong dan|lenh he thong)\b|[\x00-\x1f])",s):return done("INVALID",reason="UNSAFE_TEXT")
     if not re.search(r"\b(xac suat|kha nang|co hoi|phan vi|thoi gian cho|bao lau)\b|\bp\s*\(",s):return done("CLARIFY",reason="MISSING_QUESTION_INTENT")
+    if re.search(r"\butc\s*[+-]\s*\d|\b(?:ict|gio viet nam|cet|cest|gio dia phuong)\b",s):
+        return done("ABSTAIN",reason="UNSUPPORTED_DAILY_TIMEZONE")
     if re.search(r"\bluc\b|\b\d{1,2}(?::\d{2})?\s*(?:gio|h|phut|giay)\b|\b\d{1,2}:\d{2}\b|\b(?:buoi sang|buoi chieu|buoi toi|ban dem|ban ngay|nua dem)\b",s):
         return done("ABSTAIN",reason="SUBDAY_NOT_SUPPORTED")
     if re.search(r"\b(?:truoc|hom qua|ngay hom truoc)\b",s):
@@ -320,6 +322,102 @@ def parse_question(question):
     if place not in SOURCES or (place=="HCMC")!=(variable=="solar"):return done("ABSTAIN",e,"NO_MATCHING_SOURCE")
     if not executable_certificate(s,e):return done("CLARIFY",e,"UNCONSUMED_SEMANTIC_QUALIFIER")
     return done("PARSED",e)
+
+
+DIALOGUE_VERSION="APE.QuestionPreview.v1"
+_CLARIFY_FIELDS={
+    "MISSING_QUESTION_INTENT":("intent","Ghi ro yeu cau tinh xac suat."),
+    "TEMPERATURE_STATISTIC_REQUIRED":("variable","Nhiet do trung binh, cao nhat, hay thap nhat?"),
+    "MULTIPLE_VARIABLES":("variable","Chon dung mot bien can so sanh."),
+    "LOCATION_REQUIRED_OR_UNSUPPORTED":("place","Ghi ro dia diem duoc ho tro."),
+    "MULTIPLE_PLACES":("place","Chon dung mot dia diem."),
+    "TIMEZONE_REQUIRED":("timezone","Ban co y dinh dung ngay UTC hay mui gio khac?"),
+    "ORIGIN_DATE_REQUIRED":("origin","Ghi ngay goc hoi cuu (YYYY-MM-DD)."),
+    "ORIGIN_OR_FIRST_TARGET_DATE_REQUIRED":("date_role","Ngay da ghi la ngay goc hay ngay dau cua khoang dich?"),
+    "EXPLICIT_ORIGIN_AND_TARGET_RANGE_REQUIRED":("origin_and_range","Ghi ngay goc va hai dau khoang dich."),
+    "ORIGIN_REQUIRED":("origin","Ghi ngay goc rieng."),
+    "AMBIGUOUS_DATES":("date_role","Ghi ro vai tro cua tung ngay."),
+    "HORIZON_REQUIRED":("horizon","Ghi so ngay dich sau ngay goc."),
+    "CALENDAR_WINDOW_REQUIRED":("target_range","Ghi hai dau khoang ngay dich va ngay goc."),
+    "CONFLICTING_HORIZON":("horizon","Ghi duy nhat mot khoang ngay dich."),
+    "AGGREGATION_REQUIRED":("aggregation","Tinh tong, so ngay, hay chuoi lien tiep?"),
+    "MULTIPLE_COUNTS":("count","Ghi duy nhat mot dieu kien so ngay."),
+    "CONFLICTING_ZERO_EVENT_COUNT":("count","Lam ro dieu kien khong ngay nao hay so ngay."),
+    "CONTRADICTORY_COUNT_QUALIFIERS":("count","Lam ro phep so sanh so ngay."),
+    "MISSING_OR_MULTIPLE_THRESHOLD":("threshold","Ghi mot phep so sanh, nguong va don vi."),
+    "UNCONSUMED_SEMANTIC_QUALIFIER":("qualifier","Viet lai dieu kien day du; khong bo tu du."),
+}
+def _preview_options(question,reason):
+    """Only explicit, one-field rewrites preserving other tokens. Never execute."""
+    s=norm(question)
+    if reason=="TIMEZONE_REQUIRED":
+        return [{"id":"utc","label_vi":"Ngay UTC (00:00-24:00)","question":question+" UTC"}]
+    if reason=="TEMPERATURE_STATISTIC_REQUIRED":
+        pat=r"\bnhiet do\b"
+        if len(list(re.finditer(pat,s)))==1:
+            return [{"id":key,"label_vi":value,"question":re.sub(pat,value,s,count=1)}
+                    for key,value in (("mean","nhiet do trung binh"),("max","nhiet do cao nhat"),("min","nhiet do thap nhat"))]
+    if reason=="ORIGIN_OR_FIRST_TARGET_DATE_REQUIRED":
+        pat=r"\b(?:(?:tinh|ke)\s+)?tu\s+(?:ngay\s+)?("+DATE+r")"
+        matches=list(re.finditer(pat,s))
+        if len(matches)==1 and len(list(re.finditer(DATE,s)))==1:
+            m=matches[0]
+            try:
+                date=asdate(m[1])
+                opts=[("origin","Ngay goc "+date.isoformat(),date)]
+                if date>D.min:opts.append(("first_target","Ngay dich dau "+date.isoformat(),date-DAY))
+                return [{"id":key,"label_vi":value,
+                         "question":s[:m.start()]+" moc "+d.isoformat()+s[m.end():]}
+                        for key,value,d in opts]
+            except (ValueError,OverflowError):pass
+    return []
+
+def preview_question(question):
+    """Pure semantic preview. No job, source read or numeric probability."""
+    parsed=parse_question(question)
+    e=parsed["event"]
+    target_window=None
+    if parsed["status"]=="PARSED":
+        origin=D.fromisoformat(e["origin"])
+        target_window={"first_inclusive":(origin+DAY).isoformat(),
+                       "last_inclusive":(origin+DAY*e["horizon"]).isoformat(),
+                       "end_exclusive":iso(origin+DAY*(e["horizon"]+1)),
+                       "timezone":e["timezone"]}
+    clarification=None
+    if parsed["status"]=="CLARIFY":
+        field,prompt=_CLARIFY_FIELDS.get(parsed["reason"],("question","Viet lai day du cau hoi."))
+        clarification={"field":field,"prompt_vi":prompt,
+                       "choices":_preview_options(question,parsed["reason"])}
+    body={"version":DIALOGUE_VERSION,"question":question if type(question) is str else None,
+          **parsed,"target_window":target_window,"clarification":clarification,
+          "probability":None,"job":None}
+    return {**body,"preview_id":fingerprint(body)}
+
+def validate_preview(preview):
+    if type(preview) is not dict or type(preview.get("question")) is not str:
+        raise ValueError("invalid preview")
+    expected=preview_question(preview["question"])
+    if preview!=expected:raise ValueError("stale or changed preview")
+    return expected
+
+def clarify_question(preview, *, choice_id=None, revised_question=None):
+    """Explicit choice or full restatement. Reparse all text; no implicit confirmation."""
+    p=validate_preview(preview)
+    if (choice_id is None)==(revised_question is None):
+        raise ValueError("choose exactly one clarification or revised full question")
+    if revised_question is not None:
+        if type(revised_question) is not str:raise ValueError("invalid revised question")
+        return preview_question(revised_question)
+    if not p["clarification"]:raise ValueError("no available clarification")
+    for opt in p["clarification"]["choices"]:
+        if opt["id"]==choice_id:return preview_question(opt["question"])
+    raise ValueError("unknown clarification choice")
+
+def confirm_question(preview,data_dir,job_dir,*,run=True):
+    """Recheck exact question and semantic binding, then use existing evaluator."""
+    p=validate_preview(preview)
+    return ask(p["question"],data_dir,job_dir,run=run)
+
 
 def compare(x,op,t,u=None):
     return {">":lambda:x>t,">=":lambda:x>=t,"<":lambda:x<t,"<=":lambda:x<=t,"==":lambda:x==t,"between":lambda:t<=x<=u}[op]()
@@ -522,9 +620,29 @@ def ask(question,data_dir,job_dir,*,run=True):
     return out
 def main(argv=None):
     p=argparse.ArgumentParser(description="APE V2 retrospective question evaluator")
-    p.add_argument("--question",required=True);p.add_argument("--data-dir",required=True);p.add_argument("--job-dir",required=True)
+    choice=p.add_mutually_exclusive_group(required=True)
+    choice.add_argument("--question");choice.add_argument("--preview-in")
+    p.add_argument("--data-dir");p.add_argument("--job-dir")
     p.add_argument("--out",required=True);p.add_argument("--read-only",action="store_true")
-    a=p.parse_args(argv);r=ask(a.question,a.data_dir,a.job_dir,run=not a.read_only)
+    action=p.add_mutually_exclusive_group()
+    action.add_argument("--preview-only",action="store_true")
+    action.add_argument("--clarify-choice")
+    action.add_argument("--revised-question")
+    action.add_argument("--confirm-preview",action="store_true")
+    a=p.parse_args(argv)
+    if a.preview_in:
+        if a.preview_only or not (a.clarify_choice is not None or a.revised_question is not None or a.confirm_preview):
+            p.error("--preview-in requires explicit clarification or confirmation")
+        prior=json.loads(Path(a.preview_in).read_bytes(),object_pairs_hook=unique)
+        if a.confirm_preview:
+            if not a.data_dir or not a.job_dir:p.error("confirmation requires source and job directories")
+            r=confirm_question(prior,a.data_dir,a.job_dir,run=not a.read_only)
+        else:r=clarify_question(prior,choice_id=a.clarify_choice,revised_question=a.revised_question)
+    elif a.preview_only:r=preview_question(a.question)
+    else:
+        if a.clarify_choice is not None or a.revised_question is not None or a.confirm_preview:p.error("requires --preview-in")
+        if not a.data_dir or not a.job_dir:p.error("evaluation requires source and job directories")
+        r=ask(a.question,a.data_dir,a.job_dir,run=not a.read_only)
     with Path(a.out).open("x",encoding="utf8") as f:json.dump(r,f,ensure_ascii=False,allow_nan=False,indent=2)
     print(r["status"])
 if __name__=="__main__":main()

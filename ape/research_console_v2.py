@@ -1,6 +1,7 @@
 """Local, no-service question console: all writes delegate to V2's shared evaluator."""
 from __future__ import annotations
 import argparse
+from copy import deepcopy
 import json
 import queue
 import threading
@@ -18,15 +19,61 @@ CYCLE1 = ("PROSPECTIVE-02 Cycle 1 đã phát hành: 84 vị trí, 70 FORECAST, 1
           "Biên nhận gốc (chỉ đọc): https://github.com/trung-via/AI-Probability-Engine/"
           "issues/13#issuecomment-8125079027")
 
-def ask_shared(question, data_dir, job_dir, *, run=True):
+def freeze_binding(value):
+    """Parse explicit four-field attachment reference; never invent matching pins."""
+    if value is None or value=="":return None
+    if isinstance(value,str):
+        def unique(pairs):
+            out={}
+            for k,v in pairs:
+                if k in out:raise ValueError("duplicate freeze binding key")
+                out[k]=v
+            return out
+        value=json.loads(value,object_pairs_hook=unique)
+    if not isinstance(value,dict) or set(value)!={"url","job_id","checkpoint_sha256","hypothesis_sha256"}:
+        raise ValueError("freeze binding needs url, job_id, checkpoint_sha256, hypothesis_sha256")
+    if not isinstance(value["url"],str) or not value["url"].startswith("https://github.com/") or any(
+        not isinstance(value[k],str) or re.fullmatch("[0-9a-f]{64}",value[k]) is None
+        for k in ("job_id","checkpoint_sha256","hypothesis_sha256")):
+        raise ValueError("invalid freeze binding")
+    return deepcopy(value)
+
+
+def ask_shared(question, data_dir, job_dir, *, run=True, mode="baseline", preview=None, freeze_ref=None):
     # Lazy import keeps Foundation and UI contract tests usable without optional GUI.
     from .probability_question_v2 import ask
-    return ask(question, data_dir, job_dir, run=run)
+    if mode not in ("baseline", "research"):
+        raise ValueError("unsupported question mode")
+    if preview is not None:
+        from .probability_question_v2 import validate_preview
+        bound = validate_preview(preview)
+        if bound["question"] != question or bound["status"] != "PARSED":
+            raise ValueError("preview is not a confirmed exact parsed question")
+    if mode == "baseline":
+        if freeze_ref is not None:
+            raise ValueError("research freeze reference only in research mode")
+        return ask(question, data_dir, job_dir, run=run)
+    from .probability_question_research import ask_research
+    return ask_research(question, data_dir, job_dir, run=run, freeze_ref=freeze_binding(freeze_ref))
 
 def result_text(result):
     if not isinstance(result, dict):
         raise ValueError("question evaluator must return an object")
-    return json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False)
+    def redact(v):
+        if isinstance(v, dict):
+            out={}
+            for k,x in v.items():
+                if k in ("lease","lease_token","token"):continue
+                if k=="failures" and isinstance(x,dict):
+                    out[k]={jid:{"status":"UNKNOWN","reason":(
+                        "EXPIRED_LEASE_NO_REPLAY" if isinstance(v,dict) and v.get("reason") in
+                        ("EXPIRED_LEASE_NO_REPLAY","expired START; no replay","expired lease; no replay")
+                        else "UNKNOWN_EFFECT_REDACTED")} for jid,v in x.items()}
+                else:out[k]=redact(x)
+            return out
+        if isinstance(v,list):return [redact(x) for x in v]
+        return v
+    return json.dumps(redact(result), ensure_ascii=False, indent=2, allow_nan=False)
 
 def verified_snapshot(path):
     """Read one explicitly historical Supervisor ledger in a single SQLite RO transaction.
@@ -112,6 +159,17 @@ def verified_snapshot(path):
                           "code_scope":"historical; paired, not a claim of superiority",
                           "scope":next((src["scope"] for src in out["sources"] if src["receipt_id"]==receipt["receipt_id"]),None),
                           "groups":result["comparison_groups"]})
+            out["research_stages"]=[]
+            if version!=tech.VERSION:
+                for kind in sup.JOBS:
+                    receipt=state["receipts"].get(kind)
+                    status=("EXECUTED" if receipt else "RUNNING_UNRECONCILED" if live and live["kind"]==kind
+                            else "UNAVAILABLE")
+                    stage={"kind":kind,"state":status,"receipt_id":receipt["receipt_id"] if receipt else None}
+                    if receipt:
+                        stage.update(elapsed_ms=receipt["elapsed_ms"],decision=receipt["result"].get("decision"))
+                        if kind=="G2_HYPOTHESIS":stage["candidate"]=receipt["result"].get("candidate")
+                    out["research_stages"].append(stage)
             return out
     except FileNotFoundError:
         return {**out,"state":"UNAVAILABLE","reason":"Historical ledger not found."}
@@ -146,7 +204,7 @@ def live_sections(paths):
     return {
       "research":format_rows("Supervisor read-only / local verified ledger (not independent source authentication)",
                  ("queue_status","event_count","reserved_jobs","actual_fits_completed","elapsed_ms_completed","active_job",
-                  "next_job","failures","resource_observation","resource_note","receipt_ids"),None),
+                  "next_job","failures","resource_observation","resource_note","receipt_ids","research_stages"),None),
       "capabilities":format_rows("Formula/model comparisons / matched historical cohorts",("comparisons",),"comparisons"),
       "learning":format_rows("Actual MEMORY receipt / transfer gain, not causal ablation",("memory",),"memory"),
       "data":format_rows("Recorded source provenance / availability and receipt binding",("sources",),"sources")
@@ -210,27 +268,32 @@ class ConsoleController:
         self._worker=None
         self._reader=None
         self._request=None
+        self._options={}
         self._token=0
     @property
     def active(self):
         return self._worker is not None
-    def submit(self, question):
+    def submit(self, question, *, mode="baseline", preview=None, freeze_ref=None):
         if self.active:
             return False
         if not isinstance(question,str) or not question.strip():
             raise ValueError("empty question")
         self._request=question.strip()
         request=self._request
+        self._options = {}
+        if mode!="baseline" or preview is not None or freeze_ref is not None:
+            self._options = {"mode":mode,"preview":deepcopy(preview),"freeze_ref":freeze_ref}
+        options=deepcopy(self._options)
         self._token+=1
         token=self._token
         def work():
             try:
-                result=self.evaluator(request,self.data_dir,self.job_dir,run=True)
+                result=self.evaluator(request,self.data_dir,self.job_dir,run=True,**options)
                 result_text(result)
                 self._messages.put((token,"RESULT",result))
             except Exception as exc:
                 # Unknown effects must not trigger automatic retries.
-                self._messages.put((token,"ERROR",{"type":type(exc).__name__,"message":str(exc)[:600]}))
+                self._messages.put((token,"ERROR",{"type":type(exc).__name__,"message":"Unknown effect; reconcile before retry."}))
         self._worker=threading.Thread(target=work,daemon=False)
         self._worker.start()
         return True
@@ -238,10 +301,11 @@ class ConsoleController:
         """Only query a read-only evaluator path for the last submitted request."""
         if self._request is None or self._reader is not None:return False
         request=self._request
+        options=deepcopy(self._options)
         token=self._token
         def read():
             try:
-                result=self.evaluator(request,self.data_dir,self.job_dir,run=False)
+                result=self.evaluator(request,self.data_dir,self.job_dir,run=False,**options)
                 result_text(result)
                 self._messages.put((token,"STATUS",result))
             except Exception as exc:
@@ -266,12 +330,30 @@ def main(argv=None):
     p.add_argument("--job-dir",required=True)
     p.add_argument("--research-summary")
     p.add_argument("--historical-ledger",action="append",default=[],help="Explicit public historical Supervisor V2 ledger; never a prospective ledger.")
+    p.add_argument("--mode",choices=("baseline","research"),default="baseline")
+    p.add_argument("--freeze-ref",help="JSON freeze binding {url,job_id,checkpoint_sha256,hypothesis_sha256}; no automatic attach.")
+    p.add_argument("--question",help="CLI-only exact question; shared evaluator, no GUI.")
+    p.add_argument("--read-only",action="store_true",help="CLI --question status only; never start a job.")
     p.add_argument("--demo-question",help="Optional one-time local reproducible GUI demonstration.")
     p.add_argument("--result-out",help="Exclusive-create JSON receipt of the next GUI result.")
     p.add_argument("--exit-after-result",action="store_true",help="For unattended local smoke test only.")
     a=p.parse_args(argv)
     if a.exit_after_result and not a.demo_question: p.error("--exit-after-result requires --demo-question")
     if a.result_out and Path(a.result_out).exists():p.error("result-out already exists")
+    if a.read_only and not a.question:p.error("--read-only requires --question")
+    if a.question:
+        if a.demo_question or a.exit_after_result:p.error("--question is CLI-only")
+        from .probability_question_v2 import preview_question
+        preview=preview_question(a.question.strip())
+        if preview["status"]!="PARSED":result=preview
+        else:
+            try:
+                result=ask_shared(preview["question"],a.data_dir,a.job_dir,run=not a.read_only,
+                                  mode=a.mode,preview=preview,freeze_ref=freeze_binding(a.freeze_ref))
+            except ValueError:p.error("invalid question or research freeze binding")
+        if a.result_out:persist_result(result,a.result_out)
+        else:print(result_text(result))
+        return
     summaries=summary_sections(a.research_summary,historical_ledgers=historical_paths(a.job_dir,a.historical_ledger),tolerate_manual_errors=True)
     import tkinter as tk
     from tkinter import ttk, messagebox
@@ -313,12 +395,48 @@ def main(argv=None):
     show(viewer(pages[5]),CYCLE1+"\n\nChỉ hiển thị biên nhận bất biến; không đụng lịch gốc hay dữ liệu outcome.")
     ttk.Label(pages[0],text="Nhập câu hỏi có miền, đơn vị, mốc và horizon được hỗ trợ:").pack(anchor="w",padx=14,pady=(12,4))
     query=tk.Text(pages[0],height=3,font=("Segoe UI",12),wrap="word");query.pack(fill="x",padx=14,pady=4)
+    settings=ttk.Frame(pages[0]);settings.pack(fill="x",padx=14)
+    ttk.Label(settings,text="Historical mode").pack(side="left")
+    mode=tk.StringVar(value=a.mode)
+    ttk.Combobox(settings,values=("baseline","research"),state="readonly",textvariable=mode,width=12).pack(side="left",padx=6)
+    ttk.Label(settings,text="Research freeze JSON (optional)").pack(side="left")
+    freeze=tk.StringVar(value=a.freeze_ref or "")
+    ttk.Entry(settings,textvariable=freeze).pack(side="left",fill="x",expand=True)
     status=tk.StringVar(value="Sẵn sàng · chưa tạo job")
     controls=ttk.Frame(pages[0]);controls.pack(fill="x",padx=14,pady=5)
     ttk.Label(controls,textvariable=status,wraplength=760).pack(side="left",fill="x",expand=True)
     answer=viewer(pages[0],5);receipt=viewer(pages[0],12)
     controller=ConsoleController(a.data_dir,a.job_dir)
     last_result=None
+    pending_preview=None
+    pending_options=None
+    choices={}
+    choice=tk.StringVar()
+    choice_box=ttk.Combobox(settings,state="readonly",textvariable=choice,width=27)
+    choice_box.pack(side="right",padx=4)
+    def show_preview(p):
+        nonlocal pending_preview,pending_options,choices,last_result
+        last_result=None
+        pending_preview=p
+        pending_options=(mode.get(),freeze.get().strip() or None)
+        choices={c["label_vi"]:c["id"] for c in (p.get("clarification") or {}).get("choices",[])}
+        choice_box.configure(values=list(choices));choice.set("")
+        show(answer,(p.get("clarification") or {}).get("prompt_vi") or str(p["status"])+" - inspect normalized event before confirming.")
+        show(receipt,result_text(p))
+        submit_button.state(["!disabled"] if p["status"]=="PARSED" else ["disabled"])
+        status.set("PREVIEW / no job")
+    def preview():
+        if controller.active:return
+        from .probability_question_v2 import preview_question
+        show_preview(preview_question(query.get("1.0","end").strip()))
+    def clarify(_event=None):
+        if controller.active or pending_preview is None:return
+        if query.get("1.0","end").strip()!=pending_preview["question"]:return
+        from .probability_question_v2 import clarify_question
+        if choice.get() not in choices:return
+        revised=clarify_question(pending_preview,choice_id=choices[choice.get()])
+        query.delete("1.0","end");query.insert("1.0",revised["question"]);show_preview(revised)
+    choice_box.bind("<<ComboboxSelected>>",clarify)
     out_path=Path(a.result_out) if a.result_out else None
     def open_receipt():
         if last_result is not None:show(receipt,result_text(last_result))
@@ -326,15 +444,22 @@ def main(argv=None):
     def submit():
         nonlocal last_result
         try:
-            if not controller.submit(query.get("1.0","end").strip()):return
+            q=query.get("1.0","end").strip()
+            opts=(mode.get(),freeze.get().strip() or None)
+            if pending_preview is None or pending_preview["question"]!=q or pending_options!=opts or pending_preview["status"]!="PARSED":
+                preview()
+                status.set("Preview changed - confirm exact parsed event; no job yet.")
+                return
+            if not controller.submit(q,mode=opts[0],preview=pending_preview,freeze_ref=freeze_binding(opts[1])):return
             last_result=None
             status.set("SUBMITTED — đang kiểm tra nguồn/job; không tự lặp")
             show(answer,"Đang chạy evaluator cùng CLI. Chờ biên nhận thực.")
             show(receipt,"Chưa có receipt.")
             submit_button.state(["disabled"])
-        except Exception as exc:messagebox.showerror("Câu hỏi",str(exc))
+        except Exception:messagebox.showerror("Câu hỏi","Invalid preview or research freeze binding; no automatic replay.")
     submit_button=ttk.Button(controls,text="Hỏi APE",command=submit);submit_button.pack(side="right",padx=4)
     ttk.Button(controls,text="Đọc trạng thái",command=controller.read_status).pack(side="right",padx=4)
+    ttk.Button(controls,text="Preview / clarify",command=preview).pack(side="right",padx=4)
     def poll():
         nonlocal last_result,out_path
         for kind,value in controller.drain():
@@ -370,6 +495,14 @@ def main(argv=None):
     win.protocol("WM_DELETE_WINDOW",close)
     win.after(100,poll)
     if a.demo_question:
-        query.insert("1.0",a.demo_question);win.after(250,submit)
+        query.insert("1.0",a.demo_question)
+        def demo():
+            preview()
+            if pending_preview["status"]=="PARSED":
+                submit()
+            else:
+                if out_path is not None:persist_result(pending_preview,out_path)
+                if a.exit_after_result:win.after(300,win.destroy)
+        win.after(250,demo)
     win.mainloop()
 if __name__=="__main__":main()
