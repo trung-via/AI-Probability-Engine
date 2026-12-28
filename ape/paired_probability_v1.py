@@ -214,6 +214,8 @@ def derive(event,baseline,report,receipt_id,*,research_selection=False):
     verifier; this additionally binds the exact event and checks temporal
     separation for candidate calibration. No data retrieval or write.
     """
+    if research_selection and (event.get("aggregation")!="daily" or event.get("horizon")!=1 or event.get("timezone")!="UTC"):
+        _fail("PAIR_RESEARCH_SAMPLED_DAILY_ONLY")
     query=_time(baseline["as_of"])
     if query.date()!=date.fromisoformat(event["origin"]):
         _fail("PAIR_QUERY_DATE_MISMATCH")

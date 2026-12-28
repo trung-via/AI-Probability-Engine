@@ -9,7 +9,7 @@ from ape import probability_question_v2 as q
 CODE="a"*64
 def data():
     event={"place":"DE_BILT","variable":"temperature_min","origin":"2023-10-05","horizon":1,
-           "aggregation":"daily","comparison":"<","threshold":6.4}
+           "aggregation":"daily","timezone":"UTC","comparison":"<","threshold":6.4}
     origin=date.fromisoformat(event["origin"])
     def target(d,i):
         return {"target_id":f"q{i}","series_id":event["place"],"spec":{"kind":"binary"},
@@ -168,6 +168,12 @@ class ResearchSelectionTests(unittest.TestCase):
         for k in ("selected_model_id","selected_p","selection_slice_sha256","selection_brier"):
             self.assertEqual(first[k],second[k])
         self.assertNotEqual(first["validation"]["evaluation_sha256"],second["validation"]["evaluation_sha256"])
+    def test_research_selection_scope_rejects_non_daily(self):
+        for delta in ({"horizon":7},{"aggregation":"count"},{"timezone":"ICT"}):
+            event,baseline,report=self.fixture()
+            with self.assertRaisesRegex(p.PairUnavailable,"PAIR_RESEARCH_SAMPLED_DAILY_ONLY"):
+                p.derive({**event,**delta},baseline,report,"3"*64,research_selection=True)
+
     def test_native_mismatch_refuses_research_only(self):
         x=self.fixture()
         last=x[2]["issuances"][-1]
