@@ -49,3 +49,28 @@ The caller must invalidate its current preview on any text edit and display the 
 `validate_preview(preview)` checks the whole preview against fresh parsing. `confirm_question(preview, data_dir, job_dir, run=True)` verifies and delegates to the unchanged shared baseline `ask`, including data/semantic/receipt checks; `run=False` is read-only. An honest nonparsed preview returns refusal, never a job. Old direct ask remains compatible. A parsed preview is not readiness; availability and sufficient history remain independently checked.
 
 The CLI preserves the old direct mode and adds explicit `--question ... --preview-only --out preview.json`, `--preview-in preview.json --clarify-choice first_target --out clarified.json` (or `--revised-question FULL_TEXT`), and `--preview-in clarified.json --confirm-preview --data-dir PACK --job-dir JOBS --out result.json`. No effect unless the last confirmation reaches existing semantic and source admission.
+
+## P390 REAL29: bounded dialogue state
+
+`begin_dialogue(question)` and `dialogue_turn(state, reply)` support finite explicit short answers:
+UTC, temperature statistic, ambiguous date role, missing exact date/place/horizon,
+aggregation and threshold; corrections written as "doi/sua nguong/ngay goc/dia
+diem/bien thanh VALUE" preserve other tokens and are reparsed. Full explicit
+new intent starts a fresh field-provenance chain. Bare negation/cancellation
+removes confirmation authority; further short fragments cannot revive cancelled
+intent. Unresolved reply blocks confirmation, rather than falling back to a prior
+parsed event. A short answer can still produce CLARIFY or ABSTAIN. Compound,
+unsupported or contradictory semantics never become ready by stripping tokens.
+
+State contains initial text, bounded reply history, exact preview,
+field_provenance (value, source turn, type and most recent validation turn),
+status, reason, and current confirmation ID. Field provenance identifies text
+turns, not independent source authentication; derived values rely on the finite
+parser and combined question. `validate_dialogue` replays bounded dialogue state
+and compares the entire canonical object. `confirm_dialogue(state,
+confirmation_id, data_dir, job_dir, run=...)` verifies the current ID and READY_TO_CONFIRM,
+then reuses the baseline evaluator and all source guards. Caller must retain latest
+state; a stateless old state is not a revocation database. No default change,
+provider, LLM, job or probability from the dialogue layer.
+
+CLI: \`--question FULL_TEXT --dialogue-start --out state.json\`; \`--dialogue-in state.json --reply SHORT_TEXT --out next.json\`; \`--dialogue-in next.json --confirm-dialogue EXACT_CURRENT_ID --data-dir PACK --job-dir JOBS --out result.json\`. Explicit full restatement is required after an unresolved reply, so subsequent partial correction cannot revive an ambiguous old intent.

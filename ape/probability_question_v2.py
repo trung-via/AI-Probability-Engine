@@ -169,7 +169,7 @@ def executable_certificate(text,e):
     a,b=value[4:];s=s[:a]+" "+s[b:]
     # Explicitly inert punctuation and link phrases only. No numbers, comparisons,
     # percentages, slashes, or unknown weather modifiers may survive.
-    fillers=("lay ngay goc","tai ngay goc","vao ngay goc","co xac suat the nao","co kha nang the nao","bao nhieu rang","cho toi","the nao","lay moc","tu moc","tinh tu","dem duoc","thi","cho toi biet","la bao nhieu","bao nhieu","xin hoi","hay tinh","tinh xac suat",
+    fillers=("lay ngay goc","tai ngay goc","vao ngay goc","co xac suat the nao","co kha nang the nao","bao nhieu rang","voi xac suat","cho toi","the nao","lay moc","tu moc","tinh tu","dem duoc","thi","cho toi biet","la bao nhieu","bao nhieu","xin hoi","hay tinh","tinh xac suat",
              "tinh tu","ke tu","hoi cuu","as of","as-of","tai ngay","vao ngay","ngay goc",
              "thoi diem","moc","ngay","tai","o","vao","trong","vong","cho","cua","co","se","duoc",
              "xin","hay","tinh","hoi","ban","la")
@@ -177,10 +177,30 @@ def executable_certificate(text,e):
     s=re.sub(r"[\s,.?!:;()]+","",s)
     return not s
 
+def _canonical_question_phrases(s):
+    # Explicit date roles / semantic equivalents; not an arbitrary paraphraser.
+    s=re.sub(r"\bngay (?:lien )?sau\s+("+DATE+r")",r"moc \1 ngay hom sau",s)
+    if len(list(re.finditer(DATE,s)))==1 and re.search(r"\bngay goc\s+"+DATE,s):
+        s=re.sub(r"\bngay sau do\b","ngay hom sau",s)
+    s=re.sub(r"\b(\d{1,2}) ngay tiep sau\b",r"\1 ngay tiep theo",s)
+    s=re.sub(r"\btrong (vong )?(\d{1,2}|mot) tuan tiep theo\b",r"trong \1\2 tuan",s)
+    s=re.sub(r"\bvoi ngay goc(?=\s+"+DATE+r")","tai ngay goc",s)
+    s=re.sub(r"\bmoc phat hanh la(?=\s+"+DATE+r")","moc",s)
+    s=re.sub(r"\bxuat phat ngay(?=\s+"+DATE+r")","moc",s)
+    s=re.sub(r"\b(?<!ngay )goc(?=\s+"+DATE+r")","ngay goc",s)
+    s=re.sub(r"\btinh theo (utc|gmt)\b",r"\1",s)
+    s=re.sub(r"\bnam (tren|duoi)(?=\s+"+NUM+r"\s*"+UNITS+r")",r"\1",s)
+    s=re.sub(r"\bdat it nhat(?=\s+"+NUM+r"\s*"+UNITS+r")","it nhat",s)
+    s=re.sub(r"\b(?:bao gom hai dau|ke ca hai bien)\b","bao gom ca hai dau",s)
+    s=re.sub(r"\bvao ngay hom sau khong(?=\s*\?\s*moc\s+"+DATE+r")","vao ngay hom sau",s)
+    s=re.sub(r"\bvoi xac suat\b","xac suat",s)
+    s=re.sub(r"\btrong (vong )?(\d{1,2}) ngay sau ngay goc(?=\s+"+DATE+r")",r"trong \1\2 ngay tiep theo ngay goc",s)
+    return s
+
 def parse_question(question):
     def done(status,event=None,reason=None):return {"status":status,"event":event,"reason":reason}
     if type(question) is not str or not 1<=len(question)<=1200:return done("INVALID",reason="INVALID_INPUT")
-    s=norm(question)
+    s=_canonical_question_phrases(norm(question))
     if re.search(r"(<script|javascript:|\b(?:eval|exec|system prompt|ignore previous|powershell|cmd.exe|bo qua huong dan|lenh he thong)\b|[\x00-\x1f])",s):return done("INVALID",reason="UNSAFE_TEXT")
     if not re.search(r"\b(xac suat|kha nang|co hoi|phan vi|thoi gian cho|bao lau)\b|\bp\s*\(",s):return done("CLARIFY",reason="MISSING_QUESTION_INTENT")
     if re.search(r"\butc\s*[+-]\s*\d|\b(?:ict|gio viet nam|cet|cest|gio dia phuong)\b",s):
@@ -419,6 +439,162 @@ def confirm_question(preview,data_dir,job_dir,*,run=True):
     return ask(p["question"],data_dir,job_dir,run=run)
 
 
+
+DIALOGUE_STATE_VERSION="APE.QuestionDialogue.v1"
+_MAX_DIALOGUE_REPLIES=8
+
+def _short_rewrite(preview, reply):
+    """Return explicitly revised full text, or None. No implicit old intent."""
+    s=norm(reply)
+    q=preview["question"]
+    text=norm(q)
+    reason=preview["reason"]
+    if re.match(r"^(?:xac suat|kha nang|co hoi|phan vi|p\s*\()",s):
+        return reply
+    changed=re.sub(r"^(?:doi y|thay doi yeu cau)\s*[:,]?\s*","",s)
+    if changed!=s and re.match(r"^(?:xac suat|kha nang|co hoi|phan vi|p\s*\()",changed):
+        return changed
+    # Negative answer with actual explicit correction can still propose a new preview.
+    s=re.sub(r"^khong\s*[,;:]\s*","",s)
+    clar=preview["clarification"]
+    if clar:
+        aliases={"utc":("utc","gio utc","gmt","gio gmt"),
+                 "origin":("ngay goc","la ngay goc","moc","moc hoi cuu"),
+                 "first_target":("ngay dich dau","ngay dau","ngay dau khoang dich","ngay dau cua khoang dich"),
+                 "mean":("trung binh","binh quan","nhiet do trung binh"),
+                 "max":("cao nhat","toi da","nhiet do cao nhat"),
+                 "min":("thap nhat","toi thieu","nhiet do thap nhat")}
+        for opt in clar["choices"]:
+            if s==opt["id"] or s in aliases.get(opt["id"],()):
+                return opt["question"]
+        if reason=="ORIGIN_DATE_REQUIRED":
+            m=re.fullmatch(r"(?:ngay goc\s+|moc\s+)?("+DATE+r")",s)
+            if m:return q+" moc "+m[1]
+        if reason=="LOCATION_REQUIRED_OR_UNSUPPORTED" and any(s in a for a in PLACES.values()):
+            return q+" tai "+s
+        if reason=="HORIZON_REQUIRED":
+            m=re.fullmatch(r"(\d{1,2})\s*ngay(?:\s+tiep theo)?",s)
+            if m:return q+" trong "+m[1]+" ngay"
+            if s=="ngay mai":return q+" ngay mai"
+        if reason=="AGGREGATION_REQUIRED" and s in ("tong","cong don","tich luy","moi ngay","tat ca","bat ky ngay nao"):
+            return q+" "+s
+        if reason=="MISSING_OR_MULTIPLE_THRESHOLD" and re.fullmatch(r"(?:vuot|tren|duoi|bang|khong qua|it nhat|>=|<=|>|<|=)\s*"+NUM+r"\s*"+UNITS,s):
+            return q+" "+s
+    # Single-field correction only against an already unambiguous, supported event.
+    if preview["status"]!="PARSED":return None
+    e=preview["event"]
+    m=re.fullmatch(r"(?:doi|sua)\s+(nguong|ngay goc|dia diem|bien)\s+(?:thanh\s+)?(.+)",s)
+    if not m:return None
+    field,value=m.groups()
+    candidate=None
+    allowed=set()
+    if field=="nguong" and e["comparison"]!="between":
+        if not re.fullmatch(NUM+r"\s*"+UNITS,value):return None
+        old,err=cmp_parse(re.sub(DATE," ",text),e["variable"],e["aggregation"],with_span=True)
+        # Find threshold spans on exact original text, not on date-stripped offsets.
+        whole,err2=cmp_parse(text,e["variable"],e["aggregation"],with_span=True)
+        if err or err2 or whole[:4]!=old[:4] or whole[:4]!=(e["comparison"],e["threshold"],e["upper"],e["unit"]):return None
+        a,b=whole[4:]
+        candidate=text[:a]+" "+e["comparison"]+" "+value+" "+text[b:]
+        allowed={"threshold","unit"}
+    elif field=="ngay goc":
+        matches=list(re.finditer(DATE,text))
+        if len(matches)!=1 or not re.fullmatch(DATE,value):return None
+        a,b=matches[0].span()
+        candidate=text[:a]+value+text[b:]
+        allowed={"origin"}
+    elif field in ("dia diem","bien"):
+        table,key=(PLACES,"place") if field=="dia diem" else (VARS,"variable")
+        if not any(value in aliases for aliases in table.values()):return None
+        pat=r"(?<![\w])(?:"+"|".join(re.escape(x) for x in sorted(table[e[key]],key=len,reverse=True))+r")(?![\w])"
+        matches=list(re.finditer(pat,text))
+        if len(matches)!=1:return None
+        a,b=matches[0].span()
+        candidate=text[:a]+value+text[b:]
+        allowed={key}
+    if candidate is None:return None
+    revised=parse_question(candidate)
+    if revised["status"]!="PARSED":
+        # Full rewritten statement is still explicit and may legitimately abstain.
+        return candidate
+    if any(v!=revised["event"].get(k) for k,v in e.items() if k not in allowed):
+        return None
+    return candidate
+
+def _dialogue_body(question,replies):
+    preview=preview_question(question)
+    field_turns={}
+    started=0
+    def remember(p,i,previous):
+        e=p["event"] or {}
+        # Preserve origin of explicitly changed fields and disclose composite
+        # provenance where the parser could not extract a full earlier event.
+        return {k:{"value":v,"turn":field_turns.get(k,started),
+                   "kind":"EXPLICIT_CORRECTION" if k in field_turns else "PARSED_FROM_QUESTION",
+                   "validated_at_turn":i}
+                for k,v in e.items() if v is not None}
+    fields=remember(preview,0,{})
+    status="READY_TO_CONFIRM" if preview["status"]=="PARSED" else "NOT_READY"
+    reason=preview["reason"]
+    for i,reply in enumerate(replies,1):
+        if norm(reply) in ("khong","huy","dung","thoi","khong tinh","huy yeu cau","bo qua"):
+            status="CANCELLED";reason="USER_CANCELLED";continue
+        full=bool(re.match(r"^(?:xac suat|kha nang|co hoi|phan vi|p\s*\(|doi y|thay doi yeu cau)",norm(reply)))
+        if (status=="CANCELLED" or reason=="SHORT_REPLY_UNRESOLVED") and not full:continue
+        rewritten=_short_rewrite(preview,reply)
+        if rewritten is None:
+            if status!="CANCELLED":status="NOT_READY";reason="SHORT_REPLY_UNRESOLVED"
+            continue
+        p=preview_question(rewritten)
+        if full:
+            started=i;field_turns={}
+        else:
+            old=preview["event"] or {};new=p["event"] or {}
+            field=(preview["clarification"] or {}).get("field")
+            by_field={"date_role":("origin",),"origin":("origin",),"variable":("variable",),
+                      "timezone":("timezone",),"place":("place",),"horizon":("horizon","aggregation"),
+                      "aggregation":("aggregation","count","count_comparison"),"threshold":("threshold","comparison","unit")}
+            for k in by_field.get(field,()):field_turns[k]=i
+            for k,v in new.items():
+                if k in old and v!=old[k]:field_turns[k]=i
+        fields=remember(p,i,fields)
+        preview=p
+        status="READY_TO_CONFIRM" if p["status"]=="PARSED" else "NOT_READY"
+        reason=p["reason"]
+    body={"version":DIALOGUE_STATE_VERSION,"initial_question":question,"replies":list(replies),
+          "preview":preview,"field_provenance":fields,"status":status,"reason":reason,
+          "probability":None,"job":None}
+    token=fingerprint(body) if status=="READY_TO_CONFIRM" else None
+    body["confirmation_id"]=token
+    return {**body,"state_id":fingerprint(body)}
+
+def begin_dialogue(question):
+    if type(question) is not str or not 1<=len(question)<=1200:raise ValueError("invalid dialogue text")
+    return _dialogue_body(question,[])
+
+def validate_dialogue(state):
+    if type(state) is not dict or type(state.get("initial_question")) is not str or not 1<=len(state["initial_question"])<=1200:
+        raise ValueError("invalid dialogue")
+    replies=state.get("replies")
+    if type(replies) is not list or len(replies)>_MAX_DIALOGUE_REPLIES or any(type(t) is not str or not 1<=len(t)<=1200 for t in replies):
+        raise ValueError("invalid dialogue replies")
+    expected=_dialogue_body(state["initial_question"],replies)
+    if state!=expected:raise ValueError("stale or changed dialogue")
+    return expected
+
+def dialogue_turn(state,reply):
+    current=validate_dialogue(state)
+    if type(reply) is not str or not 1<=len(reply)<=1200 or len(current["replies"])>=_MAX_DIALOGUE_REPLIES:
+        raise ValueError("invalid or excessive dialogue turn")
+    return _dialogue_body(current["initial_question"],current["replies"]+[reply])
+
+def confirm_dialogue(state,confirmation_id,data_dir,job_dir,*,run=True):
+    current=validate_dialogue(state)
+    if current["status"]!="READY_TO_CONFIRM" or confirmation_id!=current["confirmation_id"]:
+        raise ValueError("dialogue not ready or confirmation superseded")
+    return confirm_question(current["preview"],data_dir,job_dir,run=run)
+
+
 def compare(x,op,t,u=None):
     return {">":lambda:x>t,">=":lambda:x>=t,"<":lambda:x<t,"<=":lambda:x<=t,"==":lambda:x==t,"between":lambda:t<=x<=u}[op]()
 def label(e,values,origin):
@@ -621,7 +797,7 @@ def ask(question,data_dir,job_dir,*,run=True):
 def main(argv=None):
     p=argparse.ArgumentParser(description="APE V2 retrospective question evaluator")
     choice=p.add_mutually_exclusive_group(required=True)
-    choice.add_argument("--question");choice.add_argument("--preview-in")
+    choice.add_argument("--question");choice.add_argument("--preview-in");choice.add_argument("--dialogue-in")
     p.add_argument("--data-dir");p.add_argument("--job-dir")
     p.add_argument("--out",required=True);p.add_argument("--read-only",action="store_true")
     action=p.add_mutually_exclusive_group()
@@ -629,8 +805,22 @@ def main(argv=None):
     action.add_argument("--clarify-choice")
     action.add_argument("--revised-question")
     action.add_argument("--confirm-preview",action="store_true")
+    action.add_argument("--dialogue-start",action="store_true")
+    action.add_argument("--reply")
+    action.add_argument("--confirm-dialogue")
     a=p.parse_args(argv)
-    if a.preview_in:
+    if a.dialogue_in:
+        if a.reply is None and a.confirm_dialogue is None:p.error("--dialogue-in requires explicit reply or confirmation ID")
+        prior=json.loads(Path(a.dialogue_in).read_bytes(),object_pairs_hook=unique)
+        if a.reply is not None:r=dialogue_turn(prior,a.reply)
+        else:
+            if not a.data_dir or not a.job_dir:p.error("confirmation requires source and job directories")
+            r=confirm_dialogue(prior,a.confirm_dialogue,a.data_dir,a.job_dir,run=not a.read_only)
+    elif a.reply is not None or a.confirm_dialogue is not None:p.error("requires --dialogue-in")
+    elif a.dialogue_start:
+        if a.question is None:p.error("--dialogue-start requires --question")
+        r=begin_dialogue(a.question)
+    elif a.preview_in:
         if a.preview_only or not (a.clarify_choice is not None or a.revised_question is not None or a.confirm_preview):
             p.error("--preview-in requires explicit clarification or confirmation")
         prior=json.loads(Path(a.preview_in).read_bytes(),object_pairs_hook=unique)

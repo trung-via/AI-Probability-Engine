@@ -339,3 +339,90 @@ class TestDialogue(unittest.TestCase):
    self.assertEqual(json.loads(b.read_bytes())["event"]["origin"],"2023-11-30")
    self.assertEqual(json.loads(c.read_bytes())["status"],"ABSTAIN")
    self.assertFalse(jobs.exists())
+
+class TestP390Dialogue(unittest.TestCase):
+ def sample(self):
+  return "Xac suat nhiet do trung binh Bern UTC ngay mai vuot 10 C tai 2023-12-01?"
+ def test_short_answers_and_provenance(self):
+  s=v.begin_dialogue("Xac suat nhiet do Bern ngay mai vuot 10 C tai 2023-12-01?")
+  self.assertEqual(s["status"],"NOT_READY")
+  s=v.dialogue_turn(s,"trung binh")
+  self.assertEqual(s["reason"],"TIMEZONE_REQUIRED")
+  s=v.dialogue_turn(s,"UTC")
+  self.assertEqual(s["status"],"READY_TO_CONFIRM")
+  self.assertEqual(s["field_provenance"]["variable"]["turn"],1)
+  self.assertEqual(s["field_provenance"]["timezone"]["turn"],2)
+  self.assertEqual(s["field_provenance"]["threshold"]["turn"],0)
+  self.assertEqual(s,v.validate_dialogue(s))
+  self.assertIsNone(s["probability"]);self.assertIsNone(s["job"])
+ def test_missing_date_location_horizon_threshold(self):
+  for q,answer,field,value in (
+    ("Xac suat luong mua De Bilt UTC ngay mai vuot 3 mm?","2023-12-01","origin","2023-12-01"),
+    ("Xac suat luong mua UTC ngay mai vuot 3 mm tai 2023-12-01?","De Bilt","place","DE_BILT"),
+    ("Xac suat luong mua De Bilt UTC vuot 3 mm tai 2023-12-01?","ngay mai","horizon",1),
+    ("Xac suat luong mua De Bilt UTC ngay mai tai 2023-12-01?","vuot 3 mm","threshold",3.)):
+   r=v.dialogue_turn(v.begin_dialogue(q),answer)
+   self.assertEqual(r["status"],"READY_TO_CONFIRM",r)
+   self.assertEqual(r["preview"]["event"][field],value)
+ def test_single_field_change_invalidates_old_confirmation(self):
+  s=v.begin_dialogue(self.sample());old=s["confirmation_id"]
+  n=v.dialogue_turn(s,"khong, doi nguong thanh 12 C")
+  self.assertEqual(n["status"],"READY_TO_CONFIRM")
+  self.assertEqual(n["preview"]["event"]["threshold"],12)
+  self.assertNotEqual(n["confirmation_id"],old)
+  self.assertEqual(n["field_provenance"]["threshold"]["turn"],1)
+  self.assertEqual(n["field_provenance"]["place"]["turn"],0)
+  with tempfile.TemporaryDirectory() as t:
+   jobs=Path(t)/"jobs"
+   with self.assertRaises(ValueError):v.confirm_dialogue(n,old,t,jobs)
+   r=v.confirm_dialogue(n,n["confirmation_id"],t,jobs);self.assertIsNone(r["probability"])
+   self.assertFalse(jobs.exists())
+  n=v.dialogue_turn(n,"doi dia diem thanh De Bilt")
+  self.assertEqual(n["preview"]["event"]["place"],"DE_BILT")
+  n=v.dialogue_turn(n,"sua ngay goc thanh 2023-12-02")
+  self.assertEqual(n["preview"]["event"]["origin"],"2023-12-02")
+ def test_cancel_and_new_intent(self):
+  s=v.begin_dialogue(self.sample());s=v.dialogue_turn(s,"khong")
+  self.assertEqual(s["status"],"CANCELLED");self.assertIsNone(s["confirmation_id"])
+  for reply in ("UTC","doi nguong thanh 100 C","yes"):
+   s=v.dialogue_turn(s,reply)
+   self.assertEqual(s["status"],"CANCELLED")
+  q="Xac suat luong mua De Bilt UTC ngay mai vuot 3 mm tai 2023-12-01?"
+  s=v.dialogue_turn(s,"doi y: "+q)
+  self.assertEqual(s["preview"]["event"]["variable"],"precipitation")
+  self.assertEqual(s["status"],"READY_TO_CONFIRM")
+  self.assertEqual(s["field_provenance"]["variable"]["turn"],5)
+ def test_date_role_and_no_silent_unknown(self):
+  q="Xac suat luong mua De Bilt UTC co it nhat 2 ngay vuot 3 mm trong 7 ngay tu 2023-12-01?"
+  s=v.dialogue_turn(v.begin_dialogue(q),"ngay dau")
+  self.assertEqual(s["preview"]["target_window"]["first_inclusive"],"2023-12-01")
+  n=v.dialogue_turn(s,"khong ro, co gio manh")
+  self.assertEqual(n["status"],"NOT_READY");self.assertIsNone(n["confirmation_id"])
+  with tempfile.TemporaryDirectory() as t:
+   jobs=Path(t)/"jobs"
+   with self.assertRaises(ValueError):v.confirm_dialogue(n,s["confirmation_id"],t,jobs)
+   with self.assertRaises(ValueError):v.validate_dialogue({**s,"field_provenance":{}})
+   self.assertFalse(jobs.exists())
+ def test_explicit_new_intent_and_unconsumed_qualifiers(self):
+  q="Xac suat nhiet do trung binh ngay lien sau 2023-12-01 UTC tai Bern nam trong khoang 6 toi 10 C, ke ca hai bien?"
+  r=v.parse_question(q)
+  self.assertEqual(r["status"],"PARSED")
+  self.assertEqual((r["event"]["origin"],r["event"]["horizon"],r["event"]["comparison"]),("2023-12-01",1,"between"))
+  for extra in (" neu gio manh"," khong phai nhu vay"," luc 12 gio"," voi dieu kien luong mua vuot 3 mm"):
+   self.assertNotEqual(v.parse_question(q+extra)["status"],"PARSED")
+  q="Moc phat hanh la 2023-12-01 UTC. Tai De Bilt, trong 2 tuan tiep theo co it nhat 1 ngay nhiet do toi da thap hon 7 C voi xac suat bao nhieu?"
+  e=v.parse_question(q);self.assertEqual(e["status"],"PARSED");self.assertEqual(e["event"]["horizon"],14)
+ def test_cli_dialogue_and_unresolved_correction_not_revived(self):
+  import json
+  q=self.sample();state=v.begin_dialogue(q)
+  n=v.dialogue_turn(state,"them dieu kien gio manh")
+  n=v.dialogue_turn(n,"doi nguong thanh 12 C")
+  self.assertEqual(n["status"],"NOT_READY")
+  n=v.dialogue_turn(n,q);self.assertEqual(n["status"],"READY_TO_CONFIRM")
+  with tempfile.TemporaryDirectory() as t:
+   root=Path(t);a=root/"a.json";b=root/"b.json";c=root/"c.json";jobs=root/"jobs"
+   v.main(["--question",q,"--dialogue-start","--out",str(a)])
+   v.main(["--dialogue-in",str(a),"--reply","doi nguong thanh 12 C","--out",str(b)])
+   state=json.loads(b.read_bytes());self.assertEqual(state["preview"]["event"]["threshold"],12)
+   v.main(["--dialogue-in",str(b),"--confirm-dialogue",state["confirmation_id"],"--data-dir",t,"--job-dir",str(jobs),"--out",str(c)])
+   self.assertIsNone(json.loads(c.read_bytes())["probability"]);self.assertFalse(jobs.exists())
