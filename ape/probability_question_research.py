@@ -166,3 +166,58 @@ def ask_research(question,data_dir,job_dir,*,run=True,freeze_ref=None):
     out.update(status=cp["status"],reason=None if cp["status"]=="COMPLETE" else cp["status"],research=research,
                answer_vi="Nghiên cứu hồi cứu riêng; không thay xác suất baseline. "+cp["status"])
     return out
+def ask_paired(question,data_dir,job_dir,*,run=True):
+    """Opt-in same-location paired historical probabilities.
+
+    The existing baseline ask executes exactly one native technical job. The
+    pair is a verified deterministic projection of its receipt, not a second
+    Supervisor job, transfer score, or change to baseline probability.
+    """
+    from .paired_probability_v1 import derive,PairUnavailable,VERSION as PAIR_VERSION
+    def unavailable(out,reason):
+        job=out.get("job") or {}
+        checkpoint=job.get("checkpoint") or {}
+        event=out.get("event")
+        source=out.get("source") or {}
+        baseline=out.get("probability") if out.get("status")=="BASELINE" else None
+        pair={"version":PAIR_VERSION,"status":"CANDIDATE_ABSTAIN" if baseline is not None else "UNAVAILABLE",
+              "p_baseline":baseline,"p_candidate":None,"candidate_raw_p":None,"reason":reason,
+              "event_sha256":fingerprint(event) if event is not None else None,
+              "source_sha256":(source.get("normalized") or {}).get("sha256"),
+              "receipt_id":job.get("receipt_id"),"checkpoint_sha256":checkpoint.get("checkpoint_sha256"),
+              "model":None,"calibration":None,"validation":None,"uncertainty":None,
+              "memory":{"status":"NOT_CALLED","reason":"No same-site Memory selection in this protocol",
+                        "decision_changed":None,"p_before":None,"p_after":None}}
+        out["paired_probability"]={**pair,"pair_sha256":fingerprint(pair)}
+        return out
+    try:
+        out=q.ask(question,data_dir,job_dir,run=run)
+    except (OSError,ValueError,TypeError,KeyError,ArithmeticError):
+        out=q.result_base(question,q.parse_question(question))
+        out.update(status="ABSTAIN",reason="PAIR_BASELINE_RECEIPT_INVALID",
+                   answer_vi=q.message_for("PAIR_BASELINE_RECEIPT_INVALID"))
+        out["mode"]="PUBLIC_HISTORICAL_PAIRED_ONLY"
+        return unavailable(out,out["reason"])
+    out["mode"]="PUBLIC_HISTORICAL_PAIRED_ONLY"
+    if out["status"]!="BASELINE":
+        return unavailable(out,out.get("reason") or out["status"])
+    try:
+        # Existing native read verifies source, immutable checkpoint events,
+        # report/receipt and exact code; no query labels are acquired here.
+        receipts=supervisor.read_receipts(Path(out["job"]["ledger_path"]))
+        if len(receipts)!=1:
+            raise PairUnavailable("PAIR_RECEIPT_COUNT")
+        receipt=next(iter(receipts.values()))
+        if receipt["receipt_id"]!=out["job"]["receipt_id"]:
+            raise PairUnavailable("PAIR_RECEIPT_MISMATCH")
+        pair=derive(out["event"],out,receipt["result"],receipt["receipt_id"])
+    except PairUnavailable as exc:
+        return unavailable(out,str(exc))
+    except (OSError,ValueError,TypeError,KeyError,ArithmeticError):
+        return unavailable(out,"PAIR_RECEIPT_INVALID")
+    out["paired_probability"]=pair
+    out["status"]="PAIRED"
+    out["answer_vi"] += (" So sanh hoi cuu cung su kien: baseline %.1f%%; ung vien da hieu chinh %.1f%%; "
+                         "day la nghien cuu lich su, khong thay mo hinh mac dinh."
+                         %(100*pair["p_baseline"],100*pair["p_candidate"]))
+    return out
