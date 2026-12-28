@@ -347,11 +347,16 @@ def source_data(data_dir,e):
     values={}
     with p.open(encoding="utf8",newline="") as f:
         rows=csv.DictReader(f)
-        if not rows.fieldnames or e["variable"] not in rows.fieldnames or "date" not in rows.fieldnames:raise ValueError("variable missing")
+        fields=rows.fieldnames
+        if not fields or any(not k or k!=k.strip() for k in fields) or len(fields)!=len(set(fields)):
+            raise ValueError("invalid or duplicate normalized header")
+        if e["variable"] not in fields or "date" not in fields:raise ValueError("variable missing")
         temps=("temperature_min","temperature_mean","temperature_max")
-        if e["place"] in ("BER","DE_BILT") and not all(k in rows.fieldnames for k in temps):
-            raise ValueError("source temperature identity columns missing")
+        if e["place"] in ("BER","DE_BILT") and not all(k in fields for k in (*temps,"precipitation")):
+            raise ValueError("source weather identity columns missing")
         for row in rows:
+            if None in row or any(v is None for v in row.values()):
+                raise ValueError("invalid normalized row width")
             d=D.fromisoformat(row["date"])
             if not FIRST<=d<=D(2024,1,31) or d in values:raise ValueError("invalid normalized chronology")
             if e["place"] in ("BER","DE_BILT"):
@@ -361,6 +366,9 @@ def source_data(data_dir,e):
                     raise ValueError("nonfinite temperature source value")
                 if any(t[i] is not None and t[j] is not None and t[i]>t[j] for i,j in ((0,1),(0,2),(1,2))):
                     raise ValueError("temperature source invariant min<=mean<=max violated")
+                rain=float(row["precipitation"]) if row["precipitation"] else None
+                if rain is not None and (not math.isfinite(rain) or rain<0):
+                    raise ValueError("invalid normalized precipitation (trace must be UNKNOWN)")
             val=row[e["variable"]]
             x=float(val) if val else None
             if x is not None and (not math.isfinite(x) or (e["variable"] in ("solar","precipitation") and x<0)):raise ValueError("invalid normalized value")

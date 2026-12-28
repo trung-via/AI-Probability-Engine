@@ -175,3 +175,39 @@ class TestQuestions(unittest.TestCase):
    self.assertNotEqual(v.parse_question("Xac suat tong luong mua De Bilt "+modified+" trong 1 tuan vuot 15 mm tai 2022-01-01?")["status"],"PARSED")
 
 if __name__=="__main__":unittest.main()
+
+
+class TestSourceCsvSchema(unittest.TestCase):
+ def test_semantic_header_and_row_width(self):
+  import json,hashlib
+  from datetime import date
+  with tempfile.TemporaryDirectory() as tmp:
+   root=Path(tmp);raw=root/"raw.txt";raw.write_text("fixture")
+   normal=root/"norm.csv"
+   def pin(p):return {"file":p.name,"sha256":hashlib.sha256(p.read_bytes()).hexdigest(),"bytes":p.stat().st_size}
+   def put(text,schema="APE.P300.C.SourcePack.v2",place="DE_BILT"):
+    normal.write_text(text,encoding="utf8")
+    family,name,url,license,lag=v.SOURCES[place]
+    (root/"sources.json").write_text(json.dumps({"schema":schema,"sources":{place:{"family":family,"source_url":url,"lag_days":lag,"raw":[pin(raw)],"normalized":pin(normal),"normalization":{"fixture":True}}}}),encoding="utf8")
+   e={"place":"DE_BILT","variable":"temperature_mean"}
+   head="date,temperature_min,temperature_mean,temperature_max,precipitation\n"
+   put(head+"2016-01-01,1,5,10,\n")
+   self.assertEqual(v.source_data(root,e)[0],{date(2016,1,1):5.0})
+   put("temperature_mean,precipitation,date,temperature_max,temperature_min\n5,,2016-01-01,10,1\n")
+   self.assertEqual(v.source_data(root,e)[0],{date(2016,1,1):5.0})
+   self.assertIsNone(v.source_data(root,{**e,"variable":"precipitation"})[0][date(2016,1,1)])
+   invalid=[(head+"2016-01-01,1,5,10\n","row width"),
+     (head+"2016-01-01,1,5,10,,bogus\n","row width"),
+     (head.rstrip()+",temperature_mean\n2016-01-01,1,5,10,,6\n","header"),
+     (head.rstrip()+",\n2016-01-01,1,5,10,,1\n","header"),
+     (head.replace(",precipitation","" )+"2016-01-01,1,5,10\n","identity columns"),
+     (head+"2016-01-01,10,5,1,0\n","invariant"),
+     (head+"2016-01-01,1,5,10,-0.1\n","trace"),
+     (head+"2016-01-01,1,5,10,nan\n","trace"),
+     (head+"2016-01-01,1,5,10,0\n2016-01-01,1,5,10,1\n","chronology")]
+   for body,message in invalid:
+    with self.subTest(message=message):
+     put(body)
+     with self.assertRaisesRegex(ValueError,message):v.source_data(root,e)
+   put(head+"2016-01-01,1,5,10,0\n",place="BER")
+   with self.assertRaisesRegex(ValueError,"06-06"):v.source_data(root,{"place":"BER","variable":"precipitation"})
