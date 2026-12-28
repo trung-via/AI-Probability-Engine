@@ -1,6 +1,7 @@
 """Local, no-service question console: all writes delegate to V2's shared evaluator."""
 from __future__ import annotations
 import argparse
+import math
 from copy import deepcopy
 import json
 import queue
@@ -39,11 +40,18 @@ def freeze_binding(value):
     return deepcopy(value)
 
 
-def ask_shared(question, data_dir, job_dir, *, run=True, mode="baseline", preview=None, freeze_ref=None):
+def ask_shared(question, data_dir, job_dir, *, run=True, mode="baseline", preview=None, freeze_ref=None, dialogue=None, confirmation_id=None):
     # Lazy import keeps Foundation and UI contract tests usable without optional GUI.
     from .probability_question_v2 import ask
-    if mode not in ("baseline", "research"):
+    if mode not in ("baseline", "research", "paired"):
         raise ValueError("unsupported question mode")
+    if dialogue is not None:
+        from .probability_question_v2 import validate_dialogue
+        d=validate_dialogue(dialogue)
+        if d["status"]!="READY_TO_CONFIRM" or confirmation_id!=d["confirmation_id"] or d["preview"]!=preview:
+            raise ValueError("dialogue confirmation changed or not ready")
+    elif confirmation_id is not None:
+        raise ValueError("confirmation has no dialogue")
     if preview is not None:
         from .probability_question_v2 import validate_preview
         bound = validate_preview(preview)
@@ -53,8 +61,66 @@ def ask_shared(question, data_dir, job_dir, *, run=True, mode="baseline", previe
         if freeze_ref is not None:
             raise ValueError("research freeze reference only in research mode")
         return ask(question, data_dir, job_dir, run=run)
+    if mode == "paired":
+        if freeze_ref is not None:
+            raise ValueError("research transfer freeze reference is not valid in paired mode")
+        from .probability_question_research import ask_paired
+        result=ask_paired(question,data_dir,job_dir,run=run)
+        validate_paired_display(result)
+        return result
     from .probability_question_research import ask_research
     return ask_research(question, data_dir, job_dir, run=run, freeze_ref=freeze_binding(freeze_ref))
+
+def validate_paired_display(result):
+    """Validate only presentation binding; the shared evaluator owns calculation."""
+    from .core import fingerprint
+    if not isinstance(result,dict) or not isinstance(result.get("paired_probability"),dict):
+        raise ValueError("missing paired probability output")
+    pair=result["paired_probability"]
+    for key in ("p_baseline","p_candidate"):
+        if key not in pair:raise ValueError("incomplete paired probability output")
+        value=pair[key]
+        if value is not None and (type(value) not in (int,float) or not math.isfinite(value) or not 0<=value<=1):
+            raise ValueError("invalid paired probability")
+    if pair.get("pair_sha256")!=fingerprint({k:v for k,v in pair.items() if k!="pair_sha256"}):
+        raise ValueError("paired projection fingerprint differs")
+    if pair["p_baseline"]!=result.get("probability"):
+        raise ValueError("paired baseline differs")
+    if pair["p_baseline"] is not None or pair["p_candidate"] is not None:
+        event=result.get("event")
+        job=result.get("job") or {}
+        cp=job.get("checkpoint") or {}
+        if pair["p_baseline"] is None or event is None or pair.get("event_sha256")!=fingerprint(event):
+            raise ValueError("candidate is not bound to exact event")
+        if not job.get("receipt_id") or pair.get("receipt_id")!=job["receipt_id"] or pair.get("checkpoint_sha256")!=cp.get("checkpoint_sha256"):
+            raise ValueError("candidate is not bound to exact historical receipt")
+        source_sha=((result.get("source") or {}).get("normalized") or {}).get("sha256")
+        if not source_sha or pair.get("source_sha256")!=source_sha:
+            raise ValueError("candidate is not bound to normalized historical source")
+    if pair["p_candidate"] is None and not pair.get("reason"):
+        raise ValueError("null candidate requires explicit reason")
+    return pair
+
+
+def answer_text(result):
+    """Display paired p values on the same event, not transfer scores."""
+    pair=result.get("paired_probability")
+    if pair is None:
+        return str(result.get("answer_vi","Khong co cau tra loi."))
+    pair=validate_paired_display(result)
+    event=result.get("event") or {}
+    val=lambda key:"null" if pair[key] is None else f"{pair[key]:.4%}"
+    context=(f"{event.get('place','-')} | {event.get('origin','-')} UTC | horizon {event.get('horizon','-')} day(s)"
+             f" | {event.get('variable','-')} {event.get('comparison','-')} {event.get('threshold','-')} {event.get('unit','-')}")
+    source=result.get("source") or {}
+    return ("HOI CUU / HISTORICAL ONLY; no current forecast\n"+context+
+            f"\np_baseline: {val('p_baseline')}   |   p_candidate: {val('p_candidate')}"+
+            f"\nSource: {source.get('name','unavailable')} | Model: {pair.get('model','unavailable')}"+
+            f"\nReceipt: {pair.get('receipt_id') or 'unavailable'}"+
+            (f"\nReason: {pair['reason']}" if pair.get("reason") else "")+
+            f"\nMemory: {(pair.get('memory') or {}).get('status','UNAVAILABLE')}"+
+            "\nCalibration/uncertainty/Memory decision details: exact evaluator JSON below; not independent scientific validation.")
+
 
 def result_text(result):
     if not isinstance(result, dict):
@@ -159,6 +225,7 @@ def verified_snapshot(path):
                           "code_scope":"historical; paired, not a claim of superiority",
                           "scope":next((src["scope"] for src in out["sources"] if src["receipt_id"]==receipt["receipt_id"]),None),
                           "groups":result["comparison_groups"]})
+            out["paired_query_note"]="Supervisor verifies native historical receipt; paired probability is derived by shared evaluator readback, not stored as a separate native receipt."
             out["research_stages"]=[]
             if version!=tech.VERSION:
                 for kind in sup.JOBS:
@@ -205,7 +272,7 @@ def live_sections(paths):
       "research":format_rows("Supervisor read-only / local verified ledger (not independent source authentication)",
                  ("queue_status","event_count","reserved_jobs","actual_fits_completed","elapsed_ms_completed","active_job",
                   "next_job","failures","resource_observation","resource_note","receipt_ids","research_stages"),None),
-      "capabilities":format_rows("Formula/model comparisons / matched historical cohorts",("comparisons",),"comparisons"),
+      "capabilities":format_rows("Formula/model comparisons / matched historical cohorts",("comparisons","paired_query_note"),"comparisons"),
       "learning":format_rows("Actual MEMORY receipt / transfer gain, not causal ablation",("memory",),"memory"),
       "data":format_rows("Recorded source provenance / availability and receipt binding",("sources",),"sources")
     }
@@ -273,7 +340,7 @@ class ConsoleController:
     @property
     def active(self):
         return self._worker is not None
-    def submit(self, question, *, mode="baseline", preview=None, freeze_ref=None):
+    def submit(self, question, *, mode="baseline", preview=None, freeze_ref=None, dialogue=None, confirmation_id=None):
         if self.active:
             return False
         if not isinstance(question,str) or not question.strip():
@@ -283,6 +350,8 @@ class ConsoleController:
         self._options = {}
         if mode!="baseline" or preview is not None or freeze_ref is not None:
             self._options = {"mode":mode,"preview":deepcopy(preview),"freeze_ref":freeze_ref}
+        if dialogue is not None or confirmation_id is not None:
+            self._options.update(dialogue=deepcopy(dialogue),confirmation_id=confirmation_id)
         options=deepcopy(self._options)
         self._token+=1
         token=self._token
@@ -330,8 +399,9 @@ def main(argv=None):
     p.add_argument("--job-dir",required=True)
     p.add_argument("--research-summary")
     p.add_argument("--historical-ledger",action="append",default=[],help="Explicit public historical Supervisor V2 ledger; never a prospective ledger.")
-    p.add_argument("--mode",choices=("baseline","research"),default="baseline")
+    p.add_argument("--mode",choices=("baseline","research","paired"),default="baseline")
     p.add_argument("--freeze-ref",help="JSON freeze binding {url,job_id,checkpoint_sha256,hypothesis_sha256}; no automatic attach.")
+    p.add_argument("--reply",action="append",default=[],help="Explicit short dialogue replies in order; requires --question.")
     p.add_argument("--question",help="CLI-only exact question; shared evaluator, no GUI.")
     p.add_argument("--read-only",action="store_true",help="CLI --question status only; never start a job.")
     p.add_argument("--demo-question",help="Optional one-time local reproducible GUI demonstration.")
@@ -341,15 +411,29 @@ def main(argv=None):
     if a.exit_after_result and not a.demo_question: p.error("--exit-after-result requires --demo-question")
     if a.result_out and Path(a.result_out).exists():p.error("result-out already exists")
     if a.read_only and not a.question:p.error("--read-only requires --question")
+    if a.reply and not a.question:p.error("--reply requires --question")
     if a.question:
         if a.demo_question or a.exit_after_result:p.error("--question is CLI-only")
         from .probability_question_v2 import preview_question
-        preview=preview_question(a.question.strip())
-        if preview["status"]!="PARSED":result=preview
+        dialogue=None
+        if a.reply:
+            from .probability_question_v2 import begin_dialogue,dialogue_turn
+            dialogue=begin_dialogue(a.question.strip())
+            for reply in a.reply:dialogue=dialogue_turn(dialogue,reply)
+            preview=dialogue["preview"]
+        else:
+            preview=preview_question(a.question.strip())
+        if preview["status"]!="PARSED" or (dialogue is not None and dialogue["status"]!="READY_TO_CONFIRM"):
+            result=dialogue if dialogue is not None else preview
+            if a.mode=="paired":
+                from .core import fingerprint
+                pair={"p_baseline":None,"p_candidate":None,"reason":result.get("reason") or result["status"]}
+                result={**result,"paired_probability":{**pair,"pair_sha256":fingerprint(pair)}}
         else:
             try:
                 result=ask_shared(preview["question"],a.data_dir,a.job_dir,run=not a.read_only,
-                                  mode=a.mode,preview=preview,freeze_ref=freeze_binding(a.freeze_ref))
+                                  mode=a.mode,preview=preview,freeze_ref=freeze_binding(a.freeze_ref),
+                                  dialogue=dialogue,confirmation_id=dialogue["confirmation_id"] if dialogue else None)
             except ValueError:p.error("invalid question or research freeze binding")
         if a.result_out:persist_result(result,a.result_out)
         else:print(result_text(result))
@@ -398,7 +482,7 @@ def main(argv=None):
     settings=ttk.Frame(pages[0]);settings.pack(fill="x",padx=14)
     ttk.Label(settings,text="Historical mode").pack(side="left")
     mode=tk.StringVar(value=a.mode)
-    ttk.Combobox(settings,values=("baseline","research"),state="readonly",textvariable=mode,width=12).pack(side="left",padx=6)
+    ttk.Combobox(settings,values=("baseline","research","paired"),state="readonly",textvariable=mode,width=12).pack(side="left",padx=6)
     ttk.Label(settings,text="Research freeze JSON (optional)").pack(side="left")
     freeze=tk.StringVar(value=a.freeze_ref or "")
     ttk.Entry(settings,textvariable=freeze).pack(side="left",fill="x",expand=True)
@@ -410,6 +494,7 @@ def main(argv=None):
     last_result=None
     pending_preview=None
     pending_options=None
+    pending_dialogue=None
     choices={}
     choice=tk.StringVar()
     choice_box=ttk.Combobox(settings,state="readonly",textvariable=choice,width=27)
@@ -425,17 +510,41 @@ def main(argv=None):
         show(receipt,result_text(p))
         submit_button.state(["!disabled"] if p["status"]=="PARSED" else ["disabled"])
         status.set("PREVIEW / no job")
+    def show_dialogue(d):
+        nonlocal pending_dialogue
+        pending_dialogue=d
+        p=d["preview"]
+        query.delete("1.0","end");query.insert("1.0",p["question"])
+        show_preview(p)
+        show(receipt,result_text(d))
+        if d["status"]!="READY_TO_CONFIRM":submit_button.state(["disabled"])
+        status.set("DIALOGUE / "+d["status"]+" / no job")
     def preview():
         if controller.active:return
-        from .probability_question_v2 import preview_question
-        show_preview(preview_question(query.get("1.0","end").strip()))
+        from .probability_question_v2 import begin_dialogue
+        try:show_dialogue(begin_dialogue(query.get("1.0","end").strip()))
+        except (ValueError,TypeError):status.set("Invalid question; no job.")
+    reply_frame=ttk.Frame(pages[0]);reply_frame.pack(fill="x",padx=14)
+    reply_var=tk.StringVar()
+    ttk.Label(reply_frame,text="Short reply / doi y").pack(side="left")
+    ttk.Entry(reply_frame,textvariable=reply_var).pack(side="left",fill="x",expand=True)
+    def apply_short():
+        if controller.active or pending_dialogue is None:return
+        if query.get("1.0","end").strip()!=pending_preview["question"]:return
+        from .probability_question_v2 import dialogue_turn
+        try:
+            show_dialogue(dialogue_turn(pending_dialogue,reply_var.get().strip()))
+            reply_var.set("")
+        except Exception:status.set("Invalid reply; no job.")
+    ttk.Button(reply_frame,text="Apply reply",command=apply_short).pack(side="right")
     def clarify(_event=None):
         if controller.active or pending_preview is None:return
         if query.get("1.0","end").strip()!=pending_preview["question"]:return
         from .probability_question_v2 import clarify_question
         if choice.get() not in choices:return
         revised=clarify_question(pending_preview,choice_id=choices[choice.get()])
-        query.delete("1.0","end");query.insert("1.0",revised["question"]);show_preview(revised)
+        from .probability_question_v2 import dialogue_turn,begin_dialogue
+        show_dialogue(dialogue_turn(pending_dialogue,revised["question"]) if pending_dialogue is not None else begin_dialogue(revised["question"]))
     choice_box.bind("<<ComboboxSelected>>",clarify)
     out_path=Path(a.result_out) if a.result_out else None
     def open_receipt():
@@ -450,7 +559,11 @@ def main(argv=None):
                 preview()
                 status.set("Preview changed - confirm exact parsed event; no job yet.")
                 return
-            if not controller.submit(q,mode=opts[0],preview=pending_preview,freeze_ref=freeze_binding(opts[1])):return
+            if pending_dialogue is None or pending_dialogue["status"]!="READY_TO_CONFIRM":
+                status.set("Dialogue unresolved; no job")
+                return
+            if not controller.submit(q,mode=opts[0],preview=pending_preview,freeze_ref=freeze_binding(opts[1]),
+                    dialogue=pending_dialogue,confirmation_id=pending_dialogue["confirmation_id"]):return
             last_result=None
             status.set("SUBMITTED — đang kiểm tra nguồn/job; không tự lặp")
             show(answer,"Đang chạy evaluator cùng CLI. Chờ biên nhận thực.")
@@ -466,7 +579,7 @@ def main(argv=None):
             if kind=="RESULT":
                 last_result=value
                 status.set(str(value.get("status","UNKNOWN"))+" — "+str((value.get("job") or {}).get("job_id","không có job")))
-                show(answer,str(value.get("answer_vi","Không có câu trả lời.")))
+                show(answer,answer_text(value))
                 open_receipt()
                 submit_button.state(["!disabled"])
                 if out_path is not None:
@@ -501,7 +614,13 @@ def main(argv=None):
             if pending_preview["status"]=="PARSED":
                 submit()
             else:
-                if out_path is not None:persist_result(pending_preview,out_path)
+                if out_path is not None:
+                    result=pending_preview
+                    if a.mode=="paired":
+                        from .core import fingerprint
+                        pair={"p_baseline":None,"p_candidate":None,"reason":result["reason"] or result["status"]}
+                        result={**result,"paired_probability":{**pair,"pair_sha256":fingerprint(pair)}}
+                    persist_result(result,out_path)
                 if a.exit_after_result:win.after(300,win.destroy)
         win.after(250,demo)
     win.mainloop()
