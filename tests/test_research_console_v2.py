@@ -265,7 +265,7 @@ class ConsoleTests(unittest.TestCase):
         for bad in [dict(route,snapshot_sha256="wrong"),dict(route,p_after=.8),dict(route,called=False),
                     dict(route,mode="FIXED"),dict(route,family="other"),dict(route,frequency="MONTHLY"),
                     dict(route,query_label_used=True),dict(route,automatic_dispatch=True),dict(route,fixed_at="2022-01-01"),
-                    dict(route,evidence_scope="NATIVE"),dict(route,router_model="recent8_raw",p_before=.7,decision_changed=True)]:
+                    dict(route,evidence_scope="NATIVE"),dict(route,reason="MEMORY_CHANGED_ROUTING"),dict(route,router_model="recent8_raw",p_before=.7,decision_changed=True)]:
             forged=seal(dict(pair,memory=dict(mem,on_route=seal(bad,"route_sha256"))),"pair_sha256")
             with self.assertRaises(ValueError):validate_paired_display(dict(output,paired_probability=forged))
         for bad in [dict(off,mode="SHUFFLED"),dict(off,family="other"),dict(off,query_label_used=True),dict(off,automatic_dispatch=True),

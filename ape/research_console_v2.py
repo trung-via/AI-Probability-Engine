@@ -191,7 +191,15 @@ def _validate_research_display(pair,result):
                 if (route["p_changed"]!=(route["p_before"]!=route["p_after"])
                         or route["decision_changed"]!=(route.get("router_model")!=route.get("used_model"))):
                     raise ValueError("Memory change flag differs")
-            if not route.get("reason"):raise ValueError("Memory route lacks decision reason")
+            reason=route.get("reason")
+            if route.get("p_before") is None:
+                expected_reason={"INSUFFICIENT_HISTORY"}
+            elif mode=="NONE":expected_reason={"MODE_DISABLED"}
+            elif not route["called"]:expected_reason={"INSUFFICIENT_MATURE_EXPERIENCE"}
+            elif route["decision_changed"]:expected_reason={"MEMORY_CHANGED_ROUTING"}
+            else:expected_reason={"NO_ELIGIBLE_EXPERIENCE","ADVISORY_NO_MEMORY_RANK_UNCHANGED",
+                                  "ROUTER_ALREADY_SELECTED","MEMORY_PROPOSAL_NOT_BETTER"}
+            if reason not in expected_reason:raise ValueError("Memory route reason/state differs")
             if (mode=="NONE" or not route["called"]) and (route["p_changed"] or route["decision_changed"]):
                 raise ValueError("disabled/unavailable Memory changed decision")
             if mode=="NONE" and route["called"]:raise ValueError("OFF route called Memory")
