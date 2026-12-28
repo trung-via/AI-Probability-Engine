@@ -728,6 +728,9 @@ def unique(pairs):
         d[k]=v
     return d
 def source_data(data_dir,e):
+    if e["place"]=="HCMC_ERA5_GRID":
+        from .historical_ict_rain import source_data as rain_source
+        return rain_source(data_dir,e)
     if e["place"]=="BER" and e["variable"]=="precipitation":
         raise ValueError("BER source precipitation day runs 06-06 UTC, not calendar day")
     root=Path(data_dir);manifest=json.loads((root/"sources.json").read_bytes(),object_pairs_hook=unique)
@@ -777,6 +780,9 @@ def source_data(data_dir,e):
                      "normalization":ent["normalization"]}
 def iso(d):return d.isoformat()+"T00:00:00Z"
 def payload(e,values,source):
+    if e["place"]=="HCMC_ERA5_GRID":
+        from .historical_ict_rain import payload as rain_payload
+        return rain_payload(e,values,source)
     if e["place"]=="BER" and e["variable"]=="precipitation":
         raise ValueError("BER source precipitation day runs 06-06 UTC, not calendar day")
     cutoff=D.fromisoformat(e["origin"]);h=e["horizon"];lag=source["availability_proxy_days"]
@@ -828,7 +834,11 @@ def message_for(reason):
             "PROBABILITY_UNRELIABLE":"Thiếu số ca dương/âm đủ để trả xác suất tham chiếu."}.get(reason,"Không thể trả xác suất có căn cứ trong phạm vi này: "+str(reason)+".")
 def ask(question,data_dir,job_dir,*,run=True):
     parsed=parse_question(question);out=result_base(question,parsed);e=parsed["event"]
-    if e:out["as_of"]=iso(D.fromisoformat(e["origin"]))
+    if e:
+        if e["place"]=="HCMC_ERA5_GRID":
+            from .historical_ict_rain import iso as ict_iso
+            out["as_of"]=ict_iso(D.fromisoformat(e["origin"]))
+        else:out["as_of"]=iso(D.fromisoformat(e["origin"]))
     if parsed["status"]!="PARSED":
         out["answer_vi"]=message_for(parsed["reason"]);return out
     if e["place"]=="BER" and e["variable"]=="precipitation":
@@ -842,15 +852,16 @@ def ask(question,data_dir,job_dir,*,run=True):
     try:p=payload(e,values,source)
     except ValueError as exc:
         out.update(status="ABSTAIN",reason="INSUFFICIENT_HISTORY",answer_vi=str(exc));return out
-    registry=seal_source({"semantics":{"source_family":source["family"],"dataset_id":source["name"],"cohort_id":"P300-C retrospective",
-       "target_definition":p["targets"][0]["target_definition"],"units":"binary event","timezone":"UTC",
+    rain=e["place"]=="HCMC_ERA5_GRID"
+    registry=seal_source({"semantics":{"source_family":source["family"],"dataset_id":source["name"],"cohort_id":"P420-E ICT weekly retrospective" if rain else "P300-C retrospective",
+       "target_definition":p["targets"][0]["target_definition"],"units":"binary event","timezone":"ICT" if rain else "UTC",
        "revision_policy":"single latest archive, not PIT","availability_basis":p["provenance"]["availability_basis"],
-       "frequency":"daily windows","transformation_id":fingerprint({"version":VERSION,"event":e,"normalization":source["normalization"]})},
+       "frequency":"weekly Monday–Sunday ICT" if rain else "daily windows","transformation_id":fingerprint({"version":VERSION,"event":e,"normalization":source["normalization"],**({"revision":source["revision"],"manifest_sha256":source["manifest_sha256"]} if rain else {})})},
        "source_url":source["source_url"],"license":source["license"],"snapshot_sha256":sha(raw),"snapshot_bytes":raw.stat().st_size,
-       "format":"CSV","adapter":"P300-C normalized archive","published_at":None,
+       "format":"CSV","adapter":"P420-E normalized ERA5 preceding-hour grid" if rain else "P300-C normalized archive","published_at":None,
        "availability_verification":"RETROSPECTIVE_PROXY","availability_evidence_ref":source["availability"],"retention":"ALLOWED"})
     b=source_binding(p,source_url=source["source_url"],license=source["license"],raw_path=raw,raw_sha256=sha(raw),
-                     raw_size=raw.stat().st_size,reference="P300-C frozen source pack",registry_record=registry)
+                     raw_size=raw.stat().st_size,reference=source["reference"] if rain else "P300-C frozen source pack",registry_record=registry)
     items=[{"name":"question","payload":p,"source":b,"seconds":60,"dependencies":[],"scope":"PUBLIC_HISTORICAL"}]
     budget={"jobs":1,"fits":2*len(p["targets"]),"seconds":60}
     job_id=fingerprint({"event":e,"payload":p,"source":source,"code":code_fingerprint(),"budget":budget})
@@ -902,6 +913,9 @@ def ask(question,data_dir,job_dir,*,run=True):
          answer_vi=f"Tham chiếu hồi cứu ({out['as_of'][:10]} UTC): {prob:.1%} ({k}/{n} ca dương, làm trơn Beta(1,1)). "
                    f"Kiểm nghiệm {len(valid)} ca ghép cặp, Brier baseline {baseline:.4f}, recent {candidate:.4f}; chưa nâng mô hình. "
                    f"Nguồn {source['name']}, độ trễ giả định {source['availability_proxy_days']} ngày, không xác nhận dữ liệu có sẵn tại thời điểm cũ. Không phải dự báo hiện tại.")
+    if rain:
+        out["answer_vi"]=(f"Tham chiếu hồi cứu ({e['origin']} ICT) cho tuần thứ Hai–Chủ nhật: {prob:.1%} ({k}/{n} ca dương, Beta(1,1)). "
+                         f"Nguồn ô lưới ERA5 10.75,106.75, không phải trạm hoặc toàn thành phố. Độ trễ giả định {source['availability_proxy_days']} ngày; không xác nhận vintage/PIT. Không đọc nhãn tuần đích, không phải dự báo hiện tại.")
     return out
 def main(argv=None):
     p=argparse.ArgumentParser(description="APE V2 retrospective question evaluator")
