@@ -426,3 +426,27 @@ class TestP390Dialogue(unittest.TestCase):
    state=json.loads(b.read_bytes());self.assertEqual(state["preview"]["event"]["threshold"],12)
    v.main(["--dialogue-in",str(b),"--confirm-dialogue",state["confirmation_id"],"--data-dir",t,"--job-dir",str(jobs),"--out",str(c)])
    self.assertIsNone(json.loads(c.read_bytes())["probability"]);self.assertFalse(jobs.exists())
+ def test_out_of_order_missing_fields_preserves_provenance(self):
+  q="Xac suat nhiet do trung binh Bern ngay mai vuot 10 C?"
+  for replies,origin_turn,tz_turn in ((("2023-12-11.","UTC!"),1,2),(("UTC!","2023-12-11."),2,1)):
+   s=v.begin_dialogue(q);s=v.dialogue_turn(s,replies[0]);self.assertEqual(s["status"],"NOT_READY")
+   s=v.dialogue_turn(s,replies[1]);self.assertEqual(s["status"],"READY_TO_CONFIRM")
+   self.assertEqual(s["preview"]["event"]["origin"],"2023-12-11")
+   self.assertEqual(s["field_provenance"]["origin"]["turn"],origin_turn)
+   self.assertEqual(s["field_provenance"]["timezone"]["turn"],tz_turn)
+ def test_cancel_natural_punctuation_no_revival(self):
+  for reply in ("Huy bo!","Khong can nua.","Dung lai?","Xin huy."):
+   s=v.dialogue_turn(v.begin_dialogue(self.sample()),reply)
+   self.assertEqual((s["status"],s["confirmation_id"]),("CANCELLED",None))
+   s=v.dialogue_turn(s,"doi nguong thanh 12 C");self.assertEqual(s["status"],"CANCELLED")
+ def test_certified_unsupported_place_correction_only(self):
+  q="Xac suat nhiet do trung binh Hanoi UTC ngay mai vuot 10 C tai 2023-12-01?"
+  s=v.begin_dialogue(q);self.assertEqual(s["reason"],"NO_MATCHING_SOURCE")
+  s=v.dialogue_turn(s,"doi dia diem thanh Bern");self.assertEqual(s["status"],"READY_TO_CONFIRM")
+  self.assertEqual(s["preview"]["event"]["place"],"BER")
+  self.assertEqual(s["field_provenance"]["place"]["turn"],1)
+  bad=v.begin_dialogue(q+" gio tren doi")
+  n=v.dialogue_turn(bad,"doi dia diem thanh Bern")
+  self.assertEqual(n["status"],"NOT_READY");self.assertIsNone(n["confirmation_id"])
+  n=v.dialogue_turn(v.begin_dialogue(q),"doi nguong thanh 12 C")
+  self.assertEqual(n["status"],"NOT_READY");self.assertIsNone(n["confirmation_id"])

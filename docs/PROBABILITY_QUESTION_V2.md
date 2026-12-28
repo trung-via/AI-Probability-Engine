@@ -74,3 +74,5 @@ state; a stateless old state is not a revocation database. No default change,
 provider, LLM, job or probability from the dialogue layer.
 
 CLI: \`--question FULL_TEXT --dialogue-start --out state.json\`; \`--dialogue-in state.json --reply SHORT_TEXT --out next.json\`; \`--dialogue-in next.json --confirm-dialogue EXACT_CURRENT_ID --data-dir PACK --job-dir JOBS --out result.json\`. Explicit full restatement is required after an unresolved reply, so subsequent partial correction cannot revive an ambiguous old intent.
+
+Follow-up: UTC and a truly missing explicit origin can be answered in either order; per-field source turn records the answer actually provided, not the currently requested field. Exact punctuation-tolerant cancellation phrases remain terminal until explicit new intent. An unsupported locality may be corrected only with an explicit place replacement on a fully certified prior event; residual qualifiers, unsupported other corrections and implicit substitutions still block.

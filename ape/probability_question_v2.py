@@ -445,7 +445,7 @@ _MAX_DIALOGUE_REPLIES=8
 
 def _short_rewrite(preview, reply):
     """Return explicitly revised full text, or None. No implicit old intent."""
-    s=norm(reply)
+    s=norm(reply).strip(" .?!;,")
     q=preview["question"]
     text=norm(q)
     reason=preview["reason"]
@@ -458,6 +458,13 @@ def _short_rewrite(preview, reply):
     s=re.sub(r"^khong\s*[,;:]\s*","",s)
     clar=preview["clarification"]
     if clar:
+        # Explicit values for either genuinely missing origin or UTC may be
+        # supplied out of order; keep the unmodified full question and reparse.
+        if not re.search(DATE,text):
+            m=re.fullmatch(r"(?:ngay goc\s+|moc\s+)?("+DATE+r")",s)
+            if m:return q+" moc "+m[1]
+        if not re.search(r"\b(?:utc|gmt|ict|cet|cest|gio viet nam|gio dia phuong)\b",text) and s in ("utc","gio utc","gmt","gio gmt"):
+            return q+" UTC"
         aliases={"utc":("utc","gio utc","gmt","gio gmt"),
                  "origin":("ngay goc","la ngay goc","moc","moc hoi cuu"),
                  "first_target":("ngay dich dau","ngay dau","ngay dau khoang dich","ngay dau cua khoang dich"),
@@ -481,11 +488,16 @@ def _short_rewrite(preview, reply):
         if reason=="MISSING_OR_MULTIPLE_THRESHOLD" and re.fullmatch(r"(?:vuot|tren|duoi|bang|khong qua|it nhat|>=|<=|>|<|=)\s*"+NUM+r"\s*"+UNITS,s):
             return q+" "+s
     # Single-field correction only against an already unambiguous, supported event.
-    if preview["status"]!="PARSED":return None
     e=preview["event"]
     m=re.fullmatch(r"(?:doi|sua)\s+(nguong|ngay goc|dia diem|bien)\s+(?:thanh\s+)?(.+)",s)
     if not m:return None
     field,value=m.groups()
+    if preview["status"]!="PARSED":
+        # An unsupported locality can be explicitly corrected, but only when
+        # the prior full event passes the same semantic certificate.
+        if (field!="dia diem" or reason!="NO_MATCHING_SOURCE" or not e
+                or not executable_certificate(_canonical_question_phrases(text),e)):
+            return None
     candidate=None
     allowed=set()
     if field=="nguong" and e["comparison"]!="between":
@@ -537,7 +549,7 @@ def _dialogue_body(question,replies):
     status="READY_TO_CONFIRM" if preview["status"]=="PARSED" else "NOT_READY"
     reason=preview["reason"]
     for i,reply in enumerate(replies,1):
-        if norm(reply) in ("khong","huy","dung","thoi","khong tinh","huy yeu cau","bo qua"):
+        if norm(reply).strip(" .?!;,") in ("khong","huy","dung","thoi","khong tinh","huy yeu cau","bo qua","huy bo","huy di","dung lai","thoi khong tinh","khong can nua","khong lam nua","khong tinh nua","bo yeu cau","xin huy","huy giup toi") :
             status="CANCELLED";reason="USER_CANCELLED";continue
         full=bool(re.match(r"^(?:xac suat|kha nang|co hoi|phan vi|p\s*\(|doi y|thay doi yeu cau)",norm(reply)))
         if (status=="CANCELLED" or reason=="SHORT_REPLY_UNRESOLVED") and not full:continue
@@ -551,6 +563,9 @@ def _dialogue_body(question,replies):
         else:
             old=preview["event"] or {};new=p["event"] or {}
             field=(preview["clarification"] or {}).get("field")
+            old_text=norm(preview["question"]);answer=norm(reply).strip(" .?!;,")
+            if not re.search(DATE,old_text) and re.fullmatch(r"(?:ngay goc\s+|moc\s+)?"+DATE,answer):field="origin"
+            elif not re.search(r"\b(?:utc|gmt|ict|cet|cest|gio viet nam|gio dia phuong)\b",old_text) and answer in ("utc","gio utc","gmt","gio gmt"):field="timezone"
             by_field={"date_role":("origin",),"origin":("origin",),"variable":("variable",),
                       "timezone":("timezone",),"place":("place",),"horizon":("horizon","aggregation"),
                       "aggregation":("aggregation","count","count_comparison"),"threshold":("threshold","comparison","unit")}
