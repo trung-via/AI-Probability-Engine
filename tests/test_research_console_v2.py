@@ -216,6 +216,47 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn("p_candidate: null",answer_text(absent))
         self.assertIn("MISSING_SOURCE",answer_text(absent))
         with self.assertRaises(ValueError):validate_paired_display(dict(absent,paired_probability={"p_baseline":None,"p_candidate":None}))
+    def test_research_selection_memory_exact_binding_and_adverse_display(self):
+        from ape.research_console_v2 import validate_paired_display,answer_text
+        from ape.core import fingerprint
+        from copy import deepcopy
+        event={"place":"BER","origin":"2023-01-01","timezone":"UTC","horizon":1}
+        cutoff="2023-01-01T00:00:00Z"; eid=fingerprint(event)
+        seal=lambda obj,key:{**{k:v for k,v in obj.items() if k!=key},key:fingerprint({k:v for k,v in obj.items() if k!=key})}
+        selection=seal({"event_id":eid,"source_sha256":"s","as_of":cutoff,"available_at":"2022-12-28T00:00:00Z","horizon":1,
+             "model_probabilities":{"empirical":.4,"recent8_raw":.7,"recent8_calibrated":.6,"seasonal_doy_45":.3},
+             "selected_model_id":"empirical","selected_p":.4,"reason":"KEEP_BASELINE"},"selection_sha256")
+        route=seal({"event_id":eid,"source_sha256":"s","snapshot_sha256":"snap","as_of":cutoff,
+                    "called":True,"router_model":"empirical","used_model":"empirical","history_sha256":"hist",
+                    "p_before":.4,"p_after":.4,"p_changed":False,"decision_changed":False,"reason":"UNCHANGED"},"route_sha256")
+        mem={"status":"CALLED","reason":"UNCHANGED","decision_changed":False,"p_before":.4,"p_after":.4,
+             "off_route":seal(dict(route,called=False),"route_sha256"),"on_route":route}
+        pair=seal({"status":"PAIRED","p_baseline":.4,"p_candidate":.6,"candidate_raw_p":.7,"reason":None,
+                   "event_sha256":eid,"receipt_id":"r","checkpoint_sha256":"c","source_sha256":"s",
+                   "source_snapshot_sha256":"snap","cutoff":cutoff,"research_selection":selection,
+                   "memory":mem,"validation":{"n":12,"baseline_brier":.2,"candidate_brier":.3}},"pair_sha256")
+        output={"status":"PAIRED","probability":.4,"event":event,"as_of":cutoff,"source":{"normalized":{"sha256":"s"}},
+                "job":{"receipt_id":"r","checkpoint":{"checkpoint_sha256":"c","status":"COMPLETE","receipts":{"j":"r"}}},"paired_probability":pair}
+        self.assertEqual(validate_paired_display(output),pair)
+        text=answer_text(output)
+        for label in ("40.0000%","60.0000%","70.0000%","CANDIDATE WORSE","Memory called, unchanged","KEEP_BASELINE"):self.assertIn(label,text)
+        for bad in [dict(selection,available_at="2023-01-02T00:00:00Z"),dict(selection,selected_p=.9),dict(selection,event_id="wrong")]:
+            forged=seal(dict(pair,research_selection=seal(bad,"selection_sha256")),"pair_sha256")
+            with self.assertRaises(ValueError):validate_paired_display(dict(output,paired_probability=forged))
+        for bad in [dict(route,snapshot_sha256="wrong"),dict(route,p_after=.8),dict(route,called=False)]:
+            forged=seal(dict(pair,memory=dict(mem,on_route=seal(bad,"route_sha256"))),"pair_sha256")
+            with self.assertRaises(ValueError):validate_paired_display(dict(output,paired_probability=forged))
+    def test_grid_cutoff_is_actual_ict_origin_not_utc_midnight(self):
+        from ape.research_console_v2 import validate_paired_display
+        from ape.core import fingerprint
+        event={"place":"HCMC_ERA5_GRID","origin":"2019-05-19","timezone":"ICT","horizon":7}
+        pair={"status":"CANDIDATE_ABSTAIN","p_baseline":.6,"p_candidate":None,"reason":"DAILY_CANDIDATE_UNSUPPORTED",
+              "event_sha256":fingerprint(event),"receipt_id":"r","checkpoint_sha256":"c","source_sha256":"s","cutoff":"2019-05-18T17:00:00Z"}
+        seal=lambda x:{**{k:v for k,v in x.items() if k!="pair_sha256"},"pair_sha256":fingerprint({k:v for k,v in x.items() if k!="pair_sha256"})}
+        out={"status":"BASELINE","probability":.6,"event":event,"as_of":"2019-05-19T00:00:00+07:00",
+             "source":{"normalized":{"sha256":"s"}},"job":{"receipt_id":"r","checkpoint":{"checkpoint_sha256":"c","status":"COMPLETE","receipts":{"j":"r"}}},"paired_probability":seal(pair)}
+        validate_paired_display(out)
+        with self.assertRaises(ValueError):validate_paired_display(dict(out,paired_probability=seal(dict(pair,cutoff="2019-05-19T00:00:00Z"))))
     def test_mode_rejects_transfer_binding_in_paired(self):
         from ape.research_console_v2 import ask_shared
         with self.assertRaises(ValueError):ask_shared("q","a","b",mode="paired",freeze_ref={"url":"bad"})
