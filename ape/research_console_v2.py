@@ -86,6 +86,14 @@ def validate_paired_display(result):
         raise ValueError("paired projection fingerprint differs")
     if pair["p_baseline"]!=result.get("probability"):
         raise ValueError("paired baseline differs")
+    if pair["p_candidate"] is not None:
+        if pair.get("status")!="PAIRED" or result.get("status")!="PAIRED":
+            raise ValueError("numeric candidate disagrees with paired status")
+    elif pair["p_baseline"] is not None:
+        if pair.get("status")!="CANDIDATE_ABSTAIN" or result.get("status")!="BASELINE":
+            raise ValueError("candidate-abstain disagrees with baseline status")
+    elif pair.get("status")!="UNAVAILABLE" or result.get("status") in ("BASELINE","PAIRED"):
+        raise ValueError("null pair disagrees with unavailable status")
     if pair["p_baseline"] is not None or pair["p_candidate"] is not None:
         event=result.get("event")
         job=result.get("job") or {}
@@ -101,6 +109,8 @@ def validate_paired_display(result):
         try:
             cutoff=datetime.fromisoformat(pair["cutoff"].replace("Z","+00:00"))
             as_of=datetime.fromisoformat(result["as_of"].replace("Z","+00:00"))
+            if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}",event["origin"]):
+                raise ValueError("historical origin is not a canonical date")
             origin=datetime.fromisoformat(event["origin"]).replace(tzinfo=timezone.utc)
             if (event.get("timezone")!="UTC" or cutoff.utcoffset()!=timezone.utc.utcoffset(None)
                     or as_of.utcoffset()!=timezone.utc.utcoffset(None) or cutoff!=as_of or as_of!=origin):
@@ -440,7 +450,7 @@ def main(argv=None):
             result=dialogue if dialogue is not None else preview
             if a.mode=="paired":
                 from .core import fingerprint
-                pair={"p_baseline":None,"p_candidate":None,"reason":result.get("reason") or result["status"]}
+                pair={"status":"UNAVAILABLE","p_baseline":None,"p_candidate":None,"reason":result.get("reason") or result["status"]}
                 result={**result,"paired_probability":{**pair,"pair_sha256":fingerprint(pair)}}
         else:
             try:
@@ -631,7 +641,7 @@ def main(argv=None):
                     result=pending_preview
                     if a.mode=="paired":
                         from .core import fingerprint
-                        pair={"p_baseline":None,"p_candidate":None,"reason":result["reason"] or result["status"]}
+                        pair={"status":"UNAVAILABLE","p_baseline":None,"p_candidate":None,"reason":result["reason"] or result["status"]}
                         result={**result,"paired_probability":{**pair,"pair_sha256":fingerprint(pair)}}
                     persist_result(result,out_path)
                 if a.exit_after_result:win.after(300,win.destroy)
