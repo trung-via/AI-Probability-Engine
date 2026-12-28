@@ -85,4 +85,18 @@ class PairTests(unittest.TestCase):
             self.assertIsNone(out["paired_probability"]["p_candidate"])
             self.assertIsNone(out["paired_probability"]["p_baseline"])
             self.assertFalse(jobs.exists())
+    def test_uncertain_baseline_call_never_claims_clean_abstention(self):
+        question="Xac suat nhiet do toi thieu De Bilt UTC ngay mai duoi 6.4 C, tai 2023-10-05?"
+        with patch.object(q,"ask",side_effect=OSError("interrupted after possible start")) as ask:
+            out=r.ask_paired(question,"data","jobs",run=True)
+            self.assertEqual(ask.call_count,1)
+            self.assertEqual(out["status"],"UNKNOWN_NO_REPLAY")
+            self.assertEqual(out["reason"],"PAIR_BASELINE_EFFECT_UNKNOWN_NO_REPLAY")
+            self.assertIsNone(out["paired_probability"]["p_baseline"])
+            self.assertIsNone(out["paired_probability"]["p_candidate"])
+        with patch.object(q,"ask",side_effect=OSError("read failed")) as ask:
+            out=r.ask_paired(question,"data","jobs",run=False)
+            self.assertEqual(ask.call_count,1)
+            self.assertEqual(out["status"],"ABSTAIN")
+            self.assertEqual(out["reason"],"PAIR_BASELINE_RECEIPT_INVALID")
 if __name__=="__main__":unittest.main()

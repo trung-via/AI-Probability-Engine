@@ -194,8 +194,9 @@ def ask_paired(question,data_dir,job_dir,*,run=True):
         out=q.ask(question,data_dir,job_dir,run=run)
     except (OSError,ValueError,TypeError,KeyError,ArithmeticError):
         out=q.result_base(question,q.parse_question(question))
-        out.update(status="ABSTAIN",reason="PAIR_BASELINE_RECEIPT_INVALID",
-                   answer_vi=q.message_for("PAIR_BASELINE_RECEIPT_INVALID"))
+        reason="PAIR_BASELINE_EFFECT_UNKNOWN_NO_REPLAY" if run else "PAIR_BASELINE_RECEIPT_INVALID"
+        out.update(status="UNKNOWN_NO_REPLAY" if run else "ABSTAIN",reason=reason,
+                   answer_vi=q.message_for(reason))
         out["mode"]="PUBLIC_HISTORICAL_PAIRED_ONLY"
         return unavailable(out,out["reason"])
     out["mode"]="PUBLIC_HISTORICAL_PAIRED_ONLY"

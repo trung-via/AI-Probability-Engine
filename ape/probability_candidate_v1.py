@@ -111,5 +111,3 @@ def dynamic_weights(weights,available_errors,eta=2.):
     vals={m:log(weights[m])-eta*sum(r[m] for r in available_errors) for m in MODELS};mx=max(vals.values())
     a={m:exp(v-mx) for m,v in vals.items()};z=sum(a.values())
     return {m:a[m]/z for m in MODELS}
-
-

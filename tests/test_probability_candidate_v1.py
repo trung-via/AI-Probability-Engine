@@ -28,4 +28,3 @@ class CandidateTests(unittest.TestCase):
   d=c.diagnostics(history(),"2020-01-01")
   self.assertEqual(d["n"],100);self.assertEqual(d["positive"],25)
   self.assertIn(c.routed_model(d),c.MODELS)
-

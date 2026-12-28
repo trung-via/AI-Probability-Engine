@@ -242,4 +242,3 @@ def derive(event,baseline,report,receipt_id):
           "memory":{"status":"NOT_CALLED","reason":"Same-site native recent protocol, separate REAL28 study",
              "decision_changed":None,"p_before":None,"p_after":None},**binding}
     return {**body,"pair_sha256":fingerprint(body)}
-
