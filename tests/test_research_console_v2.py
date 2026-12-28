@@ -61,6 +61,63 @@ class ConsoleTests(unittest.TestCase):
             self.assertIn("không tự xác minh",summary_sections(p)["learning"])
             p.write_text('{"learning":{},"learning":{}}',encoding="utf8")
             with self.assertRaises(ValueError):summary_sections(p)
+    def test_real_supervisor_read_only_summary(self):
+        from ape import research_supervisor_v2 as sup
+        from test_research_benchmark_jobs_v1 import technical_fixture
+        from ape.research_console_v2 import verified_snapshot, historical_paths
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); q=root/("a"*64+".sqlite")
+            item,raw=technical_fixture(root,"binary",["recent","binary_logistic_trend"])
+            cp=sup.initialize_technical(q,[item],{"jobs":1,"fits":1000,"seconds":20},raw_paths={item["name"]:raw})
+            initial=q.read_bytes()
+            self.assertEqual(verified_snapshot(q)["queue_status"],"READY")
+            self.assertEqual(q.read_bytes(),initial)
+            end=sup.run_next(q,expected_checkpoint_sha256=cp["checkpoint_sha256"])
+            self.assertEqual(end["status"],"COMPLETE")
+            original=q.read_bytes()
+            result=verified_snapshot(q)
+            self.assertEqual(result["state"],"VERIFIED_LOCAL_HISTORICAL")
+            self.assertEqual(result["checkpoint_sha256"],end["checkpoint_sha256"])
+            self.assertEqual(result["receipt_ids"],end["receipts"])
+            self.assertEqual(result["sources"][0]["scope"],"SYNTHETIC_FIXTURE")
+            self.assertTrue(result["comparisons"])
+            self.assertIsNone(result["memory"])
+            summary=summary_sections(historical_ledgers=historical_paths(root))
+            self.assertIn("UNAVAILABLE - no verified memory receipt",summary["learning"])
+            self.assertIn("SYNTHETIC_FIXTURE",summary["data"])
+            self.assertIn("COMPLETE",summary["research"])
+            self.assertEqual(q.read_bytes(),original)
+            stale=root/"old.sqlite";stale.write_bytes(original)
+            from unittest.mock import patch
+            with patch("ape.core.code_fingerprint",return_value="0"*64):
+                self.assertEqual(verified_snapshot(stale)["state"],"STALE_CODE_UNVERIFIED")
+            self.assertEqual(verified_snapshot(root/"missing.sqlite")["state"],"UNAVAILABLE")
+            bad=root/"bad.sqlite";bad.write_bytes(b"not a database")
+            self.assertEqual(verified_snapshot(bad)["state"],"UNVERIFIED_ERROR")
+
+    def test_memory_receipt_is_not_a_claim_of_learning(self):
+        from test_research_supervisor_v2 import TestV2,fixture
+        from ape import research_supervisor_v2 as sup
+        from ape.core import fingerprint
+        from ape.research_console_v2 import verified_snapshot
+        case=TestV2();case.setUp()
+        try:
+            g2=case.step(case.step(case.init()))
+            b,src,raw=fixture(case.root,"B",[g2["hypothesis"]["candidate"]])
+            attached=sup.attach_transfer(case.q,b,src,raw_path=raw,
+                    freeze_ref="https://github.com/fixture/repo/issues/1#issuecomment-2",
+                    freeze_hypothesis_sha256=fingerprint(g2["hypothesis"]),
+                    expected_checkpoint_sha256=g2["checkpoint_sha256"])
+            end=case.step(case.step(attached))
+            self.assertEqual(end["status"],"COMPLETE")
+            original=case.q.read_bytes()
+            summary=verified_snapshot(case.q)
+            self.assertEqual(summary["memory"]["receipt_id"],end["receipts"]["MEMORY"])
+            self.assertEqual(summary["memory"]["scope"],["SYNTHETIC_FIXTURE","SYNTHETIC_FIXTURE"])
+            self.assertIn("not causal ablation",summary_sections(historical_ledgers=[case.q])["learning"])
+            self.assertEqual(case.q.read_bytes(),original)
+        finally:case.tearDown()
+
     def test_receipt_json_rejects_nan(self):
         with self.assertRaises(ValueError):result_text({"probability":float("nan")})
     def test_empty_question(self):
