@@ -183,6 +183,42 @@ class ConsoleTests(unittest.TestCase):
         self.assertNotIn("SECRET",result_text({"job":{"checkpoint":{"failures":{"job":{"reason":"SECRET"}}}}}))
     def test_recursive_lease_redaction(self):
         self.assertNotIn("SECRET",result_text({"job":{"checkpoint":{"active_job":{"lease":"SECRET","kind":"TEST"}}}}))
+    def test_paired_answer_requires_native_binding_and_null_reason(self):
+        from ape.research_console_v2 import validate_paired_display,answer_text
+        from ape.core import fingerprint
+        from copy import deepcopy
+        event={"place":"BER","origin":"2023-01-01","timezone":"UTC","horizon":1}
+        pair={"status":"PAIRED","p_baseline":.4,"p_candidate":.6,"reason":None,"event_sha256":fingerprint(event),
+              "receipt_id":"r","checkpoint_sha256":"c","source_sha256":"s","cutoff":"2023-01-01T00:00:00+00:00","memory":{"status":"NOT_CALLED"}}
+        seal=lambda x:{**{k:v for k,v in x.items() if k!="pair_sha256"},"pair_sha256":fingerprint({k:v for k,v in x.items() if k!="pair_sha256"})}
+        pair=seal(pair)
+        output={"status":"PAIRED","probability":.4,"event":event,"as_of":"2023-01-01T00:00:00Z","source":{"normalized":{"sha256":"s"}},"job":{"receipt_id":"r","checkpoint":{"checkpoint_sha256":"c","status":"COMPLETE","receipts":{"j":"r"}}},"paired_probability":pair}
+        self.assertEqual(validate_paired_display(output),pair)
+        self.assertIn("40.0000%",answer_text(output))
+        self.assertIn("60.0000%",answer_text(output))
+        for bad in [dict(pair,p_candidate=float("nan")),dict(pair,p_candidate=-1),dict(pair,p_baseline=.5),
+                    dict(pair,event_sha256="wrong"),dict(pair,receipt_id="wrong"),dict(pair,checkpoint_sha256="wrong"),dict(pair,source_sha256="other")]:
+            with self.assertRaises(ValueError):validate_paired_display(dict(output,paired_probability=seal(bad) if not (type(bad["p_candidate"]) is float and bad["p_candidate"]!=bad["p_candidate"]) else bad))
+        for cp in [dict(output["job"]["checkpoint"],status="RUNNING"),
+                   dict(output["job"]["checkpoint"],receipts={}),
+                   dict(output["job"]["checkpoint"],receipts={"j":"other"})]:
+            forged=deepcopy(output);forged["job"]["checkpoint"]=cp
+            with self.assertRaises(ValueError):validate_paired_display(forged)
+        with self.assertRaises(ValueError):validate_paired_display(dict(output,paired_probability=seal(dict(pair,cutoff="2023-01-02T00:00:00Z"))))
+        with self.assertRaises(ValueError):validate_paired_display(dict(output,as_of="2023-01-02T00:00:00Z"))
+        with self.assertRaises(ValueError):validate_paired_display(dict(output,status="ABSTAIN",paired_probability=seal(dict(pair,status="UNAVAILABLE"))))
+        with self.assertRaises(ValueError):validate_paired_display(dict(output,paired_probability=seal(dict(pair,status="UNAVAILABLE"))))
+        abstain=seal(dict(pair,status="CANDIDATE_ABSTAIN",p_candidate=None,reason="INSUFFICIENT_CALIBRATION"))
+        self.assertIn("p_candidate: null",answer_text(dict(output,status="BASELINE",paired_probability=abstain)))
+        pending=deepcopy(output);pending["status"]="BASELINE";pending["job"]["checkpoint"]["status"]="RUNNING";pending["paired_probability"]=abstain
+        with self.assertRaises(ValueError):validate_paired_display(pending)
+        absent={"status":"ABSTAIN","probability":None,"job":None,"event":None,"paired_probability":seal({"status":"UNAVAILABLE","p_baseline":None,"p_candidate":None,"reason":"MISSING_SOURCE"})}
+        self.assertIn("p_candidate: null",answer_text(absent))
+        self.assertIn("MISSING_SOURCE",answer_text(absent))
+        with self.assertRaises(ValueError):validate_paired_display(dict(absent,paired_probability={"p_baseline":None,"p_candidate":None}))
+    def test_mode_rejects_transfer_binding_in_paired(self):
+        from ape.research_console_v2 import ask_shared
+        with self.assertRaises(ValueError):ask_shared("q","a","b",mode="paired",freeze_ref={"url":"bad"})
     def test_receipt_json_rejects_nan(self):
         with self.assertRaises(ValueError):result_text({"probability":float("nan")})
     def test_empty_question(self):

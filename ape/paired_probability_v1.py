@@ -1,0 +1,244 @@
+"""Same-event retrospective paired projection; native receipt is the authority."""
+from datetime import datetime,date,timedelta
+import math
+import random
+from statistics import mean
+from .core import fingerprint,code_fingerprint
+
+VERSION="APE.QuestionPairedProbability.v1"
+PREREG="https://github.com/trung-via/AI-Probability-Engine/issues/13#issuecomment-8159005747"
+SEED=390
+BLOCK=4
+
+class PairUnavailable(ValueError):
+    pass
+
+def _fail(reason):
+    raise PairUnavailable(reason)
+
+def _time(value):
+    try:
+        t=datetime.fromisoformat(value.replace("Z","+00:00"))
+        if t.utcoffset()!=timedelta(0):
+            _fail("PAIR_TIMEZONE_MISMATCH")
+        return t
+    except (TypeError,ValueError,AttributeError):
+        _fail("PAIR_TIME_INVALID")
+
+def _number(value):
+    if isinstance(value,bool) or not isinstance(value,(float,int)) or not math.isfinite(value) or not 0<=value<=1:
+        _fail("PAIR_PROBABILITY_INVALID")
+    return float(value)
+
+def _distribution(wrapper,model):
+    pred=wrapper["prediction"]
+    if pred["candidate_id"]!=model or pred["state"]!="PREDICT":
+        _fail("PAIR_MODEL_UNAVAILABLE")
+    dist=pred["distribution"]
+    if not isinstance(dist,dict) or dist.get("kind")!="binary" or "p" not in dist:
+        _fail("PAIR_DISTRIBUTION_MISMATCH")
+    return _number(dist["p"])
+
+def _target(t,event):
+    definition="Q2:"+fingerprint({k:v for k,v in event.items() if k!="origin"})
+    origin=_time(t["origin"])
+    h=event["horizon"]
+    if (t["series_id"]!=event["place"] or t["target_definition"]!=definition
+            or t["spec"]!={"kind":"binary"} or t["horizon_seconds"]!=(h+1)*86400
+            or _time(t["target_start"])!=origin+timedelta(days=1)
+            or _time(t["target_end"])!=origin+timedelta(days=h+1)):
+        _fail("PAIR_EVENT_TARGET_MISMATCH")
+    return origin
+
+def _history_source(issuance,event,query,code):
+    source=issuance["source"]
+    origin=_target(source["target"],event)
+    if origin>query:
+        _fail("PAIR_FUTURE_ISSUANCE")
+    for k in ("train","development"):
+        for row in source[k]:
+            before=_target(row["target"],event)
+            if (before>=origin or _time(row["target"]["target_end"])>origin
+                    or _time(row["available_at"])>origin or type(row["label"]) is not int
+                    or row["label"] not in (0,1)):
+                _fail("PAIR_LABEL_LEAKAGE")
+    # Candidate/empirical both generated from the identical issuance snapshot.
+    if len(issuance["forecasts"])!=2:
+        _fail("PAIR_CANDIDATE_ROSTER_MISMATCH")
+    for w in issuance["forecasts"]:
+        p=w["prediction"]
+        if (p["target"]!=source["target"] or p["source_sha256"]!=issuance["source_sha256"]
+                or p["code_sha256"]!=code
+                or _time(p["available_at"])>origin):
+            _fail("PAIR_PREDICTION_BINDING_MISMATCH")
+    return origin
+
+def _logit(p):
+    # Exact native p must be finite and in-range. Clamp only the logit
+    # transform boundary, not the reported native probability.
+    x=min(1-1e-6,max(1e-6,_number(p)))
+    return math.log(x/(1-x))
+
+def _logistic(x):
+    if x>=0:return 1/(1+math.exp(-x))
+    z=math.exp(x);return z/(1+z)
+
+def _fit_intercept(rows):
+    # Minimize historical Bernoulli NLL + intercept^2/2.
+    # Fixed L2=1, no candidate fitting from evaluation or query label.
+    z=[(_logit(r["candidate"]),r["label"]) for r in rows]
+    lo,hi=-12.0,12.0
+    for _ in range(60):
+        mid=(lo+hi)/2
+        g=mid+sum(_logistic(a+mid)-y for a,y in z)
+        if g>0:hi=mid
+        else:lo=mid
+    return (lo+hi)/2
+
+def _calibrate(raw,b):
+    return _number(_logistic(_logit(raw)+b))
+
+def _sample_blocks(items,rng):
+    n=len(items)
+    result=[]
+    while len(result)<n:
+        i=rng.randrange(n)
+        result.extend(items[(i+j)%n] for j in range(BLOCK))
+    return result[:n]
+
+def _interval(v):
+    xs=sorted(v)
+    return [xs[math.floor(.025*(len(xs)-1))],xs[math.floor(.975*(len(xs)-1))]]
+
+def _bootstrap_loss(rows):
+    rng=random.Random(SEED)
+    diffs=[r["candidate_loss"]-r["baseline_loss"] for r in rows]
+    return _interval([mean(_sample_blocks(diffs,rng)) for _ in range(2000)])
+
+def _bootstrap_candidate(rows,p):
+    rng=random.Random(SEED+1)
+    return _interval([_calibrate(p,_fit_intercept(_sample_blocks(rows,rng))) for _ in range(400)])
+
+def derive(event,baseline,report,receipt_id):
+    """Reject unbound/wrong/nonfinite predictions; deterministic pair projection.
+
+    Caller has already used the existing native Supervisor read_receipts
+    verifier; this additionally binds the exact event and checks temporal
+    separation for candidate calibration. No data retrieval or write.
+    """
+    query=_time(baseline["as_of"])
+    if query.date()!=date.fromisoformat(event["origin"]):
+        _fail("PAIR_QUERY_DATE_MISMATCH")
+    if _time(report["reconciled_at"])!=query:
+        _fail("PAIR_REPORT_CUTOFF_MISMATCH")
+    issuances=report["issuances"]
+    if not issuances:
+        _fail("PAIR_ISSUANCE_MISSING")
+    by_id={};code=code_fingerprint()
+    for issuance in issuances:
+        origin=_history_source(issuance,event,query,code)
+        ident=issuance["source"]["target"]["target_id"]
+        if ident in by_id:
+            _fail("PAIR_DUPLICATE_TARGET")
+        by_id[ident]=(origin,issuance)
+    latest=issuances[-1]
+    target=latest["source"]["target"];qid=target["target_id"]
+    if _time(target["origin"])!=query:
+        _fail("PAIR_QUERY_TARGET_MISSING")
+    rows=[];seen=set();query_seen=False
+    for pair in report["paired_rows"]:
+        tid=pair["target_id"]
+        if tid in seen or tid not in by_id:
+            _fail("PAIR_DUPLICATE_OR_UNKNOWN_ROW")
+        seen.add(tid)
+        origin,i=by_id[tid];t=i["source"]["target"]
+        if any(pair[k]!=t[k] for k in ("series_id","target_definition","horizon_seconds","origin","target_end")):
+            _fail("PAIR_ROW_TARGET_MISMATCH")
+        if (pair["representation"]!="binary" or pair["candidate_id"]!="recent"
+                or pair["baseline_id"]!="empirical" or pair["metric"]!="binary_brier"):
+            _fail("PAIR_ROW_MODEL_MISMATCH")
+        if tid==qid:
+            if pair["outcome"] is not None or pair["label_available_at"] is not None or pair["paired"] or pair["outcome_status"]!="UNKNOWN":
+                _fail("PAIR_QUERY_LABEL_EXPOSED")
+            query_seen=True
+            continue
+        if origin>=query:
+            _fail("PAIR_FUTURE_ROW")
+        if not pair["paired"]:
+            continue
+        available=_time(pair["label_available_at"])
+        y=pair["outcome"]
+        if (available>query or available<_time(t["target_end"])
+                or type(y) is not int or y not in (0,1)):
+            _fail("PAIR_CALIBRATION_LABEL_UNAVAILABLE")
+        if pair["candidate_state"]!="PREDICT" or pair["baseline_state"]!="PREDICT":
+            # Do not fit on apparent candidate performance from a fallback.
+            continue
+        b=_distribution(i["forecasts"][0],"empirical")
+        c=_distribution(i["forecasts"][1],"recent")
+        if (not math.isclose((b-y)**2,pair["baseline_loss"],abs_tol=1e-12)
+                or not math.isclose((c-y)**2,pair["candidate_loss"],abs_tol=1e-12)):
+            _fail("PAIR_SCORE_RECEIPT_MISMATCH")
+        rows.append(dict(target_id=tid,origin=origin.isoformat(),available_at=available.isoformat(),
+                         label=y,baseline=b,candidate=c))
+    if not query_seen:
+        _fail("PAIR_QUERY_ROW_MISSING")
+    # Same candidate and baseline on final target, not transfer NLL.
+    base=_distribution(latest["forecasts"][0],"empirical")
+    raw=_distribution(latest["forecasts"][1],"recent")
+    train=latest["source"]["train"]
+    if len(train)==0:
+        _fail("PAIR_QUERY_TRAIN_MISSING")
+    direct=(sum(r["label"] for r in train)+1)/(len(train)+2)
+    if (not math.isclose(base,_number(baseline["probability"]),abs_tol=1e-12)
+            or not math.isclose(base,direct,abs_tol=1e-12)):
+        _fail("PAIR_BASELINE_MISMATCH")
+    rows.sort(key=lambda r:r["origin"])
+    cut=len(rows)*3//5
+    hold=rows[cut:]
+    if len(hold)<12:
+        _fail("PAIR_INSUFFICIENT_CALIBRATION_HOLD")
+    hold_origin=_time(hold[0]["origin"])
+    calibration=[r for r in rows[:cut] if _time(r["available_at"])<=hold_origin]
+    n=len(calibration);positive=sum(r["label"] for r in calibration)
+    if n<24 or positive<3 or n-positive<3:
+        _fail("PAIR_INSUFFICIENT_CALIBRATION")
+    b=_fit_intercept(calibration)
+    evaluated=[]
+    for r in hold:
+        p=_calibrate(r["candidate"],b);y=r["label"]
+        evaluated.append(dict(target_id=r["target_id"],baseline_loss=(r["baseline"]-y)**2,
+                              raw_loss=(r["candidate"]-y)**2,candidate_loss=(p-y)**2))
+    calibrated=_calibrate(raw,b)
+    source=baseline["source"]
+    binding={"kind":"same_site_binary_historical","event_sha256":fingerprint(event),
+        "cutoff":query.isoformat(),"source_sha256":source["normalized"]["sha256"],
+        "source_snapshot_sha256":report["snapshot_sha256"],
+        "data_availability_proxy_days":source["availability_proxy_days"],
+        "time_basis":"UTC retrospective latest archive; availability proxy not PIT",
+        "query_target_id":qid,"query_label_used":False,"receipt_id":receipt_id,
+        "checkpoint_sha256":baseline["job"]["checkpoint"]["checkpoint_sha256"],
+        "run_sha256":report["run_sha256"],"code_sha256":code_fingerprint(),
+        "baseline_prediction_sha256":latest["forecasts"][0]["prediction"]["prediction_sha256"],
+        "candidate_prediction_sha256":latest["forecasts"][1]["prediction"]["prediction_sha256"],
+        "candidate_model_sha256":latest["forecasts"][1]["prediction"]["model_sha256"]}
+    body={"version":VERSION,"status":"PAIRED","p_baseline":base,"p_candidate":calibrated,
+          "candidate_raw_p":raw,"reason":None,"model":"recent8_intercept_calibrated",
+          "n":len(train),"calibration":{"method":"fixed L2=1 intercept on chronological matured OOS",
+             "n":n,"positive":positive,"negative":n-positive,"purged":cut-n,
+             "fit_end_available_at":max(r["available_at"] for r in calibration),
+             "held_first_origin":hold[0]["origin"],"intercept":b,
+             "calibration_sha256":fingerprint(calibration),"evaluation_sha256":fingerprint(evaluated),
+             "preregistration":PREREG},
+          "validation":{"n":len(hold),"baseline_brier":mean(r["baseline_loss"] for r in evaluated),
+             "candidate_raw_brier":mean(r["raw_loss"] for r in evaluated),
+             "candidate_brier":mean(r["candidate_loss"] for r in evaluated),
+             "adverse":sum(r["candidate_loss"]>r["baseline_loss"] for r in evaluated),
+             "paired_loss_difference_95_block4":_bootstrap_loss(evaluated),
+             "positive_count":sum(r["label"] for r in hold),
+             "label_maturity":"all hold labels available by query cutoff; hold not used in fit"},
+          "uncertainty":{"candidate_calibration_only_95_block4":_bootstrap_candidate(calibration,raw),
+             "warning":"Descriptive block resampling of historical calibration only, not a predictive interval or independent confirmation"},
+          "memory":{"status":"NOT_CALLED","reason":"Same-site native recent protocol, separate REAL28 study",
+             "decision_changed":None,"p_before":None,"p_after":None},**binding}
+    return {**body,"pair_sha256":fingerprint(body)}
