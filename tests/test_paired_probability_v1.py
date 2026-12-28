@@ -1,4 +1,4 @@
-import unittest,copy,tempfile
+import unittest,copy,tempfile,sqlite3
 from datetime import date,timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -107,6 +107,24 @@ class PairTests(unittest.TestCase):
         with patch.object(q,"ask",return_value=baseline), patch.object(r.supervisor,"read_receipts",side_effect=OSError("read blocked")):
             out=r.ask_paired("historical",None,None)
         self.assertEqual(out["paired_probability"]["status"],"CANDIDATE_ABSTAIN")
+        self.assertEqual(out["paired_probability"]["cutoff"],baseline["as_of"])
+        self.assertEqual(out["paired_probability"]["p_baseline"],.5)
+        self.assertIsNone(out["paired_probability"]["p_candidate"])
+    def test_sqlite_effect_exception_and_receipt_failure(self):
+        for error in (sqlite3.OperationalError("locked after possible START"),RuntimeError("worker failed")):
+            for run,expect in ((True,"UNKNOWN_NO_REPLAY"),(False,"ABSTAIN")):
+                with patch.object(q,"ask",side_effect=error) as ask:
+                    out=r.ask_paired("historical",None,None,run=run)
+                    self.assertEqual(ask.call_count,1)
+                    self.assertEqual(out["status"],expect)
+                    self.assertIsNone(out["paired_probability"]["p_baseline"])
+                    self.assertIsNone(out["paired_probability"]["p_candidate"])
+        e,baseline,_=data()
+        baseline.update(status="BASELINE",event=e,answer_vi="historical",
+                        job={"ledger_path":"never-read","receipt_id":"3"*64,
+                             "checkpoint":{"checkpoint_sha256":"2"*64}})
+        with patch.object(q,"ask",return_value=baseline), patch.object(r.supervisor,"read_receipts",side_effect=sqlite3.OperationalError("locked read")):
+            out=r.ask_paired("historical",None,None)
         self.assertEqual(out["paired_probability"]["cutoff"],baseline["as_of"])
         self.assertEqual(out["paired_probability"]["p_baseline"],.5)
         self.assertIsNone(out["paired_probability"]["p_candidate"])

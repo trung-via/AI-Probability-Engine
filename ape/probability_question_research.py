@@ -8,6 +8,7 @@ from datetime import date,timedelta
 from pathlib import Path
 import json
 import re
+import sqlite3
 from .core import canonical_json,fingerprint,code_fingerprint
 from . import probability_question_v2 as q
 from . import research_supervisor_v2 as supervisor
@@ -193,7 +194,7 @@ def ask_paired(question,data_dir,job_dir,*,run=True):
         return out
     try:
         out=q.ask(question,data_dir,job_dir,run=run)
-    except (OSError,ValueError,TypeError,KeyError,ArithmeticError):
+    except (OSError,ValueError,TypeError,KeyError,ArithmeticError,sqlite3.Error,RuntimeError):
         out=q.result_base(question,q.parse_question(question))
         reason="PAIR_BASELINE_EFFECT_UNKNOWN_NO_REPLAY" if run else "PAIR_BASELINE_RECEIPT_INVALID"
         out.update(status="UNKNOWN_NO_REPLAY" if run else "ABSTAIN",reason=reason,
@@ -215,7 +216,7 @@ def ask_paired(question,data_dir,job_dir,*,run=True):
         pair=derive(out["event"],out,receipt["result"],receipt["receipt_id"])
     except PairUnavailable as exc:
         return unavailable(out,str(exc))
-    except (OSError,ValueError,TypeError,KeyError,ArithmeticError):
+    except (OSError,ValueError,TypeError,KeyError,ArithmeticError,sqlite3.Error,RuntimeError):
         return unavailable(out,"PAIR_RECEIPT_INVALID")
     out["paired_probability"]=pair
     out["status"]="PAIRED"
