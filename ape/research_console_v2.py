@@ -4,6 +4,7 @@ import argparse
 import json
 import queue
 import threading
+import time
 import re
 import sqlite3
 from contextlib import closing
@@ -64,7 +65,8 @@ def verified_snapshot(path):
             live=cp.get("active_job")
             if live:
                 live={"job_id":live["job"]["job_id"],"kind":live["job"]["kind"],
-                      "expiry_ns":live["expiry_ns"]}
+                      "expiry_ns":live["expiry_ns"],
+                      "derived_lease_status":("EXPIRED_UNRECONCILED_NO_REPLAY" if time.time_ns()>live["expiry_ns"] else "WITHIN_STORED_LEASE_NOT_WORKER_PROOF")}
             failures=cp.get("failures")
             if failures is not None:
                 failures={jid:{"status":"UNKNOWN","reason":(

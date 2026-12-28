@@ -138,7 +138,12 @@ class ConsoleTests(unittest.TestCase):
                     sup.run_next(q,expected_checkpoint_sha256=cp["checkpoint_sha256"])
             start=sup.read_checkpoint(q); token=start["active_job"]["lease"]
             self.assertNotIn(token,result_text(verified_snapshot(q)))
+            before_expired=q.read_bytes()
             with patch.object(sup.time,"time_ns",return_value=start["active_job"]["expiry_ns"]+1):
+                expired=verified_snapshot(q)
+                self.assertEqual(expired["queue_status"],"RUNNING")
+                self.assertEqual(expired["active_job"]["derived_lease_status"],"EXPIRED_UNRECONCILED_NO_REPLAY")
+                self.assertEqual(q.read_bytes(),before_expired)
                 end=sup.resume(q,expected_checkpoint_sha256=start["checkpoint_sha256"])
             before=q.read_bytes()
             info=verified_snapshot(q);txt=result_text(info)
