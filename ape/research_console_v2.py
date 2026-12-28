@@ -4,6 +4,11 @@ import argparse
 import json
 import queue
 import threading
+import time
+import re
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 
 SECTIONS = ("Hỏi APE", "Nghiên cứu", "Năng lực", "Tự học", "Dữ liệu", "Dự báo thực (chỉ đọc)")
@@ -23,8 +28,132 @@ def result_text(result):
         raise ValueError("question evaluator must return an object")
     return json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False)
 
-def summary_sections(path=None):
-    """Display only caller-supplied, explicitly attributed summary text, not fabricated metrics."""
+def verified_snapshot(path):
+    """Read one explicitly historical Supervisor ledger in a single SQLite RO transaction.
+
+    The existing Supervisor verifier checks the entire manifest/event chain and
+    native historical receipts. No run_next, acquire, resume or outcome fetch.
+    The caller must supply a dedicated public historical research ledger.
+    """
+    from . import research_supervisor_v2 as sup
+    from . import research_benchmark_jobs_v1 as tech
+    from .core import code_fingerprint, parse_json
+    from .research_loop_v3 import _regular_db, _schema_check
+    path = Path(path)
+    observed = datetime.now(timezone.utc).isoformat()
+    out = {"ledger":path.name, "observed_at_utc":observed}
+    try:
+        path = _regular_db(path)
+        out["file_modified_at_utc"] = datetime.fromtimestamp(path.stat().st_mtime,timezone.utc).isoformat()
+        with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=2)) as conn:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+            _schema_check(conn)
+            rows=conn.execute("SELECT payload FROM loop_manifest WHERE id=1").fetchall()
+            if len(rows)!=1:raise ValueError("invalid manifest")
+            manifest=parse_json(rows[0][0])
+            version=manifest.get("version")
+            if version not in (sup.VERSION,sup.AMEND_VERSION,tech.VERSION):
+                raise ValueError("not a historical Supervisor V2 ledger")
+            if manifest.get("code_sha256") != code_fingerprint():
+                return {**out,"state":"STALE_CODE_UNVERIFIED",
+                        "reason":"Stored code fingerprint differs; use original verified checkout, not replay."}
+            manifest,state=sup._state(conn)
+            out["code_sha256"]=manifest["code_sha256"]
+            cp=sup._checkpoint(manifest,state)
+            # Do not expose lease token or per-row labels, observations or paths.
+            live=cp.get("active_job")
+            if live:
+                live={"job_id":live["job"]["job_id"],"kind":live["job"]["kind"],
+                      "expiry_ns":live["expiry_ns"],
+                      "derived_lease_status":("EXPIRED_UNRECONCILED_NO_REPLAY" if time.time_ns()>live["expiry_ns"] else "WITHIN_STORED_LEASE_NOT_WORKER_PROOF")}
+            failures=cp.get("failures")
+            if failures is not None:
+                failures={jid:{"status":"UNKNOWN","reason":(
+                    "EXPIRED_LEASE_NO_REPLAY" if failure["reason"] in ("expired START; no replay","expired lease; no replay")
+                    else "UNKNOWN_EFFECT_REDACTED")}
+                    for jid,failure in failures.items()}
+            resource=cp.get("resource_observation")
+            if resource is not None:
+                resource={"available_workers":resource["available_workers"],
+                          "sampled_free_memory_bytes":resource["sampled_free_memory_bytes"],
+                          "observation_ref_present":bool(resource["observation_ref"])}
+            out.update(state="VERIFIED_LOCAL_HISTORICAL",checkpoint_sha256=cp["checkpoint_sha256"],
+                       queue_status=cp["status"],event_count=cp["event_count"],
+                       reserved_jobs=cp["reserved_jobs"],actual_fits_completed=cp["actual_fits_completed"],
+                       elapsed_ms_completed=cp["elapsed_ms_completed"],active_job=live,
+                       next_job=cp["next_job"],failures=failures,
+                       resource_observation=resource,
+                       resource_note="Caller sample; OS-wide worker count not verified. No hard OS cap.",
+                       receipt_ids=cp["receipts"],sources=[],comparisons=[],memory=None)
+            if version==tech.VERSION:
+                items=[(i["scope"],i["source"],j["job_id"]) for i,j in zip(manifest["items"],manifest["jobs"])]
+            else:
+                items=[("PUBLIC_HISTORICAL",manifest["source"],"G1_BENCHMARK")]
+                if state["transfer"]:
+                    items.append(("PUBLIC_HISTORICAL",state["transfer"]["source"],"G3_BENCHMARK"))
+            for scope,src,key in items:
+                registry=src["registry_record"];sem=registry["semantics"]
+                if src["source_url"].startswith("https://example.invalid/"):scope="SYNTHETIC_FIXTURE"
+                out["sources"].append({"scope":scope,"source_url":src["source_url"],"raw_sha256":src["raw_sha256"],
+                    "dataset_id":sem["dataset_id"],"source_family":sem["source_family"],"units":sem["units"],
+                    "timezone":sem["timezone"],"availability_basis":sem["availability_basis"],
+                    "availability_verification":registry["availability_verification"],
+                    "license":src["license"],"receipt_id":cp["receipts"].get(key)})
+            for key,receipt in state["receipts"].items():
+                result=receipt["result"]
+                if key=="MEMORY":
+                    out["memory"]={k:result[k] for k in ("memory_input_sha256","paired_actual","requested_pairs",
+                            "relative_gain","adverse","decision","limitations")}
+                    out["memory"]["receipt_id"]=receipt["receipt_id"]
+                    out["memory"]["scope"]=[x["scope"] for x in out["sources"]]
+                elif "comparison_groups" in result:
+                    out["comparisons"].append({"receipt_id":receipt["receipt_id"],"run_sha256":result["run_sha256"],
+                          "code_scope":"historical; paired, not a claim of superiority",
+                          "scope":next((src["scope"] for src in out["sources"] if src["receipt_id"]==receipt["receipt_id"]),None),
+                          "groups":result["comparison_groups"]})
+            return out
+    except FileNotFoundError:
+        return {**out,"state":"UNAVAILABLE","reason":"Historical ledger not found."}
+    except (ValueError,KeyError,TypeError,OSError,sqlite3.Error,IndexError) as exc:
+        return {"ledger":path.name,"observed_at_utc":observed,"state":"UNVERIFIED_ERROR","reason":type(exc).__name__}
+
+def historical_paths(job_dir=None, explicit=()):
+    """Only dedicated question-ledger names and explicitly selected historical paths."""
+    candidates=list(map(Path,explicit))
+    if job_dir is not None:
+        folder=Path(job_dir)
+        if folder.is_dir() and not folder.is_symlink():
+            candidates.extend(sorted((p for p in folder.iterdir() if re.fullmatch("[0-9a-f]{64}\\.sqlite",p.name)),
+                                      key=lambda p:p.name))
+    # No scan outside the dedicated question folder; no implicit prospective directories.
+    return list(dict.fromkeys(p.absolute() for p in candidates))[:32]
+
+def live_sections(paths):
+    rows=[verified_snapshot(p) for p in paths]
+    def format_rows(label,fields,missing):
+        out=[label]
+        for r in rows:
+            if r["state"]!="VERIFIED_LOCAL_HISTORICAL":
+                out.append(result_text(r));continue
+            item={k:r[k] for k in ("ledger","state","observed_at_utc","file_modified_at_utc","checkpoint_sha256","code_sha256")}
+            item.update({k:r[k] for k in fields})
+            out.append(result_text(item))
+        if not rows:out.append("UNAVAILABLE - no historical Supervisor ledger selected.")
+        if missing and rows and not any(r.get(missing) for r in rows):
+            out.append("UNAVAILABLE - no verified "+missing+" receipt; not zero effect.")
+        return "\n\n".join(out)
+    return {
+      "research":format_rows("Supervisor read-only / local verified ledger (not independent source authentication)",
+                 ("queue_status","event_count","reserved_jobs","actual_fits_completed","elapsed_ms_completed","active_job",
+                  "next_job","failures","resource_observation","resource_note","receipt_ids"),None),
+      "capabilities":format_rows("Formula/model comparisons / matched historical cohorts",("comparisons",),"comparisons"),
+      "learning":format_rows("Actual MEMORY receipt / transfer gain, not causal ablation",("memory",),"memory"),
+      "data":format_rows("Recorded source provenance / availability and receipt binding",("sources",),"sources")
+    }
+
+def _manual_sections(path=None):
+    """Strict validation of caller-authored text. Never a verified receipt."""
     if path is None:
         summary = {}
     else:
@@ -53,6 +182,23 @@ def summary_sections(path=None):
             raise ValueError("invalid console summary")
         out[key] = "Tóm tắt do người gọi cung cấp (không tự xác minh):\n" + row["text"] + "\nBiên nhận:\n" + "\n".join(row["receipts"])
     return out
+
+def summary_sections(path=None, *, historical_ledgers=(), tolerate_manual_errors=False):
+    """Report verified ledgers even if independent mutable manual input is invalid."""
+    keys=("research","capabilities","learning","data")
+    try:
+        out=_manual_sections(path)
+    except (OSError,UnicodeError,ValueError,TypeError):
+        if not historical_ledgers and not tolerate_manual_errors:raise
+        out={key:"UNAVAILABLE - MANUAL / UNVERIFIED summary could not be read." for key in keys}
+    if historical_ledgers:
+        verified=live_sections(historical_ledgers)
+        out={k:verified[k]+"\n\n--- MANUAL / UNVERIFIED ---\n"+out[k] for k in keys}
+    return out
+
+def persist_result(result,path):
+    with Path(path).open("x",encoding="utf-8") as f:
+        f.write(result_text(result)+"\n")
 
 class ConsoleController:
     """The GUI never creates jobs itself; the evaluator owns idempotency and authorization."""
@@ -119,13 +265,14 @@ def main(argv=None):
     p.add_argument("--data-dir",required=True)
     p.add_argument("--job-dir",required=True)
     p.add_argument("--research-summary")
+    p.add_argument("--historical-ledger",action="append",default=[],help="Explicit public historical Supervisor V2 ledger; never a prospective ledger.")
     p.add_argument("--demo-question",help="Optional one-time local reproducible GUI demonstration.")
     p.add_argument("--result-out",help="Exclusive-create JSON receipt of the next GUI result.")
     p.add_argument("--exit-after-result",action="store_true",help="For unattended local smoke test only.")
     a=p.parse_args(argv)
     if a.exit_after_result and not a.demo_question: p.error("--exit-after-result requires --demo-question")
     if a.result_out and Path(a.result_out).exists():p.error("result-out already exists")
-    summaries=summary_sections(a.research_summary)
+    summaries=summary_sections(a.research_summary,historical_ledgers=historical_paths(a.job_dir,a.historical_ledger),tolerate_manual_errors=True)
     import tkinter as tk
     from tkinter import ttk, messagebox
     win=tk.Tk()
@@ -152,8 +299,17 @@ def main(argv=None):
         return body
     def show(widget,text):
         widget.configure(state="normal");widget.delete("1.0","end");widget.insert("1.0",text);widget.configure(state="disabled")
+    summary_viewers={}
+    def refresh_summaries():
+        try:
+            latest=summary_sections(a.research_summary,historical_ledgers=historical_paths(a.job_dir,a.historical_ledger),tolerate_manual_errors=True)
+        except Exception:
+            # Refresh failures must not misrepresent old snapshots as current.
+            latest={k:"UNAVAILABLE - read-only summary refresh failed." for k in summary_viewers}
+        for key,body in summary_viewers.items():show(body,latest[key])
     for index,key in enumerate(("research","capabilities","learning","data"),start=1):
-        show(viewer(pages[index]),summaries[key])
+        ttk.Button(pages[index],text="Refresh / read-only",command=refresh_summaries).pack(anchor="e",padx=14)
+        body=viewer(pages[index]);summary_viewers[key]=body;show(body,summaries[key])
     show(viewer(pages[5]),CYCLE1+"\n\nChỉ hiển thị biên nhận bất biến; không đụng lịch gốc hay dữ liệu outcome.")
     ttk.Label(pages[0],text="Nhập câu hỏi có miền, đơn vị, mốc và horizon được hỗ trợ:").pack(anchor="w",padx=14,pady=(12,4))
     query=tk.Text(pages[0],height=3,font=("Segoe UI",12),wrap="word");query.pack(fill="x",padx=14,pady=4)
@@ -189,8 +345,13 @@ def main(argv=None):
                 open_receipt()
                 submit_button.state(["!disabled"])
                 if out_path is not None:
-                    with out_path.open("x",encoding="utf-8") as f:f.write(result_text(value)+"\n")
+                    # Receipt persistence precedes any mutable, optional summary refresh.
+                    try:
+                        persist_result(value,out_path)
+                    except (OSError,ValueError):
+                        status.set("RESULT available; requested receipt export failed; do not replay.")
                     out_path=None
+                refresh_summaries()
                 if a.exit_after_result:win.after(300,win.destroy);return
             elif kind=="ERROR":
                 status.set("UNKNOWN / lỗi — không tự gửi lại. Đọc và đối soát job trước khi thử lại.")

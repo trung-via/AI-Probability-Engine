@@ -146,5 +146,122 @@ class TestQuestions(unittest.TestCase):
    q=f"Xác suất lượng mưa De Bilt UTC có {phrase} vượt 3 mm trong 7 ngày tiếp theo tại 2023-12-01?"
    e=self.parse(q);self.assertEqual((e["count"],e["count_comparison"]),(2,op))
    self.assertTrue(v.executable_certificate(v.norm(q),e))
+ def test_p330_day_relation_and_closed_threshold(self):
+  e=self.parse("O De Bilt, ngay hom sau 2021-03-11 UTC, nhiet do trung binh dung bang 3 C co xac suat the nao?")
+  self.assertEqual((e["origin"],e["horizon"],e["comparison"]),("2021-03-11",1,"=="))
+  e=self.parse("Xac suat nhiet do trung binh Bern ngay ke tiep sau 2021-03-11 UTC nam trong khoang 3 den 5 C, tinh ca hai dau?")
+  self.assertEqual((e["comparison"],e["threshold"],e["upper"]),("between",3,5))
+  for value,expected in [(2.99,0),(3,1),(5,1),(5.01,0)]:
+   self.assertEqual(v.label(e,{date(2021,3,12):value},date(2021,3,11)),expected)
+  for qualifier in ("khong tinh hai dau","chi tinh dau trai","tru dau phai","neu gio manh"):
+   r=v.parse_question("Xac suat nhiet do trung binh Bern ngay mai 2021-03-11 UTC nam trong khoang 3 den 5 C "+qualifier)
+   self.assertNotEqual(r["status"],"PARSED",r)
+ def test_p330_daily_rain_unit_not_rate_or_total(self):
+  e=self.parse("Xac suat luong mua De Bilt UTC ngay mai vuot 1 cm/ngay tai 2021-01-01?")
+  self.assertEqual((e["unit"],e["threshold"]),("mm",10))
+  for suffix in ("/gio","/ngay/gio","/m2","/ngay/km"):
+   self.assertNotEqual(v.parse_question("Xac suat luong mua De Bilt UTC ngay mai vuot 1 cm"+suffix+" tai 2021-01-01?")["status"],"PARSED")
+  self.assertNotEqual(v.parse_question("Xac suat tong luong mua De Bilt UTC trong 7 ngay vuot 10 mm/ngay tai 2022-01-01?")["status"],"PARSED")
+ def test_p330_fixed_weeks_and_calendar(self):
+  e=self.parse("Xac suat tong luong mua De Bilt UTC trong vong 2 tuan vuot 15 mm tai 2022-01-01?")
+  self.assertEqual(e["horizon"],14)
+  e=self.parse("Xac suat tong luong mua De Bilt UTC trong vong mot tuan vuot 15 mm tai 2022-01-01?")
+  self.assertEqual(e["horizon"],7)
+  self.assertEqual(v.parse_question("Xac suat tong luong mua De Bilt UTC trong 1 thang vuot 15 mm tai 2022-01-01?")["reason"],"CALENDAR_WINDOW_REQUIRED")
+  self.assertNotEqual(v.parse_question("Xac suat tong luong mua De Bilt UTC trong 1 tuan trong 8 ngay vuot 15 mm tai 2022-01-01?")["status"],"PARSED")
+  e=self.parse("Xac suat tong luong mua De Bilt UTC trong khoang tu ngay 2022-01-02 den ngay 2022-01-08, gom hai dau vuot 15 mm tai 2022-01-01?")
+  self.assertEqual(e["horizon"],7)
+  for modified in ("UTC+7","ICT","gio dia phuong"):
+   self.assertNotEqual(v.parse_question("Xac suat tong luong mua De Bilt "+modified+" trong 1 tuan vuot 15 mm tai 2022-01-01?")["status"],"PARSED")
+
+
+ def test_p330_explicit_origin_vs_inclusive_target(self):
+  base="Xac suat tong luong mua De Bilt UTC "
+  for duration in ("trong 1 tuan","trong 7 ngay"):
+   for relation in ("tu","tinh tu","ke tu"):
+    q=base+duration+" "+relation+" 2022-01-01 vuot 15 mm?"
+    r=v.parse_question(q)
+    self.assertEqual((r["status"],r["reason"]),("CLARIFY","ORIGIN_OR_FIRST_TARGET_DATE_REQUIRED"),r)
+   e=self.parse(base+duration+" tu moc 2022-01-01 vuot 15 mm?")
+   self.assertEqual((e["origin"],e["horizon"]),("2022-01-01",7))
+  e=self.parse(base+"tu ngay 2022-01-02 den ngay 2022-01-08 vuot 15 mm tai ngay goc 2022-01-01?")
+  self.assertEqual((e["origin"],e["horizon"]),("2022-01-01",7))
+  e=self.parse("Xac suat luong mua De Bilt UTC ngay mai tinh tu 2022-01-01 vuot 15 mm?")
+  self.assertEqual((e["origin"],e["horizon"]),("2022-01-01",1))
+ def test_p330_nonfinite_thresholds_ranges_quantile(self):
+  huge="9"*308; overflow="9"*309
+  for phrase in ("vuot "+huge+" cm/ngay","vuot "+overflow+" mm","tu 1 den "+huge+" cm/ngay","tu "+overflow+" den 9 mm"):
+   r=v.parse_question("Xac suat luong mua De Bilt UTC ngay mai "+phrase+" tai 2022-01-01?")
+   self.assertEqual(r["status"],"INVALID",r)
+   self.assertEqual(r["reason"],"INVALID_NUMERIC_THRESHOLD",r)
+  for phrase in ("vuot "+huge+" F","tu 1 den "+overflow+" F"):
+   r=v.parse_question("Xac suat nhiet do trung binh Bern UTC ngay mai "+phrase+" tai 2022-01-01?")
+   self.assertEqual(r["status"],"INVALID",r)
+   self.assertEqual(r["reason"],"INVALID_NUMERIC_THRESHOLD",r)
+  r=v.parse_question("Xac suat nhiet do trung binh Bern UTC ngay mai vuot 5 C voi dieu kien luong mua vuot "+overflow+" mm tai 2022-01-01?")
+  self.assertEqual((r["status"],r["reason"]),("INVALID","INVALID_NUMERIC_THRESHOLD"),r)
+  q="Phan vi "+overflow+" cua nhiet do trung binh Bern UTC ngay mai tai 2022-01-01?"
+  r=v.parse_question(q)
+  self.assertEqual((r["status"],r["reason"]),("INVALID","INVALID_QUANTILE"),r)
+
+ def test_p330_explicit_range_date_boundaries(self):
+  for origin,start,end in (
+      ("9999-12-31","9999-12-30","9999-12-31"),
+      ("9999-12-31","9999-12-31","9999-12-31"),
+      ("0001-01-01","0001-01-01","0001-01-02"),
+      ("0001-01-01","0001-01-03","0001-01-02")):
+   q=f"Xac suat tong luong mua De Bilt moc {origin} UTC tu {start} den {end} vuot 5 mm?"
+   r=v.parse_question(q)
+   self.assertEqual((r["status"],r["reason"]),("INVALID","CONTRADICTORY_TARGET_RANGE"),r)
+  for origin,start,end in (
+      ("9999-12-30","9999-12-31","9999-12-31"),
+      ("0001-01-01","0001-01-02","0001-01-02")):
+   q=f"Xac suat tong luong mua De Bilt moc {origin} UTC tu {start} den {end} vuot 5 mm?"
+   r=v.parse_question(q)
+   self.assertEqual((r["status"],r["reason"]),("ABSTAIN","ORIGIN_OUTSIDE_FROZEN_RETROSPECTIVE_WINDOW"),r)
+  for origin in ("0000-01-01","9999-02-29","2023-02-29"):
+   q=f"Xac suat luong mua De Bilt moc {origin} UTC ngay mai vuot 5 mm?"
+   r=v.parse_question(q)
+   self.assertEqual((r["status"],r["reason"]),("INVALID","INVALID_DATE"),r)
+  for origin in ("0001-01-01","9999-12-31"):
+   q=f"Xac suat luong mua De Bilt moc {origin} UTC ngay mai vuot 5 mm?"
+   r=v.parse_question(q)
+   self.assertEqual((r["status"],r["reason"]),("ABSTAIN","ORIGIN_OUTSIDE_FROZEN_RETROSPECTIVE_WINDOW"),r)
+
 if __name__=="__main__":unittest.main()
 
+
+class TestSourceCsvSchema(unittest.TestCase):
+ def test_semantic_header_and_row_width(self):
+  import json,hashlib
+  from datetime import date
+  with tempfile.TemporaryDirectory() as tmp:
+   root=Path(tmp);raw=root/"raw.txt";raw.write_text("fixture")
+   normal=root/"norm.csv"
+   def pin(p):return {"file":p.name,"sha256":hashlib.sha256(p.read_bytes()).hexdigest(),"bytes":p.stat().st_size}
+   def put(text,schema="APE.P300.C.SourcePack.v2",place="DE_BILT"):
+    normal.write_text(text,encoding="utf8")
+    family,name,url,license,lag=v.SOURCES[place]
+    (root/"sources.json").write_text(json.dumps({"schema":schema,"sources":{place:{"family":family,"source_url":url,"lag_days":lag,"raw":[pin(raw)],"normalized":pin(normal),"normalization":{"fixture":True}}}}),encoding="utf8")
+   e={"place":"DE_BILT","variable":"temperature_mean"}
+   head="date,temperature_min,temperature_mean,temperature_max,precipitation\n"
+   put(head+"2016-01-01,1,5,10,\n")
+   self.assertEqual(v.source_data(root,e)[0],{date(2016,1,1):5.0})
+   put("temperature_mean,precipitation,date,temperature_max,temperature_min\n5,,2016-01-01,10,1\n")
+   self.assertEqual(v.source_data(root,e)[0],{date(2016,1,1):5.0})
+   self.assertIsNone(v.source_data(root,{**e,"variable":"precipitation"})[0][date(2016,1,1)])
+   invalid=[(head+"2016-01-01,1,5,10\n","row width"),
+     (head+"2016-01-01,1,5,10,,bogus\n","row width"),
+     (head.rstrip()+",temperature_mean\n2016-01-01,1,5,10,,6\n","header"),
+     (head.rstrip()+",\n2016-01-01,1,5,10,,1\n","header"),
+     (head.replace(",precipitation","" )+"2016-01-01,1,5,10\n","identity columns"),
+     (head+"2016-01-01,10,5,1,0\n","invariant"),
+     (head+"2016-01-01,1,5,10,-0.1\n","trace"),
+     (head+"2016-01-01,1,5,10,nan\n","trace"),
+     (head+"2016-01-01,1,5,10,0\n2016-01-01,1,5,10,1\n","chronology")]
+   for body,message in invalid:
+    with self.subTest(message=message):
+     put(body)
+     with self.assertRaisesRegex(ValueError,message):v.source_data(root,e)
+   put(head+"2016-01-01,1,5,10,0\n",place="BER")
+   with self.assertRaisesRegex(ValueError,"06-06"):v.source_data(root,{"place":"BER","variable":"precipitation"})
