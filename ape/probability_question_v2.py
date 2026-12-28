@@ -235,7 +235,7 @@ def parse_question(question):
         origin=outside[0]
         for m in re.finditer(r"\b(?:(?:tinh|ke)\s+)?tu\s+(?:ngay\s+)?"+DATE,s):
             if not range_match.start()<=m.start()<range_match.end():return done("CLARIFY",reason="ORIGIN_OR_FIRST_TARGET_DATE_REQUIRED")
-        if b<a or a!=origin+DAY:return done("INVALID",reason="CONTRADICTORY_TARGET_RANGE")
+        if b<a or (a-origin).days!=1:return done("INVALID",reason="CONTRADICTORY_TARGET_RANGE")
         n_range=(b-a).days+1
     else:
         if len(ds)!=1:return done("CLARIFY",reason="AMBIGUOUS_DATES")

@@ -204,6 +204,30 @@ class TestQuestions(unittest.TestCase):
   r=v.parse_question(q)
   self.assertEqual((r["status"],r["reason"]),("INVALID","INVALID_QUANTILE"),r)
 
+ def test_p330_explicit_range_date_boundaries(self):
+  for origin,start,end in (
+      ("9999-12-31","9999-12-30","9999-12-31"),
+      ("9999-12-31","9999-12-31","9999-12-31"),
+      ("0001-01-01","0001-01-01","0001-01-02"),
+      ("0001-01-01","0001-01-03","0001-01-02")):
+   q=f"Xac suat tong luong mua De Bilt moc {origin} UTC tu {start} den {end} vuot 5 mm?"
+   r=v.parse_question(q)
+   self.assertEqual((r["status"],r["reason"]),("INVALID","CONTRADICTORY_TARGET_RANGE"),r)
+  for origin,start,end in (
+      ("9999-12-30","9999-12-31","9999-12-31"),
+      ("0001-01-01","0001-01-02","0001-01-02")):
+   q=f"Xac suat tong luong mua De Bilt moc {origin} UTC tu {start} den {end} vuot 5 mm?"
+   r=v.parse_question(q)
+   self.assertEqual((r["status"],r["reason"]),("ABSTAIN","ORIGIN_OUTSIDE_FROZEN_RETROSPECTIVE_WINDOW"),r)
+  for origin in ("0000-01-01","9999-02-29","2023-02-29"):
+   q=f"Xac suat luong mua De Bilt moc {origin} UTC ngay mai vuot 5 mm?"
+   r=v.parse_question(q)
+   self.assertEqual((r["status"],r["reason"]),("INVALID","INVALID_DATE"),r)
+  for origin in ("0001-01-01","9999-12-31"):
+   q=f"Xac suat luong mua De Bilt moc {origin} UTC ngay mai vuot 5 mm?"
+   r=v.parse_question(q)
+   self.assertEqual((r["status"],r["reason"]),("ABSTAIN","ORIGIN_OUTSIDE_FROZEN_RETROSPECTIVE_WINDOW"),r)
+
 if __name__=="__main__":unittest.main()
 
 
