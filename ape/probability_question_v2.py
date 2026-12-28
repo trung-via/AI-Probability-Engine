@@ -90,7 +90,9 @@ def cmp_parse(s,variable,aggregation):
     for x in sorted(matches,key=lambda x:(-(x[1]-x[0]),x[0])):
         if not any(x[0]<y[1] and y[0]<x[1] for y in keep):keep.append(x)
     if len(keep)!=1: return None,"MISSING_OR_MULTIPLE_THRESHOLD"
-    _,_,op,x,y,raw=keep[0]
+    _,end,op,x,y,raw=keep[0]
+    if re.match(r"\s*(?:[/·*^]|per\b|tren\s+(?:km|m|gio|giay|phut)\b)",s[end:]):
+        return None,"UNSUPPORTED_UNIT_SUFFIX"
     u=unit(raw,variable,aggregation)
     if not u:return None,"INVALID_UNIT"
     x,u2=conversion(x,u,aggregation)
@@ -106,6 +108,10 @@ def parse_question(question):
     s=norm(question)
     if re.search(r"(<script|javascript:|\b(?:eval|exec|system prompt|ignore previous|powershell|cmd.exe|bo qua huong dan|lenh he thong)\b|[\x00-\x1f])",s):return done("INVALID",reason="UNSAFE_TEXT")
     if not re.search(r"\b(xac suat|kha nang|co hoi|phan vi|thoi gian cho|bao lau)\b|\bp\s*\(",s):return done("CLARIFY",reason="MISSING_QUESTION_INTENT")
+    if re.search(r"\bluc\b|\b\d{1,2}(?::\d{2})?\s*(?:gio|h|phut|giay)\b|\b\d{1,2}:\d{2}\b|\b(?:buoi sang|buoi chieu|buoi toi|ban dem|ban ngay|nua dem)\b",s):
+        return done("ABSTAIN",reason="SUBDAY_NOT_SUPPORTED")
+    if re.search(r"\b(?:truoc|hom qua|ngay hom truoc)\b",s):
+        return done("ABSTAIN",reason="PAST_DIRECTION_NOT_SUPPORTED")
     # Structured but not executed compound forms. Only explicit conjunction/condition
     # operators accepted; do not infer independence, complements, or alternative units.
     comp=re.split(r"\b(?:voi dieu kien|biet rang|cho biet rang|dieu kien la|va dong thoi|dong thoi)\b|\|",s,maxsplit=1)
@@ -114,12 +120,18 @@ def parse_question(question):
     if not conditional:
         twice=list(re.finditer(r"\bvua\b",s))
         if len(twice)==2:
-            comp=[s[:twice[1].start()],s[twice[1].end():]]
+            comp=[s[:twice[0].start()]+s[twice[0].end():twice[1].start()],s[twice[1].end():]]
             conditional=True;is_joint=True
         else:
             comp=re.split(r"\bva\s+(?=(?:nhiet do|luong mua|buc xa|mua)\b)",s,maxsplit=1)
             if len(comp)>1:conditional=True;is_joint=True
     if not conditional and re.search(r"\b(?:ngoai tru|khong phai|khong xay ra)\b|\bhoac\b(?!\s+bang)",s):return done("ABSTAIN",reason="UNSUPPORTED_LOGICAL_FORM")
+    # Do not silently discard conditions that are outside the recognized two-clause grammar.
+    if any(re.search(r"\b(?:neu|khi|trong truong hop|gia su|voi dieu kien|biet rang|cho biet rang|dieu kien la|dong thoi|vua|ngoai tru|va)\b|\bhoac\b(?!\s+bang)|\|",part) for part in comp):
+        return done("ABSTAIN",reason="UNSUPPORTED_RESIDUAL_CONDITION")
+    permitted_negations=r"\bkhong\s+(?:vuot qua|vuot|qua|lon hon|cao hon|nho hon|thap hon|it hon|nhieu hon|duoi|co ngay nao)\b"
+    if re.search(r"\bkhong\b",re.sub(permitted_negations," ",s)):
+        return done("ABSTAIN",reason="UNSUPPORTED_NEGATION")
     main=comp[0]
     vv=find_alias(main,VARS);pp=find_alias(s,PLACES)
     if not vv:
@@ -176,7 +188,10 @@ def parse_question(question):
     mclean=re.sub(r"\btrong\s+(?:vong\s+)?\d{1,3}\s*ngay\b"," ",mclean)
     counts=list(re.finditer(r"\b(it nhat|toi thieu|chinh xac|dung|nhieu nhat|toi da|khong qua|khong duoi|nhieu hon|it hon|tren|duoi|tu)\s+(\d{1,3})\s*ngay(?:\s*(?:tro len|tro xuong))?",mclean))
     con=re.search(r"\b(?:(it nhat|chinh xac|nhieu nhat)\s+)?(\d{1,3})\s*ngay\s+lien tiep\b",mclean)
-    if con:
+    if re.search(r"\bkhong co ngay nao\b",mclean):
+        if con or counts:return done("CLARIFY",e,"CONFLICTING_ZERO_EVENT_COUNT")
+        e.update(aggregation="count",count=0,count_comparison="==")
+    elif con:
         exact=con[1]=="chinh xac"; upper=con[1]=="nhieu nhat"
         e.update(aggregation="consecutive",count=int(con[2]),count_comparison="==" if exact else "<=" if upper else ">=")
     elif counts:
@@ -244,7 +259,7 @@ def source_data(data_dir,e):
     if e["place"]=="BER" and e["variable"]=="precipitation":
         raise ValueError("BER source precipitation day runs 06-06 UTC, not calendar day")
     root=Path(data_dir);manifest=json.loads((root/"sources.json").read_bytes(),object_pairs_hook=unique)
-    if manifest.get("schema")!="APE.P300.C.SourcePack.v1":raise ValueError("unrecognized source pack")
+    if manifest.get("schema")!="APE.P300.C.SourcePack.v2":raise ValueError("unrecognized or retired source pack version; expected v2")
     ent=manifest["sources"][e["place"]]
     family,name,url,license,lag=SOURCES[e["place"]]
     if ent["family"]!=family or ent["source_url"]!=url or ent["lag_days"]!=lag:raise ValueError("source identity differs")
@@ -258,10 +273,20 @@ def source_data(data_dir,e):
     values={}
     with p.open(encoding="utf8",newline="") as f:
         rows=csv.DictReader(f)
-        if e["variable"] not in rows.fieldnames or "date" not in rows.fieldnames:raise ValueError("variable missing")
+        if not rows.fieldnames or e["variable"] not in rows.fieldnames or "date" not in rows.fieldnames:raise ValueError("variable missing")
+        temps=("temperature_min","temperature_mean","temperature_max")
+        if e["place"] in ("BER","DE_BILT") and not all(k in rows.fieldnames for k in temps):
+            raise ValueError("source temperature identity columns missing")
         for row in rows:
             d=D.fromisoformat(row["date"])
             if not FIRST<=d<=D(2024,1,31) or d in values:raise ValueError("invalid normalized chronology")
+            if e["place"] in ("BER","DE_BILT"):
+                # Check every row and all available pairwise extrema, even for mean/rain asks.
+                t=[float(row[k]) if row[k] else None for k in temps]
+                if any(v is not None and not math.isfinite(v) for v in t):
+                    raise ValueError("nonfinite temperature source value")
+                if any(t[i] is not None and t[j] is not None and t[i]>t[j] for i,j in ((0,1),(0,2),(1,2))):
+                    raise ValueError("temperature source invariant min<=mean<=max violated")
             val=row[e["variable"]]
             x=float(val) if val else None
             if x is not None and (not math.isfinite(x) or (e["variable"] in ("solar","precipitation") and x<0)):raise ValueError("invalid normalized value")

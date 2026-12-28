@@ -88,5 +88,39 @@ class TestQuestions(unittest.TestCase):
   e=self.parse("Xác suất lượng mưa De Bilt UTC ngày mai lớn hơn hoặc bằng 7 mm tại 2022-03-23?")
   self.assertEqual(e["comparison"],">=")
   self.parse("Xác suất nhiệt độ trung bình Bern UTC ngày mai vượt 5 °C hoặc dưới 2 °C tại 2022-05-22?","ABSTAIN")
+ def test_fail_closed_residual_semantics(self):
+  q="Xac suat luong mua De Bilt UTC khong co ngay nao vuot 3 mm trong 7 ngay tiep theo tai 2023-12-01?"
+  e=self.parse(q);self.assertEqual((e["aggregation"],e["count"],e["count_comparison"]),("count",0,"=="))
+  base="Xac suat nhiet do trung binh Bern UTC ngay mai "
+  tail=" tai 2023-12-01?"
+  for body in ("vuot 10 C va gio duoi 5 m/s","vuot 10 C neu gio lon","luc 12 gio vuot 10 C"):
+   self.parse(base+body+tail,"ABSTAIN")
+  self.parse(base+"vuot 10 C/km"+tail,"INVALID")
+  self.parse("Xac suat luong mua De Bilt UTC co it nhat 2 ngay vuot 3 mm trong 7 ngay tiep theo truoc 2023-12-01?","ABSTAIN")
+  self.parse("Xác suất lượng mưa De Bilt UTC có ít nhất chín ngày vượt 3 mm trong 7 ngày tiếp theo tại 2023-12-01?","CLARIFY")
+  self.parse("Xác suất nhiệt độ trung bình Bern UTC ngày mai vượt 10 C đồng thời lượng mưa dưới 5 mm đồng thời gió lớn tại 2023-12-01?","ABSTAIN")
+ def test_source_admission_retired_pack_and_wrong_extrema(self):
+  import json,hashlib
+  from pathlib import Path
+  with tempfile.TemporaryDirectory() as tmp:
+   root=Path(tmp);jobs=root/"jobs"
+   raw=root/"synthetic.csv";raw.write_bytes(b"synthetic fixture")
+   normal=root/"normalized.csv"
+   def pin(p):return {"file":p.name,"sha256":hashlib.sha256(p.read_bytes()).hexdigest(),"bytes":p.stat().st_size}
+   def manifest(place,schema):
+    family,name,url,license,lag=v.SOURCES[place]
+    obj={"schema":schema,"sources":{place:{"family":family,"source_url":url,"lag_days":lag,"raw":[pin(raw)],"normalized":pin(normal),"normalization":{"fixture":True}}}}
+    (root/"sources.json").write_text(json.dumps(obj),encoding="utf8")
+   q="Xác suất lượng mưa De Bilt UTC ngày mai vượt 1 mm tại 2023-12-01?"
+   normal.write_text("date,temperature_mean,temperature_max,temperature_min,precipitation\\n2016-01-01,5,1,10,2\\n".replace("\\n","\n"),encoding="utf8")
+   manifest("DE_BILT","APE.P300.C.SourcePack.v1")
+   r=v.ask(q,root,jobs);self.assertEqual(r["status"],"ABSTAIN");self.assertIn("retired source pack",r["answer_vi"])
+   manifest("DE_BILT","APE.P300.C.SourcePack.v2")
+   r=v.ask(q,root,jobs);self.assertEqual(r["status"],"ABSTAIN");self.assertIn("temperature source invariant",r["answer_vi"])
+   self.assertFalse(jobs.exists())
+   manifest("BER","APE.P300.C.SourcePack.v2")
+   q="Xác suất nhiệt độ trung bình Bern UTC ngày mai vượt 8 °C tại 2023-12-01?"
+   r=v.ask(q,root,jobs);self.assertEqual(r["status"],"ABSTAIN");self.assertIn("temperature source invariant",r["answer_vi"])
+   self.assertFalse(jobs.exists())
 if __name__=="__main__":unittest.main()
 
