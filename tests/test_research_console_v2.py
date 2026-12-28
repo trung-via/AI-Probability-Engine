@@ -119,6 +119,9 @@ class ConsoleTests(unittest.TestCase):
             original=case.q.read_bytes()
             summary=verified_snapshot(case.q)
             self.assertEqual(summary["memory"]["receipt_id"],end["receipts"]["MEMORY"])
+            self.assertEqual([x["kind"] for x in summary["research_stages"]], list(sup.JOBS))
+            self.assertTrue(all(x["state"]=="EXECUTED" and x["receipt_id"] for x in summary["research_stages"]))
+            self.assertEqual(summary["research_stages"][1]["candidate"], end["hypothesis"]["candidate"])
             self.assertEqual(summary["memory"]["scope"],["SYNTHETIC_FIXTURE","SYNTHETIC_FIXTURE"])
             self.assertIn("not causal ablation",summary_sections(historical_ledgers=[case.q])["learning"])
             self.assertEqual(case.q.read_bytes(),original)
@@ -156,6 +159,22 @@ class ConsoleTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):persist_result({"status":"other"},out)
             self.assertEqual(json.loads(out.read_bytes()),{"status":"BASELINE"})
 
+    def test_exact_mode_and_preview_retained_for_readonly(self):
+        calls=[]
+        def ask(q,d,j,*,run,mode,preview,freeze_ref):
+            calls.append((q,run,mode,preview,freeze_ref))
+            return {"status":"WAIT_DATA","job":{"job_id":"distinct"}}
+        c=ConsoleController("a","b",ask)
+        preview={"question":"q","event":{"threshold":1}}
+        self.assertTrue(c.submit("q",mode="research",preview=preview,freeze_ref="ref"))
+        preview["event"]["threshold"]=2
+        self.wait_result(c);self.assertTrue(c.read_status())
+        until=time.monotonic()+2
+        while len(calls)<2 and time.monotonic()<until:time.sleep(.01)
+        self.assertEqual(calls,[("q",True,"research",{"question":"q","event":{"threshold":1}},"ref"),
+                                ("q",False,"research",{"question":"q","event":{"threshold":1}},"ref")])
+    def test_recursive_lease_redaction(self):
+        self.assertNotIn("SECRET",result_text({"job":{"checkpoint":{"active_job":{"lease":"SECRET","kind":"TEST"}}}}))
     def test_receipt_json_rejects_nan(self):
         with self.assertRaises(ValueError):result_text({"probability":float("nan")})
     def test_empty_question(self):

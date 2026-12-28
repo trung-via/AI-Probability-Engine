@@ -265,3 +265,77 @@ class TestSourceCsvSchema(unittest.TestCase):
      with self.assertRaisesRegex(ValueError,message):v.source_data(root,e)
    put(head+"2016-01-01,1,5,10,0\n",place="BER")
    with self.assertRaisesRegex(ValueError,"06-06"):v.source_data(root,{"place":"BER","variable":"precipitation"})
+
+
+class TestDialogue(unittest.TestCase):
+ def test_date_roles_preserve_count_and_window(self):
+  q="Xac suat luong mua De Bilt UTC co it nhat 2 ngay vuot 3 mm trong 7 ngay tu 2023-12-01?"
+  p=v.preview_question(q)
+  self.assertEqual(p["clarification"]["field"],"date_role")
+  a=v.clarify_question(p,choice_id="origin")
+  b=v.clarify_question(p,choice_id="first_target")
+  self.assertEqual((a["status"],b["status"]),("PARSED","PARSED"))
+  self.assertEqual(a["event"]["origin"],"2023-12-01")
+  self.assertEqual(b["event"]["origin"],"2023-11-30")
+  self.assertEqual(a["target_window"]["first_inclusive"],"2023-12-02")
+  self.assertEqual(a["target_window"]["last_inclusive"],"2023-12-08")
+  self.assertEqual(b["target_window"]["first_inclusive"],"2023-12-01")
+  self.assertEqual(b["target_window"]["last_inclusive"],"2023-12-07")
+  self.assertEqual({k:t for k,t in a["event"].items() if k!="origin"},{k:t for k,t in b["event"].items() if k!="origin"})
+  self.assertNotEqual(a["preview_id"],b["preview_id"])
+  self.assertIsNone(a["probability"]);self.assertIsNone(a["job"])
+ def test_temperature_and_timezone_sequential(self):
+  q="Xac suat nhiet do Bern ngay mai vuot 10 C tai 2023-12-01?"
+  p=v.preview_question(q); self.assertEqual(p["clarification"]["field"],"variable")
+  p=v.clarify_question(p,choice_id="min")
+  self.assertEqual(p["clarification"]["field"],"timezone")
+  p=v.clarify_question(p,choice_id="utc")
+  self.assertEqual(p["status"],"PARSED");self.assertEqual(p["event"]["variable"],"temperature_min")
+ def test_tamper_and_changed_question(self):
+  q="Xac suat nhiet do trung binh Bern UTC ngay mai vuot 10 C tai 2023-12-01?"
+  p=v.preview_question(q)
+  q2=q.replace("10 C","12 C")
+  revised=v.clarify_question(p,revised_question=q2)
+  self.assertEqual(revised["event"]["threshold"],12)
+  self.assertNotEqual(revised["preview_id"],p["preview_id"])
+  with tempfile.TemporaryDirectory() as tmp:
+   jobs=Path(tmp)/"jobs"
+   for altered in ({**p,"question":q2},{**p,"event":{**p["event"],"threshold":12}},{**p,"preview_id":revised["preview_id"]}):
+    with self.assertRaises(ValueError):v.confirm_question(altered,tmp,jobs)
+   self.assertFalse(jobs.exists())
+   r=v.confirm_question(revised,tmp,jobs)
+   self.assertEqual(r["event"]["threshold"],12)
+   self.assertEqual(r["status"],"ABSTAIN");self.assertIsNone(r["probability"]);self.assertFalse(jobs.exists())
+ def test_unsafe_conditions_not_stripped(self):
+  q="Xac suat nhiet do Bern UTC ngay mai vuot 10 C neu gio lon tai 2023-12-01?"
+  p=v.preview_question(q)
+  self.assertEqual(p["status"],"ABSTAIN")
+  self.assertIsNone(p["clarification"])
+  with self.assertRaises(ValueError):v.clarify_question(p,choice_id="mean")
+  with tempfile.TemporaryDirectory() as tmp:
+   jobs=Path(tmp)/"jobs";r=v.confirm_question(p,tmp,jobs)
+   self.assertIsNone(r["probability"]);self.assertFalse(jobs.exists())
+ def test_explicit_origin_and_timezone_distinction(self):
+  q="o Bern, lay ngay goc 2023-12-01 UTC. Kha nang nhiet do trung binh ngay hom sau vuot 8.2 C?"
+  self.assertEqual(v.parse_question(q)["status"],"PARSED")
+  q2="Xac suat nhiet do trung binh Bern ngay mai vuot 8.2 C tai 2023-12-01 gio Viet Nam?"
+  self.assertEqual(v.parse_question(q2)["reason"],"UNSUPPORTED_DAILY_TIMEZONE")
+ def test_confirm_ambiguous_and_invalid_no_job(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   jobs=Path(tmp)/"jobs"
+   for q in ("Xac suat luong mua De Bilt ngay mai vuot 3 mm tai 2023-12-01?",
+             "Xac suat luong mua De Bilt UTC ngay mai vuot "+("9"*400)+" mm tai 2023-12-01?",
+             "Xac suat luong mua De Bilt UTC ngay mai vuot 3 mm/kg tai 2023-12-01?"):
+    p=v.preview_question(q);r=v.confirm_question(p,tmp,jobs)
+    self.assertIsNone(r["probability"]); self.assertFalse(jobs.exists())
+ def test_cli_preview_clarification_confirmation(self):
+  import json
+  with tempfile.TemporaryDirectory() as tmp:
+   root=Path(tmp);a=root/"a.json";b=root/"b.json";c=root/"c.json";jobs=root/"jobs"
+   q="Xac suat luong mua De Bilt UTC co it nhat 2 ngay vuot 3 mm trong 7 ngay tu 2023-12-01?"
+   v.main(["--question",q,"--preview-only","--out",str(a)])
+   v.main(["--preview-in",str(a),"--clarify-choice","first_target","--out",str(b)])
+   v.main(["--preview-in",str(b),"--confirm-preview","--data-dir",tmp,"--job-dir",str(jobs),"--out",str(c)])
+   self.assertEqual(json.loads(b.read_bytes())["event"]["origin"],"2023-11-30")
+   self.assertEqual(json.loads(c.read_bytes())["status"],"ABSTAIN")
+   self.assertFalse(jobs.exists())
