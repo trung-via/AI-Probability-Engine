@@ -85,4 +85,3 @@ def route(history,origin,*,event_id,family,source_sha256,snapshot_sha256,frequen
       eligible=on["eligible"],rejected=on["rejected"],dev_brier=dloss,advisory_no_memory=off["chosen_model"],
       dev_n=len(dev),eligible_records_n=len(on["eligible"]),merit=on["merit"],context=context["features"])
     return _finish(out)
-
