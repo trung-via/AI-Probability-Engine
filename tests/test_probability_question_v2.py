@@ -122,5 +122,19 @@ class TestQuestions(unittest.TestCase):
    q="Xác suất nhiệt độ trung bình Bern UTC ngày mai vượt 8 °C tại 2023-12-01?"
    r=v.ask(q,root,jobs);self.assertEqual(r["status"],"ABSTAIN");self.assertIn("temperature source invariant",r["answer_vi"])
    self.assertFalse(jobs.exists())
+ def test_executable_certificate_full_consumption(self):
+  # Regression family: known parse fragments must not swallow residual semantics.
+  q="Xác suất nhiệt độ trung bình Bern UTC ngày mai vượt 10 C"
+  tail=" tại 2023-12-01?"
+  for x in ("ít nhất chín ngày "+q, q+" %", q+", gió dưới 5 m/s",q+", độ ẩm",q+" tại London",q+" 99"):
+   r=v.parse_question(x+tail);self.assertNotEqual(r["status"],"PARSED",r)
+  q="Xác suất lượng mưa De Bilt UTC ngày mai ít nhất chín ngày vượt 3 mm tại 2023-12-01?"
+  self.assertNotEqual(v.parse_question(q)["status"],"PARSED")
+  q="Xác suất lượng mưa De Bilt UTC không có ngày nào, tất cả vượt 3 mm trong 7 ngày tiếp theo tại 2023-12-01?"
+  self.assertNotEqual(v.parse_question(q)["status"],"PARSED")
+  for q in ("Xác suất nhiệt độ cao nhất De Bilt UTC ngày mai vượt 18 °C tại 2023-10-06?",
+            "Xác suất nhiệt độ thấp nhất De Bilt UTC ngày mai dưới 4 °C tại 2023-10-20?",
+            "Xác suất nhiệt độ trung bình Bern UTC ngày mai vượt 7 °C tại 2023-09-22?"):
+   e=self.parse(q);self.assertTrue(v.executable_certificate(v.norm(q),e))
 if __name__=="__main__":unittest.main()
 

@@ -73,7 +73,7 @@ def conversion(x,u,aggregation):
         return (x-32)*5/9,"C"
     if u=="cm":return x*10,"mm"
     return x,u
-def cmp_parse(s,variable,aggregation):
+def cmp_parse(s,variable,aggregation,*,with_span=False):
     matches=[]
     # Explicit inclusive range.
     for m in re.finditer(r"\b(?:tu|trong khoang|khoang)\s+("+NUM+r")\s*(?:("+UNITS+r")\s*)?(?:den|toi)\s*("+NUM+r")\s*("+UNITS+r")",s):
@@ -90,7 +90,7 @@ def cmp_parse(s,variable,aggregation):
     for x in sorted(matches,key=lambda x:(-(x[1]-x[0]),x[0])):
         if not any(x[0]<y[1] and y[0]<x[1] for y in keep):keep.append(x)
     if len(keep)!=1: return None,"MISSING_OR_MULTIPLE_THRESHOLD"
-    _,end,op,x,y,raw=keep[0]
+    start,end,op,x,y,raw=keep[0]
     if re.match(r"\s*(?:[/·*^]|per\b|tren\s+(?:km|m|gio|giay|phut)\b)",s[end:]):
         return None,"UNSUPPORTED_UNIT_SUFFIX"
     u=unit(raw,variable,aggregation)
@@ -100,7 +100,72 @@ def cmp_parse(s,variable,aggregation):
     y=conversion(y,u,aggregation)[0] if y is not None else None
     if y is not None and x>y:return None,"REVERSED_RANGE"
     if variable in ("precipitation","solar") and (x<0 or y is not None and y<0):return None,"NEGATIVE_PHYSICAL_THRESHOLD"
-    return (op,x,y,u2),None
+    return ((op,x,y,u2,start,end) if with_span else (op,x,y,u2)),None
+
+def executable_certificate(text,e):
+    """Finite full-consumption lexical certificate, not arbitrary NLP.
+    The existing parser extracts structure; every input token in an executed
+    branch must also be consumed by one recognized semantic span or one of the
+    explicitly inert link/punctuation forms below. A residual prohibits a job.
+    """
+    s=text
+    def take(pattern, *,required=True):
+        nonlocal s
+        m=re.search(pattern,s)
+        if not m:return not required
+        # Keep spaces as boundaries between neighboring semantic words.
+        s=s[:m.start()]+" "+s[m.end():]
+        return True
+    def alias(names):
+        return take(r"(?<![\w])(?:"+"|".join(re.escape(a) for a in sorted(names,key=len,reverse=True))+r")(?![\w])")
+    if not take(r"\b(?:xac suat|kha nang|co hoi)\b|\bp(?=\s*\()"):return False
+    # Only one coherent reference date plus an optional explicit target range.
+    # Remove the entire target range, if present, before ordinary horizon.
+    target_range=r"\btu\s+(?:ngay\s+)?"+DATE+r"\s+(?:den|toi)\s+(?:ngay\s+)?"+DATE
+    saw_range=bool(re.search(target_range,s))
+    if saw_range:take(target_range)
+    if not take(DATE):return False
+    horizon=r"\b\d{1,3}\s*ngay\s+(?:tiep theo|ke tiep|toi|sap toi|sau do|sau)\b"
+    if re.search(horizon,s):take(horizon)
+    elif re.search(r"\b(?:ngay mai|ngay hom sau|ngay ke tiep|ngay tiep theo)\b",s):
+        take(r"\b(?:ngay mai|ngay hom sau|ngay ke tiep|ngay tiep theo)\b")
+    elif re.search(r"\btrong\s+(?:vong\s+)?\d{1,3}\s*ngay\b",s):
+        take(r"\btrong\s+(?:vong\s+)?\d{1,3}\s*ngay\b")
+    elif not saw_range:return False
+    if not take(r"\b(?:gio\s+)?(?:utc|gmt)\b"):return False
+    if not alias(PLACES[e["place"]]):return False
+    # If sum is embedded in alias 'tong mua', consume 'tong' before alias.
+    agg=e["aggregation"]
+    if agg=="sum" and not take(r"\b(?:tong|cong don|tich luy)\b"):return False
+    if not alias(VARS[e["variable"]]):return False
+    s=re.sub(r"(it nhat|toi thieu|chinh xac|dung|nhieu nhat|toi da)\s+mot\s+ngay",r"\1 1 ngay",s)
+    c=e["count"];cc=e["count_comparison"]
+    if agg=="consecutive":
+        if not take(r"\b(?:(?:it nhat|chinh xac|nhieu nhat)\s+)?"+str(c)+r"\s*ngay\s+lien tiep\b"):return False
+    elif agg=="count":
+        if c==0 and cc=="==" and re.search(r"\bkhong co ngay nao\b",s):
+            take(r"\bkhong co ngay nao\b")
+        elif c==e["horizon"] and cc=="==" and re.search(r"\b(?:tat ca|moi ngay|ca "+str(c)+r" ngay)\b",s):
+            take(r"\b(?:tat ca|moi ngay|ca "+str(c)+r" ngay)\b")
+        elif c==1 and cc==">=" and re.search(r"\b(?:bat ky ngay nao|mot ngay bat ky|co ngay nao|co ngay)\b",s):
+            take(r"\b(?:bat ky ngay nao|mot ngay bat ky|co ngay nao|co ngay)\b")
+        else:
+            if not take(r"\b(?:it nhat|toi thieu|chinh xac|dung|nhieu nhat|toi da|khong qua|khong duoi|nhieu hon|it hon|tren|duoi|tu)\s+"+str(c)+r"\s*ngay(?:\s*(?:tro len|tro xuong))?"):return False
+    elif agg not in ("daily","sum"):
+        return False
+    # Require a single complete threshold span whose normalized meaning equals the event.
+    value,reason=cmp_parse(s,e["variable"],agg,with_span=True)
+    if reason or value[:4]!=(e["comparison"],e["threshold"],e["upper"],e["unit"]):return False
+    a,b=value[4:];s=s[:a]+" "+s[b:]
+    # Explicitly inert punctuation and link phrases only. No numbers, comparisons,
+    # percentages, slashes, or unknown weather modifiers may survive.
+    fillers=("cho toi biet","la bao nhieu","bao nhieu","xin hoi","hay tinh","tinh xac suat",
+             "tinh tu","ke tu","hoi cuu","as of","as-of","tai ngay","vao ngay","ngay goc",
+             "thoi diem","moc","ngay","tai","o","vao","trong","vong","cho","cua","co","se","duoc",
+             "xin","hay","tinh","hoi","ban","la")
+    s=re.sub(r"(?<![\w])(?:"+"|".join(re.escape(a) for a in sorted(fillers,key=len,reverse=True))+r")(?![\w])"," ",s)
+    s=re.sub(r"[\s,.?!:;()]+","",s)
+    return not s
 
 def parse_question(question):
     def done(status,event=None,reason=None):return {"status":status,"event":event,"reason":reason}
@@ -230,6 +295,7 @@ def parse_question(question):
         return done("ABSTAIN",e,"JOINT_OR_CONDITIONAL_ESTIMATOR_NOT_SUPPORTED")
     if not MIN_ORIGIN<=origin<=MAX_ORIGIN:return done("ABSTAIN",e,"ORIGIN_OUTSIDE_FROZEN_RETROSPECTIVE_WINDOW")
     if place not in SOURCES or (place=="HCMC")!=(variable=="solar"):return done("ABSTAIN",e,"NO_MATCHING_SOURCE")
+    if not executable_certificate(s,e):return done("CLARIFY",e,"UNCONSUMED_SEMANTIC_QUALIFIER")
     return done("PARSED",e)
 
 def compare(x,op,t,u=None):
