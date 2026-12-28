@@ -182,6 +182,7 @@ def ask_paired(question,data_dir,job_dir,*,run=True):
         baseline=out.get("probability") if out.get("status")=="BASELINE" else None
         pair={"version":PAIR_VERSION,"status":"CANDIDATE_ABSTAIN" if baseline is not None else "UNAVAILABLE",
               "p_baseline":baseline,"p_candidate":None,"candidate_raw_p":None,"reason":reason,
+              "cutoff":out.get("as_of") if baseline is not None else None,
               "event_sha256":fingerprint(event) if event is not None else None,
               "source_sha256":(source.get("normalized") or {}).get("sha256"),
               "receipt_id":job.get("receipt_id"),"checkpoint_sha256":checkpoint.get("checkpoint_sha256"),

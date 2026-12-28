@@ -99,4 +99,15 @@ class PairTests(unittest.TestCase):
             self.assertEqual(ask.call_count,1)
             self.assertEqual(out["status"],"ABSTAIN")
             self.assertEqual(out["reason"],"PAIR_BASELINE_RECEIPT_INVALID")
+    def test_candidate_abstain_keeps_native_baseline_cutoff(self):
+        e,baseline,_=data()
+        baseline.update(status="BASELINE",event=e,answer_vi="historical",source={"normalized":{"sha256":"1"*64}},
+                        job={"ledger_path":"never-read","receipt_id":"3"*64,
+                             "checkpoint":{"checkpoint_sha256":"2"*64}})
+        with patch.object(q,"ask",return_value=baseline), patch.object(r.supervisor,"read_receipts",side_effect=OSError("read blocked")):
+            out=r.ask_paired("historical",None,None)
+        self.assertEqual(out["paired_probability"]["status"],"CANDIDATE_ABSTAIN")
+        self.assertEqual(out["paired_probability"]["cutoff"],baseline["as_of"])
+        self.assertEqual(out["paired_probability"]["p_baseline"],.5)
+        self.assertIsNone(out["paired_probability"]["p_candidate"])
 if __name__=="__main__":unittest.main()
