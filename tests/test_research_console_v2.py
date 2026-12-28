@@ -223,10 +223,10 @@ class ConsoleTests(unittest.TestCase):
         event={"place":"BER","origin":"2023-01-01","timezone":"UTC","horizon":1}
         cutoff="2023-01-01T00:00:00Z"; eid=fingerprint(event)
         seal=lambda obj,key:{**{k:v for k,v in obj.items() if k!=key},key:fingerprint({k:v for k,v in obj.items() if k!=key})}
-        selection=seal({"event_id":eid,"source_sha256":"s","as_of":cutoff,"available_at":"2022-12-28T00:00:00Z","horizon":1,
+        selection=seal({"event_id":eid,"source_sha256":"s","source_snapshot_sha256":"snap","receipt_id":"r","checkpoint_sha256":"c","as_of":cutoff,"available_at":"2022-12-28T00:00:00Z","horizon":1,
              "model_probabilities":{"empirical":.4,"recent8_raw":.7,"recent8_calibrated":.6,"seasonal_doy_45":.3},
              "selected_model_id":"empirical","selected_p":.4,"reason":"KEEP_BASELINE"},"selection_sha256")
-        route=seal({"event_id":eid,"source_sha256":"s","snapshot_sha256":"snap","as_of":cutoff,
+        route=seal({"event_id":eid,"source_sha256":"s","snapshot_sha256":"snap","as_of":"2023-01-01","frequency":"SAMPLED_DAILY_EVENT",
                     "called":True,"router_model":"empirical","used_model":"empirical","history_sha256":"hist",
                     "p_before":.4,"p_after":.4,"p_changed":False,"decision_changed":False,"reason":"UNCHANGED"},"route_sha256")
         mem={"status":"CALLED","reason":"UNCHANGED","decision_changed":False,"p_before":.4,"p_after":.4,

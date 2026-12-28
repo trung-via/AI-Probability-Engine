@@ -99,8 +99,10 @@ def _validate_research_display(pair,result):
         if numeric:
             if pair["p_baseline"] is None or not pair.get("receipt_id"):raise ValueError("research probability lacks native receipt")
             event=result.get("event") or {}
-            if selection.get("event_id")!=pair.get("event_sha256") or selection.get("source_sha256")!=pair.get("source_sha256") or selection.get("horizon")!=event.get("horizon"):
-                raise ValueError("research selection differs from event/source/horizon")
+            if (selection.get("event_id")!=pair.get("event_sha256") or selection.get("source_sha256")!=pair.get("source_sha256")
+                    or selection.get("source_snapshot_sha256")!=pair.get("source_snapshot_sha256") or selection.get("horizon")!=event.get("horizon")
+                    or selection.get("receipt_id")!=pair.get("receipt_id") or selection.get("checkpoint_sha256")!=pair.get("checkpoint_sha256")):
+                raise ValueError("research selection differs from native event/source/horizon/receipt")
             if _aware_time(selection["as_of"])!=_aware_time(pair["cutoff"]):raise ValueError("research cutoff differs")
             if _aware_time(selection["available_at"])>_aware_time(pair["cutoff"]):raise ValueError("research selection uses future availability")
             for name,key in (("empirical","p_baseline"),("recent8_raw","candidate_raw_p"),("recent8_calibrated","p_candidate")):
@@ -124,7 +126,14 @@ def _validate_research_display(pair,result):
                 if (route.get("event_id")!=pair.get("event_sha256") or route.get("source_sha256")!=pair.get("source_sha256")
                         or route.get("snapshot_sha256")!=pair.get("source_snapshot_sha256")):
                     raise ValueError("Memory route differs from native event/source/snapshot")
-                if _aware_time(route["as_of"])!=_aware_time(pair["cutoff"]):raise ValueError("Memory route cutoff differs")
+                route_asof=route.get("as_of")
+                event=result.get("event") or {}
+                if (isinstance(route_asof,str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}",route_asof)
+                        and route.get("frequency")=="SAMPLED_DAILY_EVENT" and event.get("timezone")=="UTC" and route_asof==event.get("origin")):
+                    route_cutoff=datetime.fromisoformat(route_asof).replace(tzinfo=timezone.utc)
+                else:
+                    route_cutoff=_aware_time(route_asof)
+                if route_cutoff!=_aware_time(pair["cutoff"]):raise ValueError("Memory route cutoff differs")
                 comparator={"empirical":pair["p_baseline"],"recent8_raw":pair.get("candidate_raw_p")}
                 for key,model in (("p_before",route.get("router_model")),("p_after",route.get("used_model"))):
                     if route.get(key) is not None and (model not in comparator or comparator[model] is None or
