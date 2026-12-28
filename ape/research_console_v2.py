@@ -84,76 +84,130 @@ def _aware_time(value):
 
 
 def _validate_research_display(pair,result):
-    """Additive P420 research projection: no independent native receipt claimed."""
+    """Validate receipt-bound presentation structure, not external authenticity."""
     from .core import fingerprint
+    from .paired_probability_v1 import RESEARCH_MODELS,RESEARCH_MDE
+    from .paired_memory_v1 import SCHEMA as MEMORY_SCHEMA, MODELS as MEMORY_MODELS
+
+    event=result.get("event") or {}
+    sampled_daily=(event.get("aggregation")=="daily" and type(event.get("horizon")) is int and event.get("horizon")==1
+                   and event.get("timezone")=="UTC" and event.get("place") in ("BER","DE_BILT","HCMC"))
+    def bounded_score(p):
+        _finite_probability(p)
+        if p is None:raise ValueError("missing numeric research comparator")
+    def require_daily():
+        if not sampled_daily or pair.get("status")!="PAIRED" or pair.get("p_baseline") is None or not pair.get("receipt_id") or pair.get("query_label_used") is not False:
+            raise ValueError("research selection/Memory requires complete sampled daily UTC pair")
+
     selection=pair.get("research_selection")
-    models={}
     if selection is not None:
-        if not isinstance(selection,dict) or selection.get("selection_sha256")!=fingerprint({k:v for k,v in selection.items() if k!="selection_sha256"}):
+        require_daily()
+        if (not isinstance(selection,dict) or selection.get("version")!="APE.QuestionResearchSelection.v1"
+                or selection.get("selection_sha256")!=fingerprint({k:v for k,v in selection.items() if k!="selection_sha256"})):
             raise ValueError("unbound research selection projection")
         models=selection.get("model_probabilities")
-        if not isinstance(models,dict):raise ValueError("invalid selected model roster")
-        for p in models.values():_finite_probability(p)
-        _finite_probability(selection.get("selected_p"))
-        numeric=any(p is not None for p in models.values()) or selection.get("selected_p") is not None
-        if numeric:
-            if pair["p_baseline"] is None or not pair.get("receipt_id"):raise ValueError("research probability lacks native receipt")
-            event=result.get("event") or {}
-            if (selection.get("event_id")!=pair.get("event_sha256") or selection.get("source_sha256")!=pair.get("source_sha256")
-                    or selection.get("source_snapshot_sha256")!=pair.get("source_snapshot_sha256") or selection.get("horizon")!=event.get("horizon")
-                    or selection.get("receipt_id")!=pair.get("receipt_id") or selection.get("checkpoint_sha256")!=pair.get("checkpoint_sha256")):
-                raise ValueError("research selection differs from native event/source/horizon/receipt")
-            if _aware_time(selection["as_of"])!=_aware_time(pair["cutoff"]):raise ValueError("research cutoff differs")
-            if _aware_time(selection["available_at"])>_aware_time(pair["cutoff"]):raise ValueError("research selection uses future availability")
-            for name,key in (("empirical","p_baseline"),("recent8_raw","candidate_raw_p"),("recent8_calibrated","p_candidate")):
-                if name in models and models[name]!=pair.get(key):raise ValueError("selection comparator differs from paired probability")
-            chosen=selection.get("selected_model_id")
-            if selection.get("selected_p") is None:
-                if chosen is not None:raise ValueError("unavailable selection specifies a model")
-            elif chosen not in models or models[chosen]!=selection["selected_p"]:
-                raise ValueError("selected probability differs from selected model")
-        if not selection.get("reason"):raise ValueError("selection lacks decision reason")
+        expected_models=set(RESEARCH_MODELS)|{"recent8_calibrated"}
+        if not isinstance(models,dict) or set(models)!=expected_models:
+            raise ValueError("invalid selected model roster")
+        for p in models.values():bounded_score(p)
+        bounded_score(selection.get("selected_p"))
+        if (selection.get("event_id")!=pair.get("event_sha256") or selection.get("source_sha256")!=pair.get("source_sha256")
+                or selection.get("source_snapshot_sha256")!=pair.get("source_snapshot_sha256") or selection.get("horizon")!=event.get("horizon")
+                or selection.get("receipt_id")!=pair.get("receipt_id") or selection.get("checkpoint_sha256")!=pair.get("checkpoint_sha256")
+                or selection.get("availability_proxy_days")!=pair.get("data_availability_proxy_days")):
+            raise ValueError("research selection differs from native event/source/horizon/receipt")
+        if _aware_time(selection.get("as_of"))!=_aware_time(pair["cutoff"]):raise ValueError("research cutoff differs")
+        if _aware_time(selection.get("available_at"))>_aware_time(pair["cutoff"]):raise ValueError("research selection uses future availability")
+        for name,key in (("empirical","p_baseline"),("recent8_raw","candidate_raw_p"),("recent8_calibrated","p_candidate")):
+            if models[name]!=pair.get(key):raise ValueError("selection comparator differs from paired probability")
+        if not math.isclose(models["shrink_recent8"],.25*models["recent8_raw"]+.75*models["empirical"],rel_tol=0,abs_tol=1e-12):
+            raise ValueError("shrink comparator differs from declared formula")
+        n=selection.get("query_season_n");fallback=selection.get("query_season_fallback")
+        if (type(n) is not int or n<0 or type(fallback) is not bool or fallback!=(n<6)
+                or (fallback and models["seasonal_doy_45"]!=models["empirical"])):
+            raise ValueError("seasonal fallback differs from declared rule")
+        scores=selection.get("selection_brier")
+        if (not isinstance(scores,dict) or set(scores)!=set(RESEARCH_MODELS)
+                or type(selection.get("minimum_development_gain")) not in (int,float)
+                or selection["minimum_development_gain"]!=RESEARCH_MDE):
+            raise ValueError("selection scores or MDE differ from declared rule")
+        for value in scores.values():bounded_score(value)
+        preferred=min(RESEARCH_MODELS,key=lambda m:scores[m])
+        chosen=preferred if scores["empirical"]-scores[preferred]>=RESEARCH_MDE else "empirical"
+        if (chosen!=selection.get("selected_model_id") or models[chosen]!=selection["selected_p"]
+                or selection.get("reason")!=("DEV_MDE_MET" if chosen!="empirical" else "DEV_BASELINE_RETAINED")):
+            raise ValueError("selected probability/reason differs from development rule")
+        if (type(selection.get("selection_n")) is not int or selection["selection_n"]!=(pair.get("calibration") or {}).get("n")):
+            raise ValueError("selection count differs from native calibration block")
+        valid=selection.get("validation") or {};native=pair.get("validation") or {}
+        per=valid.get("per_model")
+        if (valid.get("is_held_not_selection") is not True or valid.get("n")!=native.get("n")
+                or valid.get("positive")!=native.get("positive_count")
+                or not isinstance(per,dict) or set(per)!=expected_models):
+            raise ValueError("held comparison structure differs from native paired block")
+        for entry in per.values():
+            if not isinstance(entry,dict):raise ValueError("invalid held model comparison")
+            bounded_score(entry.get("brier"))
+        for m,k in (("empirical","baseline_brier"),("recent8_raw","candidate_raw_brier"),("recent8_calibrated","candidate_brier")):
+            bounded_score(native.get(k))
+            if not math.isclose(per[m]["brier"],native[k],rel_tol=0,abs_tol=1e-12):
+                raise ValueError("held comparator differs from paired validation")
+
     memory=pair.get("memory") or {}
     routes=[memory.get(k) for k in ("off_route","on_route")]
     if any(r is not None for r in routes):
+        require_daily()
         if not all(isinstance(r,dict) for r in routes):raise ValueError("incomplete Memory comparison")
-        for route in routes:
-            if route.get("route_sha256")!=fingerprint({k:v for k,v in route.items() if k!="route_sha256"}):
-                raise ValueError("Memory route digest differs")
+        family=fingerprint({k:v for k,v in event.items() if k!="origin"})
+        comparator={"empirical":pair["p_baseline"],"recent8_raw":pair.get("candidate_raw_p")}
+        for route,mode in zip(routes,("NONE","SELECTIVE")):
+            if (route.get("route_sha256")!=fingerprint({k:v for k,v in route.items() if k!="route_sha256"})
+                    or route.get("schema")!=MEMORY_SCHEMA or route.get("mode")!=mode
+                    or route.get("family")!=family or route.get("frequency")!="SAMPLED_DAILY_EVENT"
+                    or "fixed_at" not in route or route["fixed_at"] is not None
+                    or route.get("query_label_used") is not False or route.get("automatic_dispatch") is not False
+                    or route.get("evidence_scope")!="retrospective_reconstructed_OOS_not_native_issued_receipt"):
+                raise ValueError("Memory route digest/schema/mode/frequency/safety differs")
+            if (route.get("event_id")!=pair.get("event_sha256") or route.get("source_sha256")!=pair.get("source_sha256")
+                    or route.get("snapshot_sha256")!=pair.get("source_snapshot_sha256")
+                    or route.get("as_of")!=event.get("origin")):
+                raise ValueError("Memory route differs from native event/source/snapshot/cutoff")
+            route_cutoff=datetime.fromisoformat(route["as_of"]).replace(tzinfo=timezone.utc)
+            if route_cutoff!=_aware_time(pair["cutoff"]):raise ValueError("Memory route cutoff differs")
             for key in ("p_before","p_after"):_finite_probability(route.get(key))
-            if route.get("p_before") is not None or route.get("p_after") is not None:
-                if pair["p_baseline"] is None or not pair.get("receipt_id"):raise ValueError("Memory route lacks native receipt")
-                if (route.get("event_id")!=pair.get("event_sha256") or route.get("source_sha256")!=pair.get("source_sha256")
-                        or route.get("snapshot_sha256")!=pair.get("source_snapshot_sha256")):
-                    raise ValueError("Memory route differs from native event/source/snapshot")
-                route_asof=route.get("as_of")
-                event=result.get("event") or {}
-                if (isinstance(route_asof,str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}",route_asof)
-                        and route.get("frequency")=="SAMPLED_DAILY_EVENT" and event.get("timezone")=="UTC" and route_asof==event.get("origin")):
-                    route_cutoff=datetime.fromisoformat(route_asof).replace(tzinfo=timezone.utc)
-                else:
-                    route_cutoff=_aware_time(route_asof)
-                if route_cutoff!=_aware_time(pair["cutoff"]):raise ValueError("Memory route cutoff differs")
-                comparator={"empirical":pair["p_baseline"],"recent8_raw":pair.get("candidate_raw_p")}
+            for key in ("called","p_changed","decision_changed"):
+                if type(route.get(key)) is not bool:raise ValueError("Memory decision flag invalid")
+            if (route.get("p_before") is None)!=(route.get("p_after") is None):
+                raise ValueError("incomplete numeric Memory route")
+            if route.get("p_before") is None:
+                if (route.get("router_model") is not None or route.get("used_model") is not None
+                        or route["called"] or route["p_changed"] or route["decision_changed"]):
+                    raise ValueError("unavailable Memory route claims change")
+            else:
                 for key,model in (("p_before",route.get("router_model")),("p_after",route.get("used_model"))):
-                    if route.get(key) is not None and (model not in comparator or comparator[model] is None or
+                    if (model not in MEMORY_MODELS or comparator[model] is None or
                             not math.isclose(route[key],comparator[model],rel_tol=0,abs_tol=1e-12)):
                         raise ValueError("Memory probability differs from receipt-bound comparator")
-                if route.get("p_before") is not None and route.get("p_after") is not None:
-                    if route.get("p_changed")!=(route["p_before"]!=route["p_after"]):raise ValueError("Memory p change differs")
-                    if route.get("decision_changed")!=(route.get("router_model")!=route.get("used_model")):raise ValueError("Memory decision change differs")
+                if (route["p_changed"]!=(route["p_before"]!=route["p_after"])
+                        or route["decision_changed"]!=(route.get("router_model")!=route.get("used_model"))):
+                    raise ValueError("Memory change flag differs")
             if not route.get("reason"):raise ValueError("Memory route lacks decision reason")
+            if (mode=="NONE" or not route["called"]) and (route["p_changed"] or route["decision_changed"]):
+                raise ValueError("disabled/unavailable Memory changed decision")
+            if mode=="NONE" and route["called"]:raise ValueError("OFF route called Memory")
         off,on=routes
-        if memory.get("p_before")!=on.get("p_before") or memory.get("p_after")!=on.get("p_after") or memory.get("decision_changed")!=on.get("decision_changed"):
+        if (memory.get("p_before")!=on.get("p_before") or memory.get("p_after")!=on.get("p_after")
+                or memory.get("decision_changed")!=on.get("decision_changed") or memory.get("reason")!=on.get("reason")):
             raise ValueError("Memory summary differs from ON route")
-        if (type(on.get("called")) is not bool or off.get("called") is not False
-                or memory.get("status") not in ("CALLED","NOT_CALLED")
-                or (memory.get("status")=="CALLED")!=on["called"]):
+        if (memory.get("status") not in ("CALLED","NOT_CALLED") or (memory["status"]=="CALLED")!=on["called"]):
             raise ValueError("Memory call status differs")
-        if off.get("p_after")!=on.get("p_before") or off.get("history_sha256")!=on.get("history_sha256"):
+        if (off.get("p_after")!=on.get("p_before") or off.get("used_model")!=on.get("router_model")
+                or off.get("router_model")!=on.get("router_model") or not off.get("history_sha256")
+                or off.get("history_sha256")!=on.get("history_sha256")):
             raise ValueError("Memory OFF/ON comparison base differs")
-    elif any(memory.get(k) is not None for k in ("p_before","p_after")):
-        raise ValueError("Memory number lacks exact route witness")
+    elif (memory.get("status")=="CALLED" or memory.get("decision_changed") is not None
+          or any(memory.get(k) is not None for k in ("p_before","p_after"))):
+        raise ValueError("Memory number or call lacks exact route witness")
 
 
 def validate_paired_display(result):
