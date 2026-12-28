@@ -136,5 +136,15 @@ class TestQuestions(unittest.TestCase):
             "Xác suất nhiệt độ thấp nhất De Bilt UTC ngày mai dưới 4 °C tại 2023-10-20?",
             "Xác suất nhiệt độ trung bình Bern UTC ngày mai vượt 7 °C tại 2023-09-22?"):
    e=self.parse(q);self.assertTrue(v.executable_certificate(v.norm(q),e))
+ def test_count_prefix_suffix_agreement(self):
+  for phrase in ("ít nhất 2 ngày trở xuống","nhiều nhất 2 ngày trở lên"):
+   q=f"Xác suất lượng mưa De Bilt UTC có {phrase} vượt 3 mm trong 7 ngày tiếp theo tại 2023-12-01?"
+   r=v.parse_question(q)
+   self.assertEqual(r["status"],"CLARIFY",r)
+   self.assertEqual(r["reason"],"CONTRADICTORY_COUNT_QUALIFIERS")
+  for phrase,op in (("ít nhất 2 ngày trở lên",">="),("nhiều nhất 2 ngày trở xuống","<="),("từ 2 ngày trở lên",">=")):
+   q=f"Xác suất lượng mưa De Bilt UTC có {phrase} vượt 3 mm trong 7 ngày tiếp theo tại 2023-12-01?"
+   e=self.parse(q);self.assertEqual((e["count"],e["count_comparison"]),(2,op))
+   self.assertTrue(v.executable_certificate(v.norm(q),e))
 if __name__=="__main__":unittest.main()
 

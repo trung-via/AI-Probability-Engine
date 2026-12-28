@@ -262,7 +262,8 @@ def parse_question(question):
     elif counts:
         if len(counts)!=1:return done("CLARIFY",e,"MULTIPLE_COUNTS")
         c=counts[0];cc={"it nhat":">=","toi thieu":">=","chinh xac":"==","dung":"==","nhieu nhat":"<=","toi da":"<=","khong qua":"<=","khong duoi":">=","nhieu hon":">","it hon":"<","tren":">","duoi":"<","tu":">="}[c[1]]
-        if "tro xuong" in c[0]:cc="<="
+        suffix=">=" if c[0].endswith("tro len") else "<=" if c[0].endswith("tro xuong") else None
+        if suffix is not None and suffix!=cc:return done("CLARIFY",e,"CONTRADICTORY_COUNT_QUALIFIERS")
         e.update(aggregation="count",count=int(c[2]),count_comparison=cc)
     elif re.search(r"\b(?:tat ca|moi ngay|ca "+str(h)+r" ngay)\b",mclean):
         e.update(aggregation="count",count=h,count_comparison="==")
