@@ -87,11 +87,18 @@ def cmp_parse(s,variable,aggregation,*,with_span=False):
 
 def _cmp_parse(s,variable,aggregation,*,with_span=False):
     matches=[]
-    # Explicit inclusive range.
-    for m in re.finditer(r"\b(?:nam trong khoang|tu|trong khoang|khoang)\s+("+NUM+r")\s*(?:("+UNITS+r")\s*)?(?:den|toi)\s*("+NUM+r")\s*("+UNITS+r")(?:\s*,?\s*(?:tinh ca hai dau|gom hai dau|bao gom ca hai dau)\b)?",s):
-        if m[2] and unit(m[2],variable,aggregation)!=unit(m[4],variable,aggregation):
+    # Keep legacy inclusive-range forms. A redundant "trong khoang tu" /
+    # "nam trong khoang tu" is a complete recognized span only when both
+    # endpoints are explicitly included. Otherwise its residual wording still
+    # fails full consumption; no new default for open/mixed/unmarked ranges.
+    ends=r"\s*,?\s*(?:tinh ca hai dau|gom hai dau|bao gom ca hai dau)\b"
+    numeric_range=(r"\b(?:(?P<explicit_closed>(?:nam )?trong khoang tu)|nam trong khoang|tu|trong khoang|khoang)\s+"
+                   r"(?P<lower>"+NUM+r")\s*(?:(?P<lower_unit>"+UNITS+r")\s*)?(?:den|toi)\s*"
+                   r"(?P<upper>"+NUM+r")\s*(?P<upper_unit>"+UNITS+r")(?(explicit_closed)"+ends+r"|(?:"+ends+r")?)")
+    for m in re.finditer(numeric_range,s):
+        if m["lower_unit"] and unit(m["lower_unit"],variable,aggregation)!=unit(m["upper_unit"],variable,aggregation):
             return None,"MIXED_RANGE_UNITS"
-        matches.append((m.start(),m.end(),"between",num(m[1]),num(m[3]),m[4]))
+        matches.append((m.start(),m.end(),"between",num(m["lower"]),num(m["upper"]),m["upper_unit"]))
     for pattern,op in OPS:
         for m in re.finditer(r"(?<![\w<>])(?:"+pattern+r")\s*("+NUM+r")\s*("+UNITS+r")",s):
             matches.append((m.start(),m.end(),op,num(m[1]),None,m[2]))
