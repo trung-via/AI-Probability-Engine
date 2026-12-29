@@ -50,3 +50,49 @@ def choose_model(dev_losses,context,records,cutoff,*,mode="SELECTIVE",k=8,baseli
     merits={m:dev_losses[m]+(0.5*sum(max(-.15,min(.15,r["losses"][m]-r["losses"][baseline])) for r in eligible)/len(eligible) if eligible else 0) for m in dev_losses}
     selected=baseline if mode=="BASELINE" else min(merits,key=lambda m:(merits[m],m))
     return {"mode":mode,"chosen_model":selected,"merit":merits,"eligible":[[r["event_id"],r["sha256"]] for r in eligible],"rejected":rejected,"memory_snapshot_sha256":fingerprint(sorted(seen.items())),"automatic_dispatch":False}
+
+# Admissible research findings are advice, never labels or probabilities.
+_FINDING_FIELDS={"finding_id","domain","scope","mechanism","status","evidence_sha256","available_at","reason","supersedes"}
+_FINDING_STATES={"HYPOTHESIS","PROMISING","REPLICATED","REJECTED","SUPERSEDED"}
+def seal_finding(body):
+    if type(body) is not dict or set(body)!=_FINDING_FIELDS:raise ValueError("finding fields")
+    if any(type(body[k]) is not str or not body[k].strip() for k in ("finding_id","domain","scope","mechanism","reason")):raise ValueError("finding identity")
+    if type(body["status"]) is not str or body["status"] not in _FINDING_STATES or not _hex(body["evidence_sha256"]):raise ValueError("finding status/provenance")
+    timestamp(body["available_at"])
+    if body["supersedes"] is not None and (type(body["supersedes"]) is not str or not body["supersedes"] or body["supersedes"]==body["finding_id"]):raise ValueError("finding predecessor")
+    return {**body,"sha256":fingerprint(body)}
+
+def retrieve_findings(records,domain,scope,mechanism,cutoff,*,enabled=True):
+    """Only past, scoped findings; cross-domain mechanisms are hypotheses, not transferred labels."""
+    if type(enabled) is not bool or any(type(x) is not str or not x for x in (domain,scope,mechanism)):raise ValueError("finding query")
+    if type(records) not in (list,tuple) or len(records)>4096:raise ValueError("finding records")
+    when=timestamp(cutoff); seen={}; rejected=[]
+    for rec in records:
+        if type(rec) is not dict or set(rec)!=_FINDING_FIELDS|{"sha256"}:raise ValueError("unsealed finding")
+        if seal_finding({k:v for k,v in rec.items() if k!="sha256"})["sha256"]!=rec["sha256"]:raise ValueError("finding hash mismatch")
+        key=rec["finding_id"]
+        if key in seen and rec!=seen[key]:raise ValueError("conflicting finding id")
+        if key in seen:rejected.append([key,"DUPLICATE"])
+        seen[key]=rec
+    superseded=set()
+    for rec in seen.values():
+        prior=rec["supersedes"]
+        if prior is None:continue
+        if prior not in seen:raise ValueError("unknown predecessor")
+        old=seen[prior]
+        if (timestamp(old["available_at"])>=timestamp(rec["available_at"]) or any(old[k]!=rec[k] for k in ("domain","scope","mechanism"))):raise ValueError("invalid supersession")
+        if timestamp(rec["available_at"])<when:superseded.add(prior)
+    exact=[]; transfer=[]
+    for key,rec in sorted(seen.items(),key=lambda item:(timestamp(item[1]["available_at"]),item[0])):
+        if timestamp(rec["available_at"])>=when:reason="NOT_AVAILABLE"
+        elif not enabled:reason="DISABLED"
+        elif key in superseded or rec["status"]=="SUPERSEDED":reason="SUPERSEDED"
+        elif rec["mechanism"]!=mechanism:reason="MECHANISM_MISMATCH"
+        elif rec["domain"]==domain and rec["scope"]==scope:
+            exact.append({**rec});continue
+        elif rec["domain"]!=domain:
+            transfer.append({"finding_id":key,"sha256":rec["sha256"],"mechanism":mechanism,"status":"HYPOTHESIS","origin_status":rec["status"],"reason":"Cross-domain mechanism only; fresh test required"});continue
+        else:reason="SCOPE_MISMATCH"
+        rejected.append([key,reason])
+    # Contradictory evidence remains side-by-side; never select promotional status automatically.
+    return {"exact":exact,"transfer":transfer,"rejected":rejected,"conflicting_exact":len({r["status"] for r in exact})>1,"automatic_dispatch":False}

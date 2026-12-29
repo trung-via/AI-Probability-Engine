@@ -750,14 +750,16 @@ def main(argv=None):
         query.delete("1.0","end");query.insert("1.0",p["question"])
         show_preview(p)
         show(receipt,result_text(d))
-        if d["status"]!="READY_TO_CONFIRM":submit_button.state(["disabled"])
+        if d["status"]!="READY_TO_CONFIRM":
+            submit_button.state(["disabled"])
+            if d["status"]=="CANCELLED":show(answer,"CANCELLED - no forecast or job issued.")
         status.set("DIALOGUE / "+d["status"]+" / no job")
     def preview():
         if controller.active:return
         from .probability_question_v2 import begin_dialogue
         try:show_dialogue(begin_dialogue(query.get("1.0","end").strip()))
         except (ValueError,TypeError):status.set("Invalid question; no job.")
-    reply_frame=ttk.Frame(pages[0]);reply_frame.pack(fill="x",padx=14)
+    reply_frame=ttk.Frame(pages[0]);reply_frame.pack(fill="x",padx=14,before=answer.master)
     reply_var=tk.StringVar()
     ttk.Label(reply_frame,text="Short reply / doi y").pack(side="left")
     ttk.Entry(reply_frame,textvariable=reply_var).pack(side="left",fill="x",expand=True)
