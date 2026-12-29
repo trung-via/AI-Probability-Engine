@@ -12,11 +12,11 @@ import stat
 SCHEMA = "APE.HistoricalEvidenceBundle.v1"
 ARMS = tuple(f"A{i}" for i in range(8))
 DOMAINS = {
-    "energy": r"[A-Za-z0-9_-]+:\d{4}-\d{2}-\d{2}:peakq90",
-    "coastal": r"NOAA_COOPS:\d+:DAILY_MAX_GT_Q85:\d{4}-\d{2}-\d{2}",
-    "DOL_vintage": r"DOL-ICSA-SA-\d{4}-\d{2}-\d{2}:.+",
-    "rain": r"rain:\d{4}-\d{2}-\d{2}",
-    "geomag": r"geomag:\d{4}-\d{2}-\d{2}",
+    "energy": r"[A-Za-z0-9_-]+:(?P<event_day>\d{4}-\d{2}-\d{2}):peakq90",
+    "coastal": r"NOAA_COOPS:\d+:DAILY_MAX_GT_Q85:(?P<event_day>\d{4}-\d{2}-\d{2})",
+    "DOL_vintage": r"DOL-ICSA-SA-(?P<event_day>\d{4}-\d{2}-\d{2}):(?:GT0|GE5PCT)",
+    "rain": r"rain:(?P<event_day>\d{4}-\d{2}-\d{2})",
+    "geomag": r"geomag:(?P<event_day>\d{4}-\d{2}-\d{2})",
 }
 ROW_KEYS = set(ARMS) | {
     "domain", "event_id", "site", "split", "source_version", "source_sha",
@@ -106,30 +106,39 @@ def _row(r, now):
     domain = r["domain"]
     _require(isinstance(domain, str) and domain in DOMAINS, "invalid domain")
     eid = r["event_id"]
-    _require(isinstance(eid, str) and re.fullmatch(DOMAINS[domain], eid) is not None, "wrong domain/ID")
+    match = re.fullmatch(DOMAINS[domain], eid) if isinstance(eid, str) else None
+    _require(match is not None, "wrong domain/ID")
     for k in ("site", "decision", "reason", "availability_note"):
         _text(r[k])
     if domain == "energy":
         _require(eid.split(":")[0] == r["site"], "wrong site/ID")
     if domain == "coastal":
         _require(eid.split(":")[1] == r["site"], "wrong site/ID")
+    single_sites = {"DOL_vintage":"US", "rain":"Houston", "geomag":"planetary_K"}
+    if domain in single_sites:
+        _require(r["site"] == single_sites[domain], "wrong site/ID")
     _text(r["source_version"], nullable=True)
     for k in ("source_sha", "label_version_sha"):
         if r[k] is not None:
             _digest(r[k])
     _require(r["split"] == ("historical_provenance_only" if domain == "DOL_vintage" else "held"), "invalid split")
-    event_day = datetime.strptime(re.search(r"\d{4}-\d{2}-\d{2}", eid).group(), "%Y-%m-%d").date()
+    event_day = datetime.strptime(match.group("event_day"), "%Y-%m-%d").date()
     _require(event_day <= now.date(), "future event ID")
     cutoff = _time(r["cutoff"])
     available = _time(r["available_at"])
     maturity = _time(r["label_mature_at"])
     for t in (cutoff, available, maturity):
         _require(t is None or t <= now, "future timestamp")
+    _require(cutoff is None or cutoff.astimezone(timezone.utc).date() <= event_day, "cutoff after event day")
+    _require(maturity is None or maturity.astimezone(timezone.utc).date() >= event_day, "maturity before event day")
+    _require(maturity is None or cutoff is None or maturity >= cutoff, "maturity before cutoff")
     _require(available is None or (cutoff is not None and available <= cutoff), "future availability")
     # v1 legacy table has no independently verified publication status. A date alone is not proof.
     status = "UNKNOWN" if available is None else "PROXY"
     for k in ("y", "y_first", "y_revised"):
         _label(r[k])
+    if domain != "DOL_vintage":
+        _require(r["y_first"] is None and r["y_revised"] is None, "unexpected label revision pair")
     _require(isinstance(r["extra"], dict), "invalid supplemental object")
     p = {k:r[k] for k in ARMS}
     _require(all(p[k] is None for k in ("A2", "A6", "A7")), "unimplemented arm populated")

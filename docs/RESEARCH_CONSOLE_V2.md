@@ -51,7 +51,12 @@ uncertainty evidence are absent. Separately, a clearly labeled diagnostic at p >
 counts TP/FN/FP/TN on each arm's known labels, not the original alert policy. The
 A1 matched subset delta is descriptive, not scientific acceptance. Energy regions
 are generic safe ID tokens bound to the site, with legacy peakq90 event semantics;
-coastal station IDs must match the site. Version 1 is not a universal future
+coastal station IDs must match the site; legacy DOL, rain and geomag IDs bind to
+US, Houston and planetary_K respectively, and DOL targets are GT0 or GE5PCT.
+The event day is parsed from its actual ID field. Supplied cutoff UTC day may
+not follow event day; supplied maturity UTC day may not precede event day or
+the cutoff instant. Revision label pairs are DOL-only. Null values remain null.
+Version 1 is not a universal future
 P1200 format. Local path links/reparse points, network drives and device paths
 are refused. Statistics are descriptive per domain and per arm
 on rows with both p and y; no pooled or comparative inference. The hash pin proves

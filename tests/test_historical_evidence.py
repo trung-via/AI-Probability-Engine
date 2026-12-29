@@ -77,6 +77,47 @@ class EvidenceTest(unittest.TestCase):
                 self.package([row()|patch])
                 with self.assertRaises(ValueError):self.read()
 
+    def test_resealed_temporal_and_revision_conflicts(self):
+        for patch, expected in (
+            ({"site":"BA-2024-01-01", "event_id":"BA-2024-01-01:2999-07-01:peakq90"}, "future event ID"),
+            ({"site":"BA-2024-01-01", "event_id":"BA-2024-01-01:2024-99-99:peakq90"}, None),
+            ({"cutoff":"2024-07-01T23:30:00-02:00"}, "cutoff after event day"),
+            ({"label_mature_at":"2024-07-01T00:30:00+02:00"}, "maturity before event day"),
+            ({"label_mature_at":"2024-07-01T16:00:00Z"}, "maturity before cutoff"),
+            ({"y_first":0}, "unexpected label revision pair"),
+            ({"y_revised":1}, "unexpected label revision pair"),
+        ):
+            with self.subTest(patch=patch):
+                self.package([row()|patch])
+                if expected is None:
+                    with self.assertRaises(ValueError): self.read()
+                else:
+                    with self.assertRaisesRegex(ValueError, expected): self.read()
+        self.package([row()|{"site":"BA-2024-99-99","event_id":"BA-2024-99-99:2024-07-01:peakq90",
+                             "cutoff":"2024-07-02T00:30:00+02:00","label_mature_at":"2024-07-01T23:30:00Z"}])
+        self.assertEqual(len(self.read()["rows"]),1)
+
+    def test_legacy_single_site_and_dol_target(self):
+        empty={f"A{i}":None for i in range(8)}
+        for domain, eid, site in (
+            ("DOL_vintage","DOL-ICSA-SA-2024-07-01:GT0","US"),
+            ("rain","rain:2024-07-01","Houston"),
+            ("geomag","geomag:2024-07-01","planetary_K"),
+        ):
+            with self.subTest(domain=domain):
+                valid=row()|empty|{"domain":domain,"event_id":eid,"site":site,
+                      "cutoff":None,"label_mature_at":None,"y":None}
+                if domain=="DOL_vintage":
+                    valid|={"split":"historical_provenance_only","y_first":0}
+                self.package([valid],domain_counts={domain:1})
+                self.assertEqual(len(self.read()["rows"]),1)
+                self.package([valid|{"site":"OTHER"}],domain_counts={domain:1})
+                with self.assertRaisesRegex(ValueError,"wrong site/ID"):self.read()
+                if domain=="DOL_vintage":
+                    self.package([valid|{"event_id":"DOL-ICSA-SA-2024-07-01:FORGED"}],
+                                 domain_counts={domain:1})
+                    with self.assertRaisesRegex(ValueError,"wrong domain/ID"):self.read()
+
     def test_missing_label_is_not_zero(self):
         self.package([row()|{"y":None}])
         result=self.read()
