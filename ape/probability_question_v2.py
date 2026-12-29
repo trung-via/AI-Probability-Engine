@@ -813,6 +813,43 @@ def validate_extracted_dialogue_turn(state,reply,extraction):
             "state":proposed,"authority":"DETERMINISTIC_TEXT_ONLY"}
 
 
+def review_model_intent(utterance,proposal,*,prior_dialogue=None):
+    """Read-only semantic proposal: model output is never an active preview.
+
+    Parse the canonical text structurally, display deltas against a validated
+    prior state, and require human review. Do NOT assert semantic grounding,
+    source validity, execution permission, or cancellation of the active state.
+    The normal deterministic dialogue/confirmation path remains authoritative.
+    """
+    if type(utterance) is not str or not 1<=len(utterance)<=1200 or not utterance.strip():
+        raise ValueError("invalid utterance")
+    if type(proposal) is not dict or set(proposal)!={"operation","canonical_question"}:
+        raise ValueError("invalid model proposal fields")
+    op=proposal["operation"]; canonical=proposal["canonical_question"]
+    if type(op) is not str or op not in ("SET","CANCEL","CLARIFY") or type(canonical) is not str or len(canonical)>1200:
+        raise ValueError("invalid model proposal values")
+    if bool(canonical.strip())!=(op=="SET"):raise ValueError("proposal operation/text mismatch")
+    prior=validate_dialogue(prior_dialogue) if prior_dialogue is not None else None
+    old=prior["preview"]["event"] if prior is not None else None
+    proposed=None; window=None; changes=[]
+    if prior is not None and prior["status"]=="CANCELLED":status="BLOCKED_CANCELLED_STATE";reason="ACTIVE_DIALOGUE_CANCELLED"
+    elif op=="CANCEL":status="CANCEL_REVIEW" if prior is not None else "CLARIFY";reason="UNTRUSTED_MODEL_CANCEL_NO_STATE_CHANGE"
+    elif op=="CLARIFY":status="CLARIFY";reason="MODEL_PROPOSAL_UNRESOLVED"
+    else:
+        candidate=preview_question(canonical)
+        if candidate["status"]!="PARSED":status="CLARIFY";reason=candidate["reason"] or "CANONICAL_PARSE_NOT_SUPPORTED"
+        else:
+            status="PROPOSAL_REVIEW";reason="CANONICAL_SYNTAX_VALID_SEMANTICS_UNVERIFIED"
+            proposed=candidate["event"];window=candidate["target_window"]
+            changes=[{"field":k,"before":(old or {}).get(k),"proposed":v} for k,v in sorted(proposed.items()) if (old or {}).get(k)!=v]
+    body={"schema":"APE.SemanticIntentReview.v1","utterance":utterance,"proposal":dict(proposal),
+          "prior_state_id":prior["state_id"] if prior is not None else None,"prior_event":old,
+          "status":status,"reason":reason,"proposed_event":proposed,"target_window":window,"field_deltas":changes,
+          "authority":"UNTRUSTED_MODEL_REVIEW_ONLY","semantic_grounding_verified":False,
+          "confirmation_id":None,"probability":None,"job":None,"automatic_dispatch":False}
+    return {**body,"review_sha256":fingerprint(body)}
+
+
 def confirm_dialogue(state,confirmation_id,data_dir,job_dir,*,run=True):
     current=validate_dialogue(state)
     if current["status"]!="READY_TO_CONFIRM" or confirmation_id!=current["confirmation_id"]:
@@ -1036,7 +1073,7 @@ def ask(question,data_dir,job_dir,*,run=True):
 def main(argv=None):
     p=argparse.ArgumentParser(description="APE V2 retrospective question evaluator")
     choice=p.add_mutually_exclusive_group(required=True)
-    choice.add_argument("--question");choice.add_argument("--preview-in");choice.add_argument("--dialogue-in")
+    choice.add_argument("--question");choice.add_argument("--preview-in");choice.add_argument("--dialogue-in");choice.add_argument("--model-intent-review-in")
     p.add_argument("--data-dir");p.add_argument("--job-dir")
     p.add_argument("--out",required=True);p.add_argument("--read-only",action="store_true")
     action=p.add_mutually_exclusive_group()
@@ -1048,7 +1085,13 @@ def main(argv=None):
     action.add_argument("--reply")
     action.add_argument("--confirm-dialogue")
     a=p.parse_args(argv)
-    if a.dialogue_in:
+    if a.model_intent_review_in:
+        if a.data_dir or a.job_dir or a.read_only or any((a.preview_only,a.clarify_choice,a.revised_question,a.confirm_preview,a.dialogue_start,a.reply,a.confirm_dialogue)):
+            p.error("model intent review is isolated and read-only")
+        envelope=json.loads(Path(a.model_intent_review_in).read_bytes(),object_pairs_hook=unique)
+        if type(envelope) is not dict or set(envelope)!={"utterance","proposal","prior_dialogue"}:p.error("invalid model intent review envelope")
+        r=review_model_intent(envelope["utterance"],envelope["proposal"],prior_dialogue=envelope["prior_dialogue"])
+    elif a.dialogue_in:
         if a.reply is None and a.confirm_dialogue is None:p.error("--dialogue-in requires explicit reply or confirmation ID")
         prior=json.loads(Path(a.dialogue_in).read_bytes(),object_pairs_hook=unique)
         if a.reply is not None:r=dialogue_turn(prior,a.reply)
