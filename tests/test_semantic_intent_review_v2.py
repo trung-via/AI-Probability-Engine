@@ -91,6 +91,46 @@ class EvidenceReview(unittest.TestCase):
             with self.assertRaises(ValueError):v.confirm_dialogue(result,result['review_sha256'],temp,jobs)
             with self.assertRaises(ValueError):v.confirm_question(result,temp,jobs)
             self.assertFalse(jobs.exists());self.assertEqual({x.name for x in root.iterdir()},{'input.json','out.json'})
+    def test_deterministically_detected_source_role_or_aggregation_requires_clarification(self):
+        prefix='Xac suat luong mua De Bilt UTC trong 7 ngay vuot 15 mm '
+        canonical='Xac suat tong luong mua De Bilt UTC trong 7 ngay vuot 15 mm tai 2022-01-01?'
+        proposal={'operation':'SET','canonical_question':canonical}
+        for source,reason in ((prefix+'ke tu 2022-01-01?', 'ORIGIN_OR_FIRST_TARGET_DATE_REQUIRED'),
+                              (prefix+'tai 2022-01-01?', 'AGGREGATION_REQUIRED')):
+            state=v.begin_dialogue(source)
+            self.assertEqual(state['preview']['reason'],reason)
+            before=copy.deepcopy(state)
+            for prior in (None,state):
+                rows=[{'field':'origin','quote':'2022-01-01'}]
+                r=v.review_model_intent_v2(self.envelope(source,proposal,prior,prior['state_id'] if prior else None,rows))
+                self.check_readonly(r);self.assertEqual((r['status'],r['reason']),('CLARIFY',reason))
+                self.assertIsNone(r['proposed_event']);self.assertIsNone(r['target_window'])
+                self.assertEqual(r['field_deltas'],[]);self.assertEqual(r['extraneous_evidence_fields'],['origin'])
+            self.assertEqual(state,before)
+            # Exact numeric parser and legacy review contract remain unchanged.
+            self.assertEqual(v.review_model_intent(source,proposal)['status'],'PROPOSAL_REVIEW')
+        # User's explicit choices disambiguate the original target window;
+        # selecting the initial target day moves the origin back one day.
+        source='Xac suat tong luong mua De Bilt UTC trong 7 ngay vuot 15 mm ke tu 2022-01-01?'
+        old=v.begin_dialogue(source)
+        for reply,origin,first in (('ngay goc','2022-01-01','2022-01-02'),('ngay dau','2021-12-31','2022-01-01')):
+            state=v.dialogue_turn(old,reply)
+            self.assertEqual(state['status'],'READY_TO_CONFIRM')
+            self.assertEqual(state['preview']['event']['origin'],origin)
+            self.assertEqual(state['preview']['target_window']['first_inclusive'],first)
+            self.assertIsNone(state['job']);self.assertIsNone(state['probability'])
+        old=v.begin_dialogue(prefix+'tai 2022-01-01?')
+        new=v.dialogue_turn(old,'tong')
+        self.assertEqual(new['status'],'READY_TO_CONFIRM');self.assertEqual(new['preview']['event']['aggregation'],'sum')
+        self.assertIsNone(new['job']);self.assertIsNone(new['probability'])
+        # Explicit canonical source is still review-only; no general language
+        # semantics are claimed, no implicit numeric or execution promotion.
+        r=v.review_model_intent_v2(self.envelope(canonical,proposal))
+        self.check_readonly(r);self.assertEqual(r['status'],'PROPOSAL_REVIEW')
+        daily='Xac suat luong mua De Bilt UTC ngay mai tinh tu 2022-01-01 vuot 15 mm?'
+        r=v.review_model_intent_v2(self.envelope(daily,{'operation':'SET','canonical_question':daily}))
+        self.check_readonly(r);self.assertEqual(r['status'],'PROPOSAL_REVIEW')
+
     def test_invalid_envelope_and_spoofed_event(self):
         base=self.envelope();
         for bad in ({**base,'proposed_event':{}},{**base,'proposal':{**P,'probability':.8}}, {**base,'expected_prior_state_id':42}, {**base,'field_evidence':[{'field':'threshold','quote':'14.527 C','start':0}]}, {**base,'schema':'APE.SemanticIntentReview.v3'}):
