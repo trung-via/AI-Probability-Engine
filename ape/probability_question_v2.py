@@ -85,7 +85,19 @@ def cmp_parse(s,variable,aggregation,*,with_span=False):
     try:return _cmp_parse(s,variable,aggregation,with_span=with_span)
     except (ValueError,OverflowError):return None,"INVALID_NUMERIC_THRESHOLD"
 
-def _cmp_parse(s,variable,aggregation,*,with_span=False):
+def _cmp_parse(s,variable,aggregation,*,with_span=False,exact=False):
+    # Explicit research-only caller; default parse/confirm path remains float v2.
+    if exact:
+        from fractions import Fraction
+        parse_num=lambda raw:Fraction(raw.replace(",","."))
+        def convert(x,u,a):
+            if u=="F":
+                return (None,None) if a=="sum" else ((x-32)*5/9,"C")
+            if u=="cm":return x*10,"mm"
+            return x,u
+    else:
+        parse_num=num
+        convert=conversion
     matches=[]
     # Keep legacy inclusive-range forms. A redundant "trong khoang tu" /
     # "nam trong khoang tu" is a complete recognized span only when both
@@ -98,12 +110,12 @@ def _cmp_parse(s,variable,aggregation,*,with_span=False):
     for m in re.finditer(numeric_range,s):
         if m["lower_unit"] and unit(m["lower_unit"],variable,aggregation)!=unit(m["upper_unit"],variable,aggregation):
             return None,"MIXED_RANGE_UNITS"
-        matches.append((m.start(),m.end(),"between",num(m["lower"]),num(m["upper"]),m["upper_unit"]))
+        matches.append((m.start(),m.end(),"between",parse_num(m["lower"]),parse_num(m["upper"]),m["upper_unit"]))
     for pattern,op in OPS:
         for m in re.finditer(r"(?<![\w<>])(?:"+pattern+r")\s*("+NUM+r")\s*("+UNITS+r")",s):
-            matches.append((m.start(),m.end(),op,num(m[1]),None,m[2]))
+            matches.append((m.start(),m.end(),op,parse_num(m[1]),None,m[2]))
     for m in re.finditer(r"\b(?:tu\s+)?("+NUM+r")\s*("+UNITS+r")\s*(?:tro len|tro xuong)\b",s):
-        matches.append((m.start(),m.end(),">=" if m[0].endswith("tro len") else "<=",num(m[1]),None,m[2]))
+        matches.append((m.start(),m.end(),">=" if m[0].endswith("tro len") else "<=",parse_num(m[1]),None,m[2]))
     # Long phrase wins over suffix overlapping it; unrelated comparisons are ambiguous.
     keep=[]
     for x in sorted(matches,key=lambda x:(-(x[1]-x[0]),x[0])):
@@ -116,10 +128,10 @@ def _cmp_parse(s,variable,aggregation,*,with_span=False):
     if tail:return None,"CONTRADICTORY_THRESHOLD_QUALIFIERS"
     u=unit(raw,variable,aggregation)
     if not u:return None,"INVALID_UNIT"
-    x,u2=conversion(x,u,aggregation)
+    x,u2=convert(x,u,aggregation)
     if x is None:return None,"INVALID_UNIT"
-    y=conversion(y,u,aggregation)[0] if y is not None else None
-    if not math.isfinite(x) or y is not None and not math.isfinite(y):return None,"INVALID_NUMERIC_THRESHOLD"
+    y=convert(y,u,aggregation)[0] if y is not None else None
+    if not exact and (not math.isfinite(x) or y is not None and not math.isfinite(y)):return None,"INVALID_NUMERIC_THRESHOLD"
     if y is not None and x>y:return None,"REVERSED_RANGE"
     if variable in ("precipitation","solar") and (x<0 or y is not None and y<0):return None,"NEGATIVE_PHYSICAL_THRESHOLD"
     return ((op,x,y,u2,start,end) if with_span else (op,x,y,u2)),None
