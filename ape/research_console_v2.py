@@ -86,7 +86,7 @@ def _aware_time(value):
 def _validate_research_display(pair,result):
     """Validate receipt-bound presentation structure, not external authenticity."""
     from .core import fingerprint
-    from .paired_probability_v1 import RESEARCH_MODELS,RESEARCH_MDE,CATALOG_VERSION
+    from .paired_probability_v1 import RESEARCH_MODELS,RESEARCH_MDE,CATALOG_VERSION,CATALOG_COST,CATALOG_PROVENANCE,catalog_definitions
     from .paired_memory_v1 import SCHEMA as MEMORY_SCHEMA, MODELS as MEMORY_MODELS, COMMON_SCHEMA
 
     event=result.get("event") or {}
@@ -144,15 +144,13 @@ def _validate_research_display(pair,result):
                     or catalog.get("frequency")!="SAMPLED_DAILY_EVENT" or catalog.get("timezone")!="UTC"
                     or type(catalog.get("horizon")) is not int or catalog.get("horizon")!=1 or catalog.get("origin")!=event.get("origin")
                     or not re.fullmatch("[0-9a-f]{64}",str(catalog.get("history_sha256")))
+                    or catalog.get("history_sha256")!=pair.get("query_history_sha256")
+                    or catalog.get("cost")!=CATALOG_COST or catalog.get("provenance")!=CATALOG_PROVENANCE
                     or catalog.get("model_probabilities")!={m:models[m] for m in RESEARCH_MODELS}):
                 raise ValueError("common catalog differs from bound research model values")
-            definitions=catalog.get("models")
-            if (not isinstance(definitions,list) or len(definitions)!=len(RESEARCH_MODELS)
-                    or any(not isinstance(d,dict) for d in definitions)
-                    or tuple(d.get("id") for d in definitions)!=RESEARCH_MODELS
-                    or any(d.get("version")!="1" or type(d.get("fit_n")) is not int or d["fit_n"]<0 for d in definitions)
-                    or definitions[-1]["fit_n"]!=n or definitions[-1].get("reason")!=("EMPIRICAL_FALLBACK" if fallback else "DIRECT")):
-                raise ValueError("common catalog definitions differ from declared model roster")
+            history_n=pair.get("n")
+            if type(result.get("n")) is not int or history_n!=result["n"] or catalog.get("models")!=catalog_definitions(history_n,n):
+                raise ValueError("common catalog definitions/fit counts differ from native sample")
         if (type(selection.get("selection_n")) is not int or selection["selection_n"]!=(pair.get("calibration") or {}).get("n")):
             raise ValueError("selection count differs from native calibration block")
         valid=selection.get("validation") or {};native=pair.get("validation") or {}

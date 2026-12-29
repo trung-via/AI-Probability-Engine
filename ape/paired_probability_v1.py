@@ -129,6 +129,18 @@ def _season_day(value):
 
 CATALOG_VERSION="APE.SampledDailyModelCatalog.v1"
 
+CATALOG_COST="deterministic CPU; no network or new quota"
+CATALOG_PROVENANCE="caller verified mature historical archive, not authenticated PIT"
+
+def catalog_definitions(history_n,season_n):
+    if type(history_n) is not int or history_n<1 or type(season_n) is not int or not 0<=season_n<=history_n:
+        raise ValueError("invalid common catalog sample counts")
+    return [
+      {"id":"empirical","version":"1","fit":"Beta(1,1) all mature labels","sample_min":1,"fit_n":history_n,"reason":"DIRECT"},
+      {"id":"recent8_raw","version":"1","fit":"Beta(1,1) last <=8 mature labels","sample_min":1,"fit_n":min(8,history_n),"reason":"DIRECT"},
+      {"id":"shrink_recent8","version":"1","fit":"0.25 recent + 0.75 empirical","sample_min":1,"fit_n":history_n,"reason":"DIRECT"},
+      {"id":"seasonal_doy_45","version":"1","fit":"circular leap-calendar ±45 days, four empirical pseudo-observations","sample_min":6,"fit_n":season_n,"reason":"EMPIRICAL_FALLBACK" if season_n<6 else "DIRECT"}]
+
 def model_catalog(history,origin):
     """Shared opt-in daily horizon-1 UTC model inventory; no query label.
 
@@ -147,14 +159,10 @@ def model_catalog(history,origin):
     n=len(sy)
     season=(sum(sy)+4*base)/(n+4) if n>=6 else base
     ps=dict(zip(RESEARCH_MODELS,(base,recent,.25*recent+.75*base,season)))
-    definitions=[
-      {"id":"empirical","version":"1","fit":"Beta(1,1) all mature labels","sample_min":1,"fit_n":len(rows),"reason":"DIRECT"},
-      {"id":"recent8_raw","version":"1","fit":"Beta(1,1) last <=8 mature labels","sample_min":1,"fit_n":min(8,len(rows)),"reason":"DIRECT"},
-      {"id":"shrink_recent8","version":"1","fit":"0.25 recent + 0.75 empirical","sample_min":1,"fit_n":len(rows),"reason":"DIRECT"},
-      {"id":"seasonal_doy_45","version":"1","fit":"circular leap-calendar ±45 days, four empirical pseudo-observations","sample_min":6,"fit_n":n,"reason":"EMPIRICAL_FALLBACK" if n<6 else "DIRECT"}]
+    definitions=catalog_definitions(len(rows),n)
     body={"version":CATALOG_VERSION,"frequency":"SAMPLED_DAILY_EVENT","timezone":"UTC","horizon":1,
-          "origin":origin,"history_sha256":fingerprint(history),"cost":"deterministic CPU; no network or new quota",
-          "provenance":"caller verified mature historical archive, not authenticated PIT", "models":definitions,"model_probabilities":ps}
+          "origin":origin,"history_sha256":fingerprint(history),"cost":CATALOG_COST,
+          "provenance":CATALOG_PROVENANCE, "models":definitions,"model_probabilities":ps}
     return {**body,"catalog_sha256":fingerprint(body)}
 
 def _research_catalog(issuance):
@@ -358,4 +366,6 @@ def derive(event,baseline,report,receipt_id,*,research_selection=False):
              "decision_changed":None,"p_before":None,"p_after":None},**binding}
     if research_selection:
         body["research_selection"]=_research_selection(event,latest,by_id,calibration,hold,b,binding,calibrated)
+        # Verified native TRAIN projection anchor; not independent authenticity of a supplied bundle.
+        body["query_history_sha256"]=body["research_selection"]["model_catalog"]["history_sha256"]
     return {**body,"pair_sha256":fingerprint(body)}
