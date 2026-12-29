@@ -850,6 +850,89 @@ def review_model_intent(utterance,proposal,*,prior_dialogue=None):
     return {**body,"review_sha256":fingerprint(body)}
 
 
+SEMANTIC_REVIEW_V2_SCHEMA="APE.SemanticIntentReview.v2"
+
+
+def review_model_intent_v2(envelope):
+    """Explicit opt-in, read-only review of caller-bound prior and literal quotes.
+
+    Offsets are Python Unicode code-point indices [start,end), never UTF-8 bytes
+    or UTF-16 units. An exact substring is a display locator, not evidence that
+    a semantic field, polarity, token boundary, date role or unit is correct.
+    Matching prior IDs establish local consistency, not live-state freshness or
+    authorization; the caller must bind the independently observed active state.
+    No state transition, confirmation, data lookup or dispatch is performed.
+    """
+    fields={"schema","utterance","proposal","prior_dialogue","expected_prior_state_id","field_evidence"}
+    if type(envelope) is not dict or set(envelope)!=fields or envelope["schema"]!=SEMANTIC_REVIEW_V2_SCHEMA:
+        raise ValueError("invalid v2 model intent review envelope")
+    utterance=envelope["utterance"];proposal=envelope["proposal"]
+    prior=envelope["prior_dialogue"];expected=envelope["expected_prior_state_id"]
+    if expected is not None and (type(expected) is not str or not re.fullmatch(r"[0-9a-f]{64}",expected)):
+        raise ValueError("invalid expected prior state id")
+    # V1 replay compares Python values (True == 1). V2 additionally binds
+    # the exact JSON body and canonical replay, so equal-valued typed aliases
+    # cannot claim the old state ID or a newly recomputed forged state ID.
+    if prior is not None:
+        if type(prior) is not dict or type(prior.get("state_id")) is not str:
+            raise ValueError("invalid prior state identity")
+        supplied=fingerprint({k:x for k,x in prior.items() if k!="state_id"})
+        if supplied!=prior["state_id"]:raise ValueError("prior state body hash mismatch")
+        replay=validate_dialogue(prior)
+        if fingerprint(prior)!=fingerprint(replay):raise ValueError("prior state canonical replay mismatch")
+    # V1 is not modified and its result grants no authority.
+    body=review_model_intent(utterance,proposal,prior_dialogue=prior)
+    body.pop("review_sha256")
+    binding=body["prior_state_id"]==expected
+    if not binding:
+        body.update(status="BLOCKED_STALE_STATE",reason="EXPECTED_PRIOR_STATE_ID_MISMATCH",
+                    proposed_event=None,target_window=None,field_deltas=[])
+    rows=envelope["field_evidence"]
+    if type(rows) is not list or len(rows)>64:raise ValueError("invalid field evidence list")
+    expected_fields={x["field"] for x in body["field_deltas"]}
+    if body["status"]=="CANCEL_REVIEW":expected_fields={"operation"}
+    occurrences={}; checked=[]
+    for row in rows:
+        if type(row) is not dict or set(row) not in ({"field","quote"},{"field","quote","start","end"}):
+            raise ValueError("invalid field evidence row")
+        field=row["field"];quote=row["quote"]
+        if type(field) is not str or not 1<=len(field)<=80 or type(quote) is not str or not 1<=len(quote)<=1200 or not quote.strip():
+            raise ValueError("invalid evidence field or quote")
+        occurrences[field]=occurrences.get(field,0)+1
+        a=b=None;resolution="MISSING_QUOTE"
+        if "start" in row:
+            start,end=row["start"],row["end"]
+            if type(start) is int and type(end) is int and 0<=start<end<=len(utterance) and utterance[start:end]==quote:
+                a,b=start,end;resolution="EXACT_SPAN_ONLY"
+            else:resolution="INVALID_OFFSETS"
+        else:
+            start=utterance.find(quote)
+            if start>=0:
+                if utterance.find(quote,start+1)>=0:resolution="AMBIGUOUS_QUOTE"
+                else:a,b=start,start+len(quote);resolution="EXACT_SPAN_ONLY"
+        checked.append({"field":field,"quote":quote,"requested_start":row["start"] if type(row.get("start")) is int else None,
+                        "requested_end":row["end"] if type(row.get("end")) is int else None,
+                        "start":a,"end":b,"resolution":resolution,"expected_field":field in expected_fields})
+    for row in checked:
+        if occurrences[row["field"]]>1:row["resolution"]="DUPLICATE_FIELD";row["start"]=row["end"]=None
+    located={x["field"] for x in checked if x["resolution"]=="EXACT_SPAN_ONLY" and x["expected_field"]}
+    missing=expected_fields-set(occurrences)
+    unresolved=expected_fields-located
+    extraneous=set(occurrences)-expected_fields
+    body.update(schema=SEMANTIC_REVIEW_V2_SCHEMA,expected_prior_state_id=expected,
+                prior_state_binding_verified=binding,active_state_freshness_verified=False,
+                evidence_span_unit="UNICODE_CODE_POINT_HALF_OPEN",field_evidence=checked,
+                expected_evidence_fields=sorted(expected_fields),missing_evidence_fields=sorted(missing),
+                unresolved_evidence_fields=sorted(unresolved),extraneous_evidence_fields=sorted(extraneous),
+                semantic_review_required_fields=sorted(expected_fields),
+                evidence_scope="LITERAL_DISPLAY_ONLY_NOT_SEMANTIC_GROUNDING")
+    # Even all located quotations may contradict the rest of the utterance.
+    # Never elevate them to semantic verification or a confirmation token.
+    if body["status"] in ("PROPOSAL_REVIEW","CANCEL_REVIEW") and (unresolved or extraneous):
+        body["reason"]="INCOMPLETE_OR_EXTRANEOUS_LITERAL_EVIDENCE_REVIEW_REQUIRED"
+    return {**body,"review_sha256":fingerprint(body)}
+
+
 def confirm_dialogue(state,confirmation_id,data_dir,job_dir,*,run=True):
     current=validate_dialogue(state)
     if current["status"]!="READY_TO_CONFIRM" or confirmation_id!=current["confirmation_id"]:
@@ -1089,8 +1172,13 @@ def main(argv=None):
         if a.data_dir or a.job_dir or a.read_only or any((a.preview_only,a.clarify_choice,a.revised_question,a.confirm_preview,a.dialogue_start,a.reply,a.confirm_dialogue)):
             p.error("model intent review is isolated and read-only")
         envelope=json.loads(Path(a.model_intent_review_in).read_bytes(),object_pairs_hook=unique)
-        if type(envelope) is not dict or set(envelope)!={"utterance","proposal","prior_dialogue"}:p.error("invalid model intent review envelope")
-        r=review_model_intent(envelope["utterance"],envelope["proposal"],prior_dialogue=envelope["prior_dialogue"])
+        if type(envelope) is dict and envelope.get("schema")==SEMANTIC_REVIEW_V2_SCHEMA:
+            if any(x is not None for x in (a.data_dir,a.job_dir,a.clarify_choice,a.revised_question,a.reply,a.confirm_dialogue)):
+                p.error("v2 model intent review requires an isolated invocation")
+            r=review_model_intent_v2(envelope)
+        else:
+            if type(envelope) is not dict or set(envelope)!={"utterance","proposal","prior_dialogue"}:p.error("invalid model intent review envelope")
+            r=review_model_intent(envelope["utterance"],envelope["proposal"],prior_dialogue=envelope["prior_dialogue"])
     elif a.dialogue_in:
         if a.reply is None and a.confirm_dialogue is None:p.error("--dialogue-in requires explicit reply or confirmation ID")
         prior=json.loads(Path(a.dialogue_in).read_bytes(),object_pairs_hook=unique)
