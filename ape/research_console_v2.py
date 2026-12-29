@@ -558,6 +558,37 @@ def persist_result(result,path):
     with Path(path).open("x",encoding="utf-8") as f:
         f.write(result_text(result)+"\n")
 
+def review_console_proposal(path, *, utterance, dialogue):
+    """Import one explicit v2 review, bound to independently supplied text/state.
+
+    The imported file is untrusted. Neither a valid quote nor an exact state
+    match authorizes applying the model text, confirming an event or a job.
+    """
+    from . import probability_question_v2 as q
+    def unique(pairs):
+        out={}
+        for k,v in pairs:
+            if k in out:raise ValueError("duplicate proposal key")
+            out[k]=v
+        return out
+    with Path(path).open("rb") as f:
+        raw=f.read(262145)
+    if len(raw)>262144:raise ValueError("proposal file too large")
+    envelope=json.loads(raw.decode("utf-8"),object_pairs_hook=unique)
+    if type(envelope) is not dict or envelope.get("schema")!=q.SEMANTIC_REVIEW_V2_SCHEMA:
+        raise ValueError("expected v2 review envelope")
+    if type(utterance) is not str or envelope.get("utterance")!=utterance:
+        raise ValueError("proposal utterance does not match caller text")
+    prior=q.validate_dialogue(dialogue) if dialogue is not None else None
+    from .core import fingerprint
+    if fingerprint(envelope.get("prior_dialogue"))!=fingerprint(prior):
+        raise ValueError("proposal prior does not match caller state")
+    expected=prior["state_id"] if prior is not None else None
+    if envelope.get("expected_prior_state_id")!=expected:
+        raise ValueError("proposal expected state does not match caller state")
+    return q.review_model_intent_v2(envelope)
+
+
 class ConsoleController:
     """The GUI never creates jobs itself; the evaluator owns idempotency and authorization."""
     def __init__(self,data_dir,job_dir,evaluator=ask_shared):
@@ -637,12 +668,29 @@ def main(argv=None):
     p.add_argument("--reply",action="append",default=[],help="Explicit short dialogue replies in order; requires --question.")
     p.add_argument("--question",help="CLI-only exact question; shared evaluator, no GUI.")
     p.add_argument("--read-only",action="store_true",help="CLI --question status only; never start a job.")
+    p.add_argument("--intent-review-in",help="Read-only v2 proposal file; --review-utterance is caller text, --question/--reply reconstruct prior.")
+    p.add_argument("--review-utterance",help="Exact independently supplied utterance for an imported proposal.")
     p.add_argument("--demo-question",help="Optional one-time local reproducible GUI demonstration.")
     p.add_argument("--result-out",help="Exclusive-create JSON receipt of the next GUI result.")
     p.add_argument("--exit-after-result",action="store_true",help="For unattended local smoke test only.")
     a=p.parse_args(argv)
     if a.exit_after_result and not a.demo_question: p.error("--exit-after-result requires --demo-question")
     if a.result_out and Path(a.result_out).exists():p.error("result-out already exists")
+    if a.intent_review_in is not None:
+        if (a.review_utterance is None or a.demo_question is not None or a.exit_after_result or a.freeze_ref is not None
+                or a.mode!="baseline" or a.research_summary is not None or a.historical_ledger or a.read_only
+                or (a.reply and a.question is None)):
+            p.error("isolated proposal review requires exact caller utterance and optional prior history only")
+        from .probability_question_v2 import begin_dialogue,dialogue_turn
+        try:
+            d=begin_dialogue(a.question) if a.question is not None else None
+            for reply in a.reply:d=dialogue_turn(d,reply)
+            result=review_console_proposal(a.intent_review_in,utterance=a.review_utterance,dialogue=d)
+        except (OSError,UnicodeError,ValueError,TypeError,RecursionError):p.error("invalid or stale proposal review")
+        if a.result_out:persist_result(result,a.result_out)
+        else:print(result_text(result))
+        return
+    if a.review_utterance is not None:p.error("--review-utterance requires --intent-review-in")
     if a.read_only and not a.question:p.error("--read-only requires --question")
     if a.reply and not a.question:p.error("--reply requires --question")
     if a.question:
@@ -673,7 +721,7 @@ def main(argv=None):
         return
     summaries=summary_sections(a.research_summary,historical_ledgers=historical_paths(a.job_dir,a.historical_ledger),tolerate_manual_errors=True)
     import tkinter as tk
-    from tkinter import ttk, messagebox
+    from tkinter import ttk, messagebox, filedialog
     win=tk.Tk()
     win.title("APE Research Console V2")
     win.geometry("1120x780")
@@ -728,12 +776,14 @@ def main(argv=None):
     pending_preview=None
     pending_options=None
     pending_dialogue=None
+    review_open=False
     choices={}
     choice=tk.StringVar()
     choice_box=ttk.Combobox(settings,state="readonly",textvariable=choice,width=27)
     choice_box.pack(side="right",padx=4)
     def show_preview(p):
-        nonlocal pending_preview,pending_options,choices,last_result
+        nonlocal pending_preview,pending_options,choices,last_result,review_open
+        review_open=False
         last_result=None
         pending_preview=p
         pending_options=(mode.get(),freeze.get().strip() or None)
@@ -771,6 +821,24 @@ def main(argv=None):
             show_dialogue(dialogue_turn(pending_dialogue,reply_var.get().strip()))
             reply_var.set("")
         except Exception:status.set("Invalid reply; no job.")
+    def open_proposal_review():
+        nonlocal review_open,last_result
+        if controller.active or pending_dialogue is None:return
+        if query.get("1.0","end").strip()!=pending_preview["question"]:return
+        # The file picker is an explicit review-only action. Do not change the
+        # deterministic state or silently use a model-authored canonical text.
+        path=filedialog.askopenfilename(title="Review only: select v2 proposal JSON",filetypes=[("JSON","*.json")])
+        if not path:return
+        review_open=True;last_result=None;submit_button.state(["disabled"])
+        try:
+            result=review_console_proposal(path,utterance=reply_var.get(),dialogue=pending_dialogue)
+        except (OSError,UnicodeError,ValueError,TypeError,RecursionError):
+            show(answer,"PROPOSAL REJECTED - stale or invalid; no job.")
+            show(receipt,"No review receipt. Use Apply reply or Preview to return to text authority.")
+            status.set("REVIEW ONLY / no job");return
+        show(answer,result["status"]+" - UNTRUSTED; inspect whole text and deltas. Apply reply or Preview explicitly; no automatic update.")
+        show(receipt,result_text(result));status.set("REVIEW ONLY / no job")
+    ttk.Button(reply_frame,text="Review model JSON",command=open_proposal_review).pack(side="right")
     ttk.Button(reply_frame,text="Apply reply",command=apply_short).pack(side="right")
     def clarify(_event=None):
         if controller.active or pending_preview is None:return
@@ -787,6 +855,8 @@ def main(argv=None):
     ttk.Button(controls,text="Mở receipt",command=open_receipt).pack(side="right",padx=4)
     def submit():
         nonlocal last_result
+        if review_open:
+            status.set("Review only. Apply reply or Preview first; no job.");return
         try:
             q=query.get("1.0","end").strip()
             opts=(mode.get(),freeze.get().strip() or None)
