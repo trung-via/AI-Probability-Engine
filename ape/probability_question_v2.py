@@ -522,7 +522,20 @@ def _cancel_reply(reply):
     if s=="dung":return role in ("d\u1eebng","\u0111\u1eebng")
     # Positive dùng/đúng cannot be interpreted as an accented stop command.
     if role in ("d\u00f9ng","\u0111\u00fang"):return False
+    # P540 composition adds polite/action prefixes. Inspect the original token
+    # after that prefix too: "dung lai" could mean reuse, not stop.
+    if re.match(r"^(?:(?:toi (?:muon|can)|hay|nho ban|ban|cho minh|giup minh|minh muon|thoi|tam)\s+)?dung(?:\b|$)",s):
+        raw_role=next((t for t in re.findall(r"[^\W\d_]+",unicodedata.normalize("NFC",reply.casefold())) if norm(t)=="dung"),None)
+        if raw_role in ("d\u00f9ng","\u0111\u00fang"):return False
+        if raw_role=="dung" and "dung lai" in s and s not in exact:return False
     if s in exact:return True
+    # Parse an explicit stop request compositionally, not by fuzzy keyword.
+    # Never accept a negated cancellation, hypothetical or extra request.
+    action=r"(?:huy(?: bo)?|bo(?: qua)?|ngung|dung lai)"
+    target=r"(?:(?:cai|phan|lenh|viec) )?(?:yeu cau|cau hoi|tac vu|phep tinh|tinh toan|du bao|viec tinh|viec nay|cau nay|lenh nay|job)"
+    if re.fullmatch(r"(?:toi (?:muon|can)|hay|nho ban|ban|cho minh|giup minh|minh muon)\s+"+action+r"(?:\s+(?:het|luon|ngay))?(?:\s+"+target+r"(?: (?:nay|do|vua roi|hien tai))?)?(?:\s+(?:di|lai|luon|ngay|giup minh|giup toi))?",s):return True
+    if re.fullmatch(action+r"(?:\s+(?:het|luon|ngay))?\s+"+target+r"(?: (?:nay|do|vua roi|hien tai))?(?:\s+(?:di|lai|luon|ngay|giup minh|giup toi))?",s):return True
+    if re.fullmatch(r"(?:toi |minh )?(?:khong (?:muon|can|yeu cau) (?:tinh|du bao|tra loi|tiep tuc)|(?:ngung|dung lai) (?:tinh|tra loi|tiep tuc|thuc hien|du bao))(?: (?:xac suat|cau hoi|yeu cau|tac vu|nay|nua|tiep|luon|ngay))*",s):return True
     # An explicit cancel clause takes priority even if a following clause asks
     # something else. A bare 'khong, doi ...' remains a correction, not cancel.
     return bool(re.match(r"^(?:huy(?: bo| di| cau hoi(?: nay)?| yeu cau(?: nay)?)?|dung lai|ngung lai|bo cau hoi(?: nay)?|bo yeu cau(?: nay)?|khong can tinh nua|khong can nua)\s*[,;.!?]",s))
@@ -542,6 +555,11 @@ def _short_value(reply):
 
 def _correction_text(s):
     # Explicit field + replacement, otherwise leave unrecognized text intact.
+    s=re.sub(r"^(?:toi muon|minh muon|hay|ban|nho ban)\s+(?=(?:doi|sua|thay|chinh|cap nhat|dieu chinh)\b)","",s,count=1)
+    s=re.sub(r"^(?:doi|sua|thay|chinh|cap nhat|dieu chinh)\s+(?:lai )?(?:muc nguong|gia tri nguong)\b","doi nguong",s)
+    s=re.sub(r"^(?:doi|sua|thay|chinh|cap nhat|dieu chinh)\s+(?:lai )?(?:ngay tham chieu|moc tham chieu)\b","doi ngay goc",s)
+    s=re.sub(r"^(?:doi|sua|thay|chinh|cap nhat|dieu chinh)\s+(?:lai )?(?:khoang dich|so ngay|khoang thoi gian)\b","doi thoi han",s)
+    s=re.sub(r"^(?:doi|sua)\s+lai\s+(?=(?:nguong|ngay goc|dia diem|bien|thoi han|so sanh)\b)","doi ",s)
     s=re.sub(r"^(?:thay|chinh|cap nhat|thay doi|dieu chinh)\s+(?=(?:nguong|moc|ngay goc|dia diem|bien|thoi han)\b)","doi ",s)
     s=re.sub(r"^(?:doi|sua)\s+(?:moc hoi cuu|moc)\b","doi ngay goc",s)
     s=re.sub(r"^(?:doi|sua)\s+(nguong|ngay goc|dia diem|bien|thoi han)\s+(?:sang|ve|la|lai thanh)\s+",r"doi \1 thanh ",s)
@@ -776,6 +794,24 @@ def dialogue_turn(state,reply):
     if type(reply) is not str or not 1<=len(reply)<=1200 or len(current["replies"])>=_MAX_DIALOGUE_REPLIES:
         raise ValueError("invalid or excessive dialogue turn")
     return _dialogue_body(current["initial_question"],current["replies"]+[reply])
+
+def validate_extracted_dialogue_turn(state,reply,extraction):
+    """Shadow validator for an untrusted JSON intent extractor (including fixtures).
+
+    Only authoritative text and deterministic dialogue transition can create the
+    active preview. A proposed model event is never a probability or execution
+    grant, nor can it overwrite an event or resurrect a canceled confirmation.
+    Return the new text-derived state even on mismatch, with explicit verdict.
+    """
+    proposed=dialogue_turn(state,reply)
+    expected={"status":proposed["status"],"event":proposed["preview"]["event"] if proposed["status"]=="READY_TO_CONFIRM" else None}
+    def typed_match(a,b):
+        if type(a) is not type(b):return False
+        if isinstance(b,dict):return a.keys()==b.keys() and all(typed_match(a[k],v) for k,v in b.items())
+        return a==b
+    return {"status":"MATCHED" if typed_match(extraction,expected) else "REJECTED",
+            "state":proposed,"authority":"DETERMINISTIC_TEXT_ONLY"}
+
 
 def confirm_dialogue(state,confirmation_id,data_dir,job_dir,*,run=True):
     current=validate_dialogue(state)
