@@ -220,3 +220,9 @@ def read_bundle(manifest_path, expected_manifest_sha256, table_path):
     return {"schema":SCHEMA, "status":"PINNED_HISTORICAL_ONLY_NOT_AUTHENTICATED",
             "manifest_sha256":expected, "table_sha256":table_hash,
             "statistics":_statistics(rows), "rows":rows}
+
+
+def read_research_evidence_bundle(manifest_path, expected_manifest_sha256, table_path):
+    """Explicit separate APE 2.0 bundle; legacy v1 format/reader unchanged."""
+    from .research_evidence_v2 import read_research_evidence
+    return read_research_evidence(manifest_path, expected_manifest_sha256, table_path)

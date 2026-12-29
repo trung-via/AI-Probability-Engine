@@ -730,9 +730,16 @@ def historical_bundle_gui(result):
     import tkinter as tk
     from tkinter import ttk
     win = tk.Tk()
-    win.title("APE Research Console V2 - Historical evidence (read-only)")
+    ape2 = result.get("schema") == "APE.ResearchEvidenceBundle.v2"
+    win.title("APE 2.0 Research Console - Offline evidence (read-only)" if ape2 else
+              "APE Research Console V2 - Historical evidence (read-only)")
     win.geometry("1120x780")
     ttk.Label(win, text="Pinned historical evidence; not source authentication or scientific acceptance.").pack(anchor="w")
+    if ape2:
+        v,e,b = result["versioned"],result["ensemble"],result["benchmark"]["report"]
+        ttk.Label(win, text=(f"Versions: {sum(v['record_counts'].values())} | Cutoff queries: {len(v['queries'])} | "
+                             f"Delayed views: {len(e['views'])} | Matched: {b['complete_case']}/{b['requested']} | "
+                             "Ensemble/benchmark: SYNTHETIC FIXTURE")).pack(anchor="w")
     frame = ttk.Frame(win)
     frame.pack(fill="both", expand=True)
     body = tk.Text(frame, wrap="none")
@@ -768,8 +775,31 @@ def main(argv=None):
     p.add_argument("--bundle-pin",help="Independently supplied SHA256 of exact manifest bytes")
     p.add_argument("--bundle-table",help="Local historical evidence table")
     p.add_argument("--bundle-cli",action="store_true",help="Print historical bundle instead of opening read-only GUI")
+    p.add_argument("--ape2-manifest",help="Explicit local APE 2.0 research evidence manifest")
+    p.add_argument("--ape2-pin",help="Independently supplied manifest SHA256")
+    p.add_argument("--ape2-table",help="Explicit local APE 2.0 research evidence table")
+    p.add_argument("--ape2-cli",action="store_true",help="Print the same read-only APE 2.0 projection as GUI")
     a=p.parse_args(argv)
     bundle=(a.bundle_manifest,a.bundle_pin,a.bundle_table)
+    ape2=(a.ape2_manifest,a.ape2_pin,a.ape2_table)
+    if any(v is not None for v in ape2) or a.ape2_cli:
+        if (not all(ape2) or any(v is not None for v in bundle) or a.bundle_cli or
+                a.data_dir is not None or a.job_dir is not None or
+                a.question is not None or a.research_summary is not None or a.historical_ledger or
+                a.freeze_ref is not None or a.reply or a.read_only or a.intent_review_in is not None or
+                a.intent_request_out is not None or a.dialogue_preview_only or a.review_utterance is not None or
+                a.demo_question is not None or a.result_out is not None or a.exit_after_result or a.mode!="baseline"):
+            p.error("APE 2.0 reader requires all three local inputs and no other mode")
+        from .historical_evidence import read_research_evidence_bundle
+        try:
+            result=read_research_evidence_bundle(*ape2)
+        except (OSError, UnicodeError, ValueError, TypeError, RecursionError, OverflowError):
+            p.error("invalid or unavailable pinned APE 2.0 evidence bundle")
+        if a.ape2_cli:
+            print(historical_bundle_text(result))
+        else:
+            historical_bundle_gui(result)
+        return
     if any(v is not None for v in bundle) or a.bundle_cli:
         if (not all(bundle) or a.data_dir is not None or a.job_dir is not None or
                 a.question is not None or a.research_summary is not None or a.historical_ledger or
