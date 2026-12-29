@@ -25,12 +25,12 @@ class RunIdentity:
             if not isinstance(t, datetime) or t.utcoffset() != timedelta(0):
                 raise ValueError("run times require explicit UTC")
         if (
-            not self.model or self.availability_kind not in ("OBSERVED", "PROXY")
+            type(self.model) is not str or not self.model.strip() or self.availability_kind not in ("OBSERVED", "PROXY")
             or not self.init <= self.available_at <= self.cutoff
             or type(self.monday) is not date or self.monday.weekday() != 0
             or self.cutoff > datetime.combine(self.monday, datetime.min.time(), ICT)
-            or len(self.coordinate) != 2
-            or not all(math.isfinite(v) for v in self.coordinate)
+            or type(self.coordinate) is not tuple or len(self.coordinate) != 2
+            or not all(type(v) in (int,float) and math.isfinite(v) for v in self.coordinate)
             or not -90 <= self.coordinate[0] <= 90 or not -180 <= self.coordinate[1] <= 180
         ):
             raise ValueError("invalid retrospective run identity")
@@ -51,7 +51,9 @@ def single_run_hourly(raw, run):
     """Decode documented preceding-hour rain, not accumulation since init.
 
     Model ID/availability derive from the pinned request/receipt supplied by
-    caller, not from the provider JSON (which does not echo them).
+    caller, not from the provider JSON (which does not echo them). API
+    hourly endpoints may be interpolated by the provider; this does not
+    authenticate native model cadence or a publication timestamp.
     """
     def unique(pairs):
         out = {}
@@ -62,13 +64,14 @@ def single_run_hourly(raw, run):
         return out
     j = json.loads(raw, parse_float=Decimal, object_pairs_hook=unique)
     if (
-        j["timezone"] != "GMT" or j["utc_offset_seconds"] != 0
+        j["timezone"] != "GMT" or type(j["utc_offset_seconds"]) is not int or j["utc_offset_seconds"] != 0
         or j["hourly_units"] != {"time": "iso8601", "rain": "mm"}
+        or any(type(j[k]) not in (int,float,Decimal) for k in ("latitude","longitude"))
         or (float(j["latitude"]), float(j["longitude"])) != run.coordinate
     ):
         raise ValueError("source identity mismatch")
     ts, vals = j["hourly"]["time"], j["hourly"]["rain"]
-    if not ts or len(ts) != len(vals):
+    if type(ts) is not list or type(vals) is not list or not ts or len(ts) != len(vals):
         raise ValueError("mismatched time/value arrays")
     rows = {}
     for i, (t, v) in enumerate(zip(ts, vals)):
@@ -99,8 +102,12 @@ def ensemble_week_probability(run, members, expected_members):
 
     Input member map values are (RunIdentity, preceding-hour amount map);
     no reconstruction, independent-day multiplication, or dropping bad
-    members. A singleton deterministic forecast is not an ensemble.
+    members. A singleton deterministic forecast is not an ensemble. Caller
+    must independently verify native hourly cadence and actual member IDs;
+    interpolated single-run API endpoints do not establish this evidence.
     """
+    if type(expected_members) not in (list,tuple) or type(members) is not dict:
+        raise ValueError("invalid ensemble roster type")
     ids = tuple(expected_members)
     if (len(ids) < 2 or len(ids) != len(set(ids))
         or not all(isinstance(i, str) and i for i in ids)):

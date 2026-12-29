@@ -44,6 +44,19 @@ class ArchivedRunTest(unittest.TestCase):
             RunIdentity("model",self.run.init,self.run.cutoff+HOUR,"PROXY",
                         self.run.cutoff,self.run.monday,self.run.coordinate)
 
+    def test_typed_run_and_provider_fields(self):
+        from dataclasses import replace
+        for fields in ({"model":True},{"model":" "},{"coordinate":(True,False)},{"coordinate":[10.72,106.77]}):
+            with self.subTest(fields=fields),self.assertRaises(ValueError):
+                replace(self.run,**fields)
+        with self.assertRaises(ValueError):ensemble_week_probability(self.run,{},"ab")
+        raw={"timezone":"GMT","utc_offset_seconds":0,"latitude":10.72,"longitude":106.77,
+             "hourly_units":{"time":"iso8601","rain":"mm"},
+             "hourly":{"time":["2026-09-06T00:00"],"rain":[None]}}
+        for fields in ({"utc_offset_seconds":False},{"latitude":"10.72"},{"longitude":True}):
+            with self.subTest(fields=fields),self.assertRaises(ValueError):
+                single_run_hourly(json.dumps({**raw,**fields}),self.run)
+
     def test_documented_hourly_parser(self):
         raw={"timezone":"GMT","utc_offset_seconds":0,
              "latitude":10.72,"longitude":106.77,
