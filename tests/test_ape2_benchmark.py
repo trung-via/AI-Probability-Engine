@@ -68,6 +68,8 @@ class Benchmark(unittest.TestCase):
             [{"event_id":"bad","y":1,"available_at":"2020-02-01T00:00:00Z","version_sha":"c"*64}],
             [labels[0],labels[0]],
             [{**labels[0],"available_at":"2021-01-02T00:00:00Z"}],
+            [{**labels[0],"available_at":"2021-01-01T07:01:00+07:00"}],
+            [{**labels[0],"available_at":"2020-01-03T00:00:00-00:00"}],
             [{**labels[0],"available_at":"2019-01-01T00:00:00Z"}],
             [{**labels[0],"y":True}],
             [{**labels[0],"y":None}],
@@ -95,6 +97,47 @@ class Benchmark(unittest.TestCase):
             with self.subTest(change=change),self.assertRaises(ValueError):freeze_predictions(t,[change],frozen_at="2021-01-01T00:00:00Z")
         for dup in (r,{**r,"event_id":"different"}):
             with self.assertRaises(ValueError):freeze_predictions(t,[r,dup],frozen_at="2021-01-01T00:00:00Z")
+    def test_strict_feature_cutoff_and_synthetic_known_ahead(self):
+        t,rows,labels,m=fixture()
+        r=rows[0];f=r["features"][0]
+        at=r["cutoff"];earlier="2019-12-31T23:59:59.999999Z";old="2019-12-31T23:59:59.999998Z"
+        public={**t,"scope":"PUBLIC_HISTORICAL"}
+        rp={**r,"source_status":"VERIFIED"}
+        def prepare(task,row,feature):
+            return freeze_predictions(task,[{**row,"features":[feature]}],frozen_at="2021-01-01T00:00:00Z")
+        for task,row in ((t,r),(public,rp)):
+            # Neither event nor publication at the unknown-order cutoff can
+            # enter an ordinary observation, even with equivalent UTC offset.
+            for event,available in ((earlier,at),(earlier,"2020-01-01T07:00:00+07:00"),
+                                    (at,earlier),("2020-01-01T07:00:00+07:00",earlier),
+                                    (earlier,old)):
+                with self.subTest(task=task["scope"],event=event,available=available),self.assertRaises(ValueError):
+                    prepare(task,row,{**f,"name":"ordinary","event_time":event,"available_at":available})
+            # Real observation event/publication equality to each other is
+            # safe only if both precede the cutoff.
+            self.assertEqual(prepare(task,row,{**f,"name":"ordinary","event_time":earlier,"available_at":earlier})["rows"][0]["features"][0]["available_at"],earlier)
+        # PUBLIC known-ahead may refer to future valid time but availability is strict.
+        for at_alt in (at,"2020-01-01T07:00:00+07:00"):
+            with self.assertRaises(ValueError):prepare(public,rp,{**f,"available_at":at_alt})
+        self.assertEqual(prepare(public,rp,{**f,"available_at":earlier})["rows"][0]["features"][0]["event_time"],"2020-01-02T00:00:00.000000Z")
+        # The previously frozen synthetic fixture remains exactly reconstructable.
+        self.assertEqual(freeze_predictions(t,rows,frozen_at=m["frozen_at"]),m)
+        self.assertEqual(prepare(t,r,{**f,"available_at":"2020-01-01T07:00:00+07:00"})["rows"][0]["features"][0]["available_at"],"2020-01-01T00:00:00.000000Z")
+        with self.assertRaises(ValueError):prepare(t,r,{**f,"available_at":r["target_end"]})
+
+    def test_timestamp_parser_and_split_boundary(self):
+        t,rows,labels,m=fixture();r=rows[0];f=r["features"][0]
+        for bad in ("2020-01-01T00:00:00-00:00","2020-01-01T00:00:00+01:60",
+                    "2020-01-01T00:00:00+24:00","2020-01-01T00:00:00+00:00:01",
+                    "2020-01-01T00:00:00","2020-01-01T00:00:00Z+00:00"):
+            with self.subTest(bad=bad),self.assertRaises(ValueError):freeze_predictions(t,[{**r,"features":[{**f,"available_at":bad}]}],frozen_at=m["frozen_at"])
+        # Holdout window includes the origin at start and excludes the end.
+        self.assertEqual(freeze_predictions(t,[r],frozen_at=m["frozen_at"])["rows"][0]["origin"],t["split_start"].replace("Z",".000000Z"))
+        with self.assertRaises(ValueError):freeze_predictions({**t,"split_end":r["origin"],"split_start":"2019-12-30T00:00:00Z"},[r],frozen_at=m["frozen_at"])
+        # Equivalent timezone cutoffs are one instant, not two folds.
+        meta=[{"event_id":"held","source_group":"new-a","origin":r["origin"],"target_end":r["target_end"],"label_available_at":None}]
+        with self.assertRaises(ValueError):rolling_origin_windows(meta,[r["origin"],"2020-01-01T07:00:00+07:00"],heldout_groups=["new-a"],horizon_seconds=86400)
+
     def test_unknown_and_sparse_groups(self):
         t,rows,labels,m=fixture()
         x=evaluate_frozen(m,m["prediction_sha256"],[],released_at="2021-01-02T00:00:00Z")

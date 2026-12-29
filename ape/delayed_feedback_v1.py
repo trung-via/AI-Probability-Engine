@@ -5,8 +5,8 @@ receipt precedes the prediction cutoff. Correction versions are diagnostic only;
 the first-observed learning lane is append-only. No file/network side effects.
 """
 from copy import deepcopy
-from datetime import timezone
-from .core import fingerprint, timestamp, finite_number
+from .core import fingerprint, finite_number
+from .versioned_evidence import utc
 
 _MAX_EVENTS = 10000
 _PRED = {"prediction_id", "cutoff", "target_end", "expert_probabilities",
@@ -15,7 +15,7 @@ _LABEL = {"prediction_id", "label_version", "supersedes", "available_at", "value
 
 
 def _utc(x):
-    return timestamp(x).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return utc(x).isoformat().replace("+00:00", "Z")
 
 
 def _text(x):
@@ -39,7 +39,7 @@ def _pred(body):
         raise ValueError("prediction id")
     p = deepcopy(body)
     p["cutoff"], p["target_end"] = _utc(p["cutoff"]), _utc(p["target_end"])
-    if timestamp(p["cutoff"]) >= timestamp(p["target_end"]):
+    if utc(p["cutoff"]) >= utc(p["target_end"]):
         raise ValueError("target must end strictly after cutoff")
     if not _map(p["expert_probabilities"], nullable=True) or not _map(p["issued_probabilities"]):
         raise ValueError("probability maps")
@@ -92,7 +92,7 @@ class DelayedLabelJournal:
     def _check_clock(self, at):
         if len(self._events) >= _MAX_EVENTS:
             raise ValueError("journal event budget")
-        if self._clock is not None and timestamp(at) < timestamp(self._clock):
+        if self._clock is not None and utc(at) < utc(self._clock):
             raise ValueError("journal receipt time moved backwards")
 
     def _append(self, at, event):
@@ -118,8 +118,8 @@ class DelayedLabelJournal:
         if pid not in self._predictions:
             raise ValueError("unknown offline prediction")
         p = self._predictions[pid]
-        if (timestamp(label["available_at"]) < timestamp(p["target_end"]) or
-                timestamp(receipt) < timestamp(label["available_at"])):
+        if (utc(label["available_at"]) < utc(p["target_end"]) or
+                utc(receipt) < utc(label["available_at"])):
             raise ValueError("immature or not-yet-available label")
         key = (pid, ver)
         if key in self._versions:
@@ -132,7 +132,7 @@ class DelayedLabelJournal:
                 raise ValueError("revision must supersede latest received version")
             if prev is not None:
                 old = self._versions[(pid, prev)]
-                if timestamp(label["available_at"]) <= timestamp(old["available_at"]):
+                if utc(label["available_at"]) <= utc(old["available_at"]):
                     raise ValueError("revision availability must be later")
             disposition = "FIRST_OBSERVED" if prev is None else "REVISION_DIAGNOSTIC_ONLY"
             self._versions[key] = label
@@ -145,12 +145,12 @@ class DelayedLabelJournal:
 
     def matured(self, cutoff):
         """First observed label records received strictly before cutoff."""
-        when = timestamp(cutoff)
+        when = utc(cutoff)
         rows = []
         for event in self._events:
             if event["kind"] != "RECEIVE" or event["disposition"] != "FIRST_OBSERVED":
                 continue
-            if timestamp(event["received_at"]) >= when:
+            if utc(event["received_at"]) >= when:
                 continue
             label = event["label"]
             p = self._predictions[label["prediction_id"]]
@@ -160,20 +160,20 @@ class DelayedLabelJournal:
 
     def latest_revisions(self, cutoff):
         """As-received sensitivity only; never feeds mature first-label rows."""
-        when = timestamp(cutoff)
+        when = utc(cutoff)
         latest = {}
         for event in self._events:
             if event["kind"] != "RECEIVE" or event["disposition"] == "DUPLICATE_NO_UPDATE":
                 continue
-            if timestamp(event["received_at"]) < when:
+            if utc(event["received_at"]) < when:
                 latest[event["label"]["prediction_id"]] = deepcopy(event)
         return latest
 
     def pending(self, cutoff):
-        when = timestamp(cutoff)
+        when = utc(cutoff)
         done = {r["prediction"]["prediction_id"] for r in self.matured(cutoff)}
         return sorted(pid for pid, pred in self._predictions.items()
-                      if timestamp(pred["cutoff"]) <= when and pid not in done)
+                      if utc(pred["cutoff"]) <= when and pid not in done)
 
     def checkpoint(self):
         body = {"schema": "APE.DelayedLabelJournal.v1", "events": deepcopy(self._events)}

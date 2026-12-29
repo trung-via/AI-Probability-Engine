@@ -78,6 +78,42 @@ class DelayedTests(unittest.TestCase):
             if edit!="hash":tam["sha256"]=fingerprint({k:v for k,v in tam.items() if k!="sha256"})
             with self.assertRaises(ValueError):DelayedLabelJournal.restore(tam)
 
+    def test_unknown_offset_rejected_across_journal_boundaries(self):
+        j=DelayedLabelJournal()
+        unknown="2020-01-01T00:00:00-00:00"
+        initial=j.checkpoint()
+        for field in ("cutoff","target_end"):
+            p=pred("a");p[field]=unknown
+            with self.assertRaises(ValueError):j.predict(p)
+            self.assertEqual(j.checkpoint(),initial)
+        for method in (j.matured,j.pending,j.latest_revisions):
+            with self.assertRaises(ValueError):method(unknown)
+        j.predict(pred("a"))
+        known=j.checkpoint()
+        bad=label("a");bad["available_at"]="2020-01-03T00:00:00-00:00"
+        with self.assertRaises(ValueError):j.receive(bad,t(4))
+        with self.assertRaises(ValueError):j.receive(label("a"),"2020-01-04T00:00:00-00:00")
+        self.assertEqual(j.checkpoint(),known)
+        j.receive(label("a"),"2020-01-04T07:00:00+07:00")
+        self.assertEqual(j.matured("2020-01-04T00:00:00+00:00"),[])
+        self.assertEqual(j.matured("2020-01-04T19:00:00-05:00")[0]["received_at"],t(4))
+        for method in (j.matured,j.pending,j.latest_revisions):
+            with self.assertRaises(ValueError):method(unknown)
+        # A recomputed outer and inner digest cannot launder an unknown offset.
+        cp=j.checkpoint()
+        for event_key,stamp_key in (("prediction","cutoff"),("prediction","target_end"),
+                                     ("label","available_at"),("receipt","received_at")):
+            tam=deepcopy(cp)
+            if event_key=="prediction":
+                body=tam["events"][0]["prediction"];body[stamp_key]=body[stamp_key].replace("Z","-00:00")
+                body["prediction_sha256"]=fingerprint({k:v for k,v in body.items() if k!="prediction_sha256"})
+            elif event_key=="label":
+                body=tam["events"][1]["label"];body[stamp_key]=body[stamp_key].replace("Z","-00:00")
+            else:
+                body=tam["events"][1];body[stamp_key]=body[stamp_key].replace("Z","-00:00")
+            tam["sha256"]=fingerprint({k:v for k,v in tam.items() if k!="sha256"})
+            with self.assertRaises(ValueError):DelayedLabelJournal.restore(tam)
+
     def test_timezone_and_exact_equality(self):
         j=DelayedLabelJournal();p=pred("a");p["cutoff"]="2020-01-01T07:00:00+07:00"
         self.assertEqual(j.predict(p)["cutoff"],t(1))

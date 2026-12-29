@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta
 import re
 
 from .core import canonical_json, fingerprint, parse_json
-from .validation import _utc
+from .versioned_evidence import canonical_time as _utc
 from .mathematics import binary_brier, binary_log_loss, paired_block_bootstrap
 
 
@@ -146,9 +146,20 @@ def _row(raw, t):
         for k in ("event_time", "available_at"):
             x[k] = _utc(x[k])
         _digest(x["source_sha"])
-        _require(x["available_at"] <= r["cutoff"], "future feature availability")
-        _require(x["event_time"] <= r["cutoff"] or name in t["known_ahead_features"],
-                 "undeclared future feature")
+        known_ahead = name in t["known_ahead_features"]
+        # Match the version store's conservative as-of boundary. Equal-time
+        # observations or publications cannot establish ordering at cutoff.
+        # Only declared synthetic known-ahead fixtures can assert their
+        # simulated calendar availability at the same instant. Their old
+        # immutable manifests remain readable; this is not PIT evidence.
+        synthetic_equal = t["scope"] == "SYNTHETIC_FIXTURE" and known_ahead
+        _require(x["available_at"] < r["cutoff"] or
+                 (synthetic_equal and x["available_at"] == r["cutoff"]),
+                 "feature availability must precede cutoff")
+        _require(known_ahead or x["event_time"] < r["cutoff"],
+                 "ordinary feature event must precede cutoff")
+        _require(known_ahead or x["event_time"] <= x["available_at"],
+                 "ordinary feature available before event")
         features.append(x)
     r["features"] = sorted(features, key=lambda f: f["name"])
     _keys(r["p"], set(t["arms"]))
@@ -241,7 +252,7 @@ def evaluate_frozen(manifest, expected_prediction_sha256, labels, *, released_at
         else:
             av = _utc(raw["available_at"])
             _digest(raw["version_sha"])
-            _require(by_id[eid]["target_end"] <= av <= released_at, "label unavailable at release")
+            _require(by_id[eid]["target_end"] <= av < released_at, "label unavailable before release")
         seen[eid] = y
     known = [{**r, "y": seen[r["event_id"]]} for r in m["rows"] if seen.get(r["event_id"]) is not None]
     paired = [r for r in known if all(r["p"][a] is not None for a in t["arms"])]
