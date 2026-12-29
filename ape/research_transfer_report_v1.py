@@ -4,7 +4,7 @@ This consumer neither fits nor issues probabilities. Caller verifies source cust
 preregistration and freeze timing; hashes here bind bytes/values, not authenticity.
 """
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import math
 import re
 from statistics import mean
@@ -18,9 +18,18 @@ ARMS = ("S0", "S1", "S2", "S3", "M0", "M1", "M2", "M3")
 PROVENANCE = ("task_id", "domain", "site", "source_family", "source_version",
               "source_sha256", "snapshot_sha256", "dependency_group",
               "target_definition", "horizon_value", "horizon_unit", "issue_at",
-              "label_mature_at")
+              "label_mature_at", "time_zone", "catalog_support")
 STATES = ("ELIGIBLE", "ABSTAIN", "UNSUPPORTED", "NO_OP_UNSUPPORTED")
 EPSILON = 1e-6
+# Caller-provenanced UTC or conservative UTC-calendar proxy, not authenticated PIT.
+# A proxy date must still be represented as UTC midnight, never a local timestamp
+# silently recast as one-day UTC.
+SUPPORTED_CATALOGS = ("ELIGIBLE", "ELIGIBLE_DATE_LEVEL_PROXY",
+                      "ELIGIBLE_FIXED_PREHELD_DATE_PROXY")
+TARGET_SCOPE = ("domain", "site", "source_family", "target_definition",
+                "horizon_value", "horizon_unit")
+CI_SCOPE = TARGET_SCOPE + ("source_version", "source_sha256", "dependency_group",
+                           "time_zone", "catalog_support")
 
 
 def _need(ok, reason):
@@ -59,14 +68,34 @@ def _valid_p(p):
     return type(p) in (float, int) and 0 <= p <= 1 and math.isfinite(p)
 
 
+def _physical_key(row):
+    # A revision, another caller ID or another spelling of the same instant
+    # does not create a new physical task. Source/site/target remain distinct.
+    return tuple(row[k] for k in TARGET_SCOPE) + (
+        _time(row["issue_at"]).astimezone(timezone.utc),)
+
+
+def _native_scope(row):
+    i, m = _time(row["issue_at"]), _time(row["label_mature_at"])
+    return (row["time_zone"] in ("UTC", "UTC_DATE_PROXY")
+            and row["catalog_support"] in SUPPORTED_CATALOGS
+            and i.utcoffset() == m.utcoffset() == timedelta(0)
+            and i.hour == i.minute == i.second == 0
+            and m.hour == m.minute == m.second == 0)
+
+
 def _predictions(rows):
     _need(type(rows) in (list, tuple) and bool(rows), "INVALID_ROSTER")
     out = {}
+    physical = set()
     for row in rows:
         _need(type(row) is dict and set(row) == set(PROVENANCE) | {"arms"}, "INVALID_ROW")
         _provenance(row)
         key = row["task_id"]
         _need(key not in out, "DUPLICATE_PREDICTION")
+        scope = _physical_key(row)
+        _need(scope not in physical, "DUPLICATE_PHYSICAL_TASK")
+        physical.add(scope)
         arms = row["arms"]
         _need(type(arms) is dict and set(arms) == set(ARMS), "INVALID_ARMS")
         for name, a in arms.items():
@@ -91,9 +120,10 @@ def _predictions(rows):
             if arms[name]["state"] == "ELIGIBLE":
                 _need(arms["M0"]["state"] == "ELIGIBLE", "MISSING_M0")
         # No native daily catalog efficacy for external weekly/hourly/minute tasks.
-        if (row["horizon_unit"], row["horizon_value"]) != ("day", 1):
-            _need(all(a["state"] != "ELIGIBLE" for a in arms.values()),
+        if any(a["state"] == "ELIGIBLE" for a in arms.values()):
+            _need((row["horizon_unit"], row["horizon_value"]) == ("day", 1),
                   "UNSUPPORTED_NATIVE_HORIZON")
+            _need(_native_scope(row), "UNSUPPORTED_NATIVE_SCOPE")
         out[key] = row
     return out
 
@@ -134,6 +164,10 @@ def _paired(rows, labels, arm, reference, *, ci=False):
               "reference": reference, "candidate": arm, "brier_reference": None,
               "brier_candidate": None, "nll_reference": None, "nll_candidate": None,
               "bss": None, "changed": 0, "benefit": 0, "adverse": 0, "ties": 0,
+              "positive_count": 0, "negative_count": 0, "observed_event_rate": None,
+              "mean_p_reference": None, "mean_p_candidate": None,
+              "positive_brier_reference": None, "positive_brier_candidate": None,
+              "negative_brier_reference": None, "negative_brier_candidate": None,
               "brier_diff_ci95": None, "ci_reason": "EMPTY"}
     if not rows:
         return result
@@ -149,11 +183,21 @@ def _paired(rows, labels, arm, reference, *, ci=False):
                   changed=sum(a!=b for a,b in zip(p,q)),
                   benefit=sum(x<0 for x in diffs), adverse=sum(x>0 for x in diffs),
                   ties=sum(x==0 for x in diffs), ci_reason="NOT_REQUESTED")
+    result.update(positive_count=sum(y), negative_count=len(y)-sum(y),
+                  observed_event_rate=mean(y), mean_p_reference=mean(q),
+                  mean_p_candidate=mean(p))
+    for label, name in ((1,"positive"), (0,"negative")):
+        positions = [i for i,z in enumerate(y) if z==label]
+        if positions:
+            result[name+"_brier_reference"] = binary_brier([q[i] for i in positions],
+                                                            [label]*len(positions))
+            result[name+"_brier_candidate"] = binary_brier([p[i] for i in positions],
+                                                            [label]*len(positions))
     if ci:
         # Existing circular block4 study assumes one consecutive daily sequence:
         # do not concatenate sites, dependency groups, or calendar gaps.
         times = [_time(r["issue_at"]) for r in rows]
-        groups = {(r["source_family"],r["site"],r["dependency_group"]) for r in rows}
+        groups = {tuple(r[k] for k in CI_SCOPE) for r in rows}
         if len(rows) >= 2*BLOCK and len(groups)==1 and all(
                 b-a==timedelta(days=1) for a,b in zip(times,times[1:])):
             result["brier_diff_ci95"] = _bootstrap_loss([
@@ -179,7 +223,9 @@ COMPARISONS = {
 
 def _domain(rows, labels):
     rows = sorted(rows,key=lambda r:(_time(r["issue_at"]),r["task_id"]))
-    return {"requested":len(rows), "known":sum(labels[r["task_id"]]["label_state"]=="KNOWN" for r in rows),
+    known=[labels[r["task_id"]]["y"] for r in rows if labels[r["task_id"]]["label_state"]=="KNOWN"]
+    return {"requested":len(rows), "known":len(known), "positive_count":sum(known),
+            "negative_count":len(known)-sum(known),
             "source_families":sorted({r["source_family"] for r in rows}),
             "dependency_groups":sorted({r["dependency_group"] for r in rows}),
             "coverage":{a:{s:sum(r["arms"][a]["state"]==s for r in rows) for s in STATES} for a in ARMS},
@@ -196,11 +242,17 @@ def _macro(domains):
               "cohorts":{d:v["cohort_sha256"] for d,v in matched.items()},
               "brier_reference":None,"brier_candidate":None,"nll_reference":None,
               "nll_candidate":None,"bss":None}
-        for k in ("brier_reference","brier_candidate","nll_reference","nll_candidate"):
-            if matched:item[k]=mean(v[k] for v in matched.values())
+        # Equal-domain diagnostics use exactly the same common domain roster;
+        # if a stratum is absent in any included domain, no stratum macro is issued.
+        for k in ("brier_reference","brier_candidate","nll_reference","nll_candidate",
+                  "observed_event_rate","mean_p_reference","mean_p_candidate",
+                  "positive_brier_reference","positive_brier_candidate",
+                  "negative_brier_reference","negative_brier_candidate"):
+            item[k]=mean(v[k] for v in matched.values()) if matched and all(
+                v[k] is not None for v in matched.values()) else None
         if item["brier_reference"] is not None and item["brier_reference"]>0:
             item["bss"]=brier_skill(item["brier_candidate"],item["brier_reference"])
-        for k in ("changed","benefit","adverse","ties"):
+        for k in ("changed","benefit","adverse","ties","positive_count","negative_count"):
             item[k]=sum(v[k] for v in matched.values())
         out[arm]=item
     return out
@@ -219,5 +271,7 @@ def compare_frozen(predictions, labels, *, expected_freeze_sha256):
             "warning":"Exact task IDs/provenance bind records, not source authenticity or independent science.",
             "freeze_sha256":digest,"labels_sha256":fingerprint([ys[k] for k in sorted(ys)]),
             "requested":len(pred),"known":sum(r["label_state"]=="KNOWN" for r in ys.values()),
+            "positive_count":sum(r["y"]==1 for r in ys.values()),
+            "negative_count":sum(r["y"]==0 for r in ys.values()),
             "epsilon":EPSILON,"domains":domains,"equal_domain_macro":_macro(domains)}
     return {**result,"report_sha256":fingerprint(result)}
