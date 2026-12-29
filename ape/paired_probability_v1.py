@@ -127,38 +127,71 @@ def _season_day(value):
     d=_time(value).date()
     return (date(2000,d.month,d.day)-date(2000,1,1)).days
 
-def _research_probs(issuance):
+CATALOG_VERSION="APE.SampledDailyModelCatalog.v1"
+
+CATALOG_COST="deterministic CPU; no network or new quota"
+CATALOG_PROVENANCE="caller verified mature historical archive, not authenticated PIT"
+
+def catalog_definitions(history_n,season_n):
+    if type(history_n) is not int or history_n<1 or type(season_n) is not int or not 0<=season_n<=history_n:
+        raise ValueError("invalid common catalog sample counts")
+    return [
+      {"id":"empirical","version":"1","fit":"Beta(1,1) all mature labels","sample_min":1,"fit_n":history_n,"reason":"DIRECT"},
+      {"id":"recent8_raw","version":"1","fit":"Beta(1,1) last <=8 mature labels","sample_min":1,"fit_n":min(8,history_n),"reason":"DIRECT"},
+      {"id":"shrink_recent8","version":"1","fit":"0.25 recent + 0.75 empirical","sample_min":1,"fit_n":history_n,"reason":"DIRECT"},
+      {"id":"seasonal_doy_45","version":"1","fit":"circular leap-calendar ±45 days, four empirical pseudo-observations","sample_min":6,"fit_n":season_n,"reason":"EMPIRICAL_FALLBACK" if season_n<6 else "DIRECT"}]
+
+def model_catalog(history,origin):
+    """Shared opt-in daily horizon-1 UTC model inventory; no query label.
+
+    The day-level archive is latest-vintage with caller-provenanced availability.
+    Seasonal window uses the target day (origin+1), not the sampled origin.
+    """
+    from .probability_candidate_v1 import validate_history
+    rows,t=validate_history(history,origin)
+    if not rows:raise ValueError("history unavailable")
+    labels=[y for _,_,y in rows]
+    base=(sum(labels)+1)/(len(labels)+2)
+    recent=(sum(labels[-8:])+1)/(len(labels[-8:])+2)
+    def doy(d):return (date(2000,d.month,d.day)-date(2000,1,1)).days
+    day=doy(t+timedelta(days=1))
+    sy=[y for o,_,y in rows if min(abs(doy(o+timedelta(days=1))-day),366-abs(doy(o+timedelta(days=1))-day))<=45]
+    n=len(sy)
+    season=(sum(sy)+4*base)/(n+4) if n>=6 else base
+    ps=dict(zip(RESEARCH_MODELS,(base,recent,.25*recent+.75*base,season)))
+    definitions=catalog_definitions(len(rows),n)
+    body={"version":CATALOG_VERSION,"frequency":"SAMPLED_DAILY_EVENT","timezone":"UTC","horizon":1,
+          "origin":origin,"history_sha256":fingerprint(history),"cost":CATALOG_COST,
+          "provenance":CATALOG_PROVENANCE, "models":definitions,"model_probabilities":ps}
+    return {**body,"catalog_sha256":fingerprint(body)}
+
+def _research_catalog(issuance):
     source=issuance["source"]
     train=source["train"]
-    if not train:
-        _fail("PAIR_QUERY_TRAIN_MISSING")
+    if not train:_fail("PAIR_QUERY_TRAIN_MISSING")
+    def day(value):
+        t=_time(value)
+        if (t.hour,t.minute,t.second,t.microsecond)!=(0,0,0,0):_fail("PAIR_RESEARCH_DAY_BOUNDARY")
+        return t.date().isoformat()
     origin=_time(source["target"]["origin"])
-    ids=set()
-    prior=None
+    ids=set();history=[]
     for row in train:
-        t=row["target"]
-        key=t["target_id"]
-        t0=_time(t["origin"])
-        if (key in ids or (prior is not None and t0<=prior)
-                or _time(row["available_at"])<_time(t["target_end"])
-                or _time(row["available_at"])>origin):
+        t=row["target"];key=t["target_id"]
+        if key in ids or _time(row["available_at"])<_time(t["target_end"]) or _time(row["available_at"])>origin:
             _fail("PAIR_RESEARCH_TRAIN_INVALID")
         ids.add(key)
-        prior=t0
-    y=[r["label"] for r in train]
-    base=_distribution(issuance["forecasts"][0],"empirical")
-    recent=_distribution(issuance["forecasts"][1],"recent")
-    if (not math.isclose(base,(sum(y)+1)/(len(y)+2),abs_tol=1e-12)
-            or not math.isclose(recent,(sum(y[-8:])+1)/(len(y[-8:])+2),abs_tol=1e-12)):
+        history.append({"origin":day(t["origin"]),"available_at":day(row["available_at"]),"label":row["label"]})
+    try:catalog=model_catalog(history,day(source["target"]["origin"]))
+    except ValueError:_fail("PAIR_RESEARCH_TRAIN_INVALID")
+    ps=catalog["model_probabilities"]
+    if (not math.isclose(_distribution(issuance["forecasts"][0],"empirical"),ps["empirical"],abs_tol=1e-12)
+            or not math.isclose(_distribution(issuance["forecasts"][1],"recent"),ps["recent8_raw"],abs_tol=1e-12)):
         _fail("PAIR_RESEARCH_NATIVE_MODEL_MISMATCH")
-    day=_season_day(source["target"]["target_start"])
-    def near(r):
-        diff=abs(_season_day(r["target"]["target_start"])-day)
-        return min(diff,366-diff)<=45
-    sy=[r["label"] for r in train if near(r)]
-    season=(sum(sy)+4*base)/(len(sy)+4) if len(sy)>=6 else base
-    return {"empirical":base,"recent8_raw":recent,
-            "shrink_recent8":.25*recent+.75*base,"seasonal_doy_45":season},len(sy)
+    return catalog
+
+def _research_probs(issuance):
+    catalog=_research_catalog(issuance)
+    return dict(catalog["model_probabilities"]),catalog["models"][-1]["fit_n"]
 
 def _research_selection(event,latest,by_id,calibration,hold,offset,binding,calibrated):
     # The first chronological mature block is the sole selection source.
@@ -200,7 +233,7 @@ def _research_selection(event,latest,by_id,calibration,hold,offset,binding,calib
           "as_of":binding["cutoff"],"available_at":max(r["available_at"] for r in latest["source"]["train"]),
           "availability_proxy_days":binding["data_availability_proxy_days"],"horizon":event["horizon"],
           "receipt_id":binding["receipt_id"],"checkpoint_sha256":binding["checkpoint_sha256"],
-          "model_probabilities":pp,"selected_model_id":selected,"selected_p":pp[selected],
+          "model_probabilities":pp,"model_catalog":_research_catalog(latest),"selected_model_id":selected,"selected_p":pp[selected],
           "reason":reason,"selection_n":len(choose),"selection_slice_sha256":fingerprint(choose),
           "selection_brier":scores,"minimum_development_gain":RESEARCH_MDE,"query_season_n":n,
           "query_season_fallback":n<6,"validation":valid,
@@ -333,4 +366,6 @@ def derive(event,baseline,report,receipt_id,*,research_selection=False):
              "decision_changed":None,"p_before":None,"p_after":None},**binding}
     if research_selection:
         body["research_selection"]=_research_selection(event,latest,by_id,calibration,hold,b,binding,calibrated)
+        # Verified native TRAIN projection anchor; not independent authenticity of a supplied bundle.
+        body["query_history_sha256"]=body["research_selection"]["model_catalog"]["history_sha256"]
     return {**body,"pair_sha256":fingerprint(body)}

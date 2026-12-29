@@ -249,7 +249,8 @@ def _attach_memory_route(pair,out,report):
         history.append({"origin":day(row["target"]["origin"]),"available_at":day(row["available_at"]),"label":row["label"]})
     history.sort(key=lambda r:r["origin"])
     args=dict(event_id=fingerprint(e),family=fingerprint({k:v for k,v in e.items() if k!="origin"}),
-              source_sha256=pair["source_sha256"],snapshot_sha256=pair["source_snapshot_sha256"],frequency="SAMPLED_DAILY_EVENT")
+              source_sha256=pair["source_sha256"],snapshot_sha256=pair["source_snapshot_sha256"],frequency="SAMPLED_DAILY_EVENT",
+              catalog="COMMON", selection_brier=pair["research_selection"]["selection_brier"])
     try:
         off=route(history,e["origin"],mode="NONE",**args)
         on=route(history,e["origin"],mode="SELECTIVE",**args)

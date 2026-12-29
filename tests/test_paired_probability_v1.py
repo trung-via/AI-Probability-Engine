@@ -151,8 +151,14 @@ class ResearchSelectionTests(unittest.TestCase):
     def test_additive_and_baseline_fallback(self):
         x=self.fixture()
         prior=self.derive(x,False);new=self.derive(x,True)
-        self.assertEqual({k:v for k,v in prior.items() if k!="pair_sha256"},{k:v for k,v in new.items() if k not in ("pair_sha256","research_selection")})
+        # Only the opt-in selection and its verified native TRAIN history anchor are added.
+        self.assertNotIn("query_history_sha256",prior)
+        self.assertEqual({k:v for k,v in prior.items() if k!="pair_sha256"},{k:v for k,v in new.items() if k not in ("pair_sha256","research_selection","query_history_sha256")})
         z=new["research_selection"]
+        train=x[2]["issuances"][-1]["source"]["train"]
+        history=[{"origin":r["target"]["origin"][:10],"available_at":r["available_at"][:10],"label":r["label"]} for r in train]
+        self.assertEqual(new["query_history_sha256"],fingerprint(history))
+        self.assertEqual(z["model_catalog"]["history_sha256"],new["query_history_sha256"])
         self.assertEqual(z["selected_model_id"],"empirical");self.assertEqual(z["selected_p"],.5)
         self.assertEqual(z["reason"],"DEV_BASELINE_RETAINED")
         self.assertEqual(z["selection_sha256"],fingerprint({k:v for k,v in z.items() if k!="selection_sha256"}))
