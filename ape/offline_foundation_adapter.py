@@ -15,17 +15,24 @@ from .archived_rain_run import ICT, UTC, RunIdentity
 def _number(x, *, nonnegative=False):
     if type(x) not in (int, float, Decimal):
         raise ValueError("number required")
+    # Decimal spelling preserves the existing float input convention; convert
+    # to exact rationals before any arithmetic, independent of ambient context.
     x = Decimal(str(x))
     if not x.is_finite() or (nonnegative and x < 0):
         raise ValueError("invalid number")
-    return x
+    parts = x.as_tuple()
+    # Bound representation size, not rainfall or quantile values. Otherwise a
+    # malicious exponent could allocate an enormous integer on conversion.
+    if len(parts.digits) > 1024 or abs(parts.exponent) > 1024:
+        raise ValueError("unsupported numeric representation size")
+    return Fraction(x)
 
 
 @dataclass(frozen=True)
 class QuantileExceedance:
-    lower: Decimal
-    upper: Decimal
-    exact: Decimal | None
+    lower: Fraction
+    upper: Fraction
+    exact: Fraction | None
     basis: str
 
 
@@ -38,6 +45,7 @@ def quantile_exceedance_bounds(quantiles, threshold, *, nonnegative=False, zero_
     q(a)>t implies F(t)<a. We return *closed* conservative bounds, not
     assume continuity, linearity or bounded support. Exact zero mass is an
     optional independently provided probability for nonnegative outcomes.
+    Outputs are exact Fractions, independent of the Decimal context.
     Quantile-only input cannot establish calibration or a joint distribution.
     """
     if type(nonnegative) is not bool:
@@ -46,7 +54,7 @@ def quantile_exceedance_bounds(quantiles, threshold, *, nonnegative=False, zero_
     if not isinstance(quantiles, (tuple, list)) or not quantiles:
         raise ValueError("nonempty quantile sequence required")
     pairs = []
-    previous_level = Decimal(0)
+    previous_level = Fraction(0)
     for pair in quantiles:
         if not isinstance(pair, (tuple, list)) or len(pair) != 2:
             raise ValueError("invalid quantile pair")
@@ -62,13 +70,13 @@ def quantile_exceedance_bounds(quantiles, threshold, *, nonnegative=False, zero_
         # q(a)=0 requires F(0)>=a; q(a)>0 requires F(0)<a.
         if any((q == 0 and a > z) or (q > 0 and a <= z) for a, q in pairs):
             raise ValueError("zero mass inconsistent with quantiles")
-    one = Decimal(1)
+    one = Fraction(1)
     if nonnegative and t < 0:
         return QuantileExceedance(one, one, one, "DECLARED_NONNEGATIVE_SUPPORT")
     if nonnegative and t == 0 and z is not None:
         p = one - z
         return QuantileExceedance(p, p, p, "DECLARED_ZERO_MASS")
-    cdf_lo = max([Decimal(0)] + [a for a, q in pairs if q <= t])
+    cdf_lo = max([Fraction(0)] + [a for a, q in pairs if q <= t])
     cdf_hi = min([one] + [a for a, q in pairs if q > t])
     if z is not None and t >= 0:
         cdf_lo = max(cdf_lo, z)
@@ -134,6 +142,16 @@ def _increments(run, records):
         old = row.start, row.end, value
 
 
+def _strict_run(run):
+    if not isinstance(run, RunIdentity):
+        raise ValueError("run identity required")
+    # Keep the legacy RunIdentity contract unchanged. Only this new lane
+    # rejects equality because contemporaneous ordering is not established.
+    RunIdentity.__post_init__(run)
+    if not run.available_at < run.cutoff:
+        raise ValueError("run availability must precede cutoff strictly")
+
+
 def ict_daily_native_accumulation(run, records):
     """Seven local ICT calendar days from complete native intervals or None.
 
@@ -141,14 +159,14 @@ def ict_daily_native_accumulation(run, records):
     local midnight cannot be allocated to either day. Gaps and missing
     amounts never silently become zero. A day may use hourly, 3-hourly,
     or other native accumulation provided exact boundary coverage exists.
+    Daily amounts are exact Fractions; no Decimal context rounding.
     """
-    if not isinstance(run, RunIdentity):
-        raise ValueError("run identity required")
+    _strict_run(run)
     start = datetime.combine(run.monday, datetime.min.time(), ICT).astimezone(UTC)
     if start < run.init:
         raise ValueError("window predates initialization")
     days = [start + timedelta(days=i) for i in range(8)]
-    result = [Decimal(0)] * 7
+    result = [Fraction(0)] * 7
     prev = start
     incomplete = False
     for a, b, x in _increments(run, records):
@@ -170,7 +188,7 @@ def ict_daily_native_accumulation(run, records):
 @dataclass(frozen=True)
 class EnsembleRainResult:
     member_ids: tuple[str, ...]
-    daily_mm: tuple[tuple[Decimal, ...], ...]
+    daily_mm: tuple[tuple[Fraction, ...], ...]
     event_count: int
     probability_fraction: Fraction
     availability_kind: str
@@ -185,6 +203,7 @@ def native_rain_week_event(run, members, expected_members):
     """
     if not isinstance(run, RunIdentity) or not isinstance(expected_members, (tuple, list)) or not isinstance(members, (tuple, list)):
         raise ValueError("invalid run or roster")
+    _strict_run(run)
     roster = tuple(expected_members)
     if len(roster) < 2 or not all(type(i) is str and i.strip() for i in roster) or len(set(roster)) != len(roster):
         raise ValueError("invalid expected member roster")
@@ -200,5 +219,5 @@ def native_rain_week_event(run, members, expected_members):
     daily = tuple(ict_daily_native_accumulation(run, observed[i].records) for i in roster)
     if any(x is None for x in daily):
         return None
-    n = sum(sum(x > Decimal(10) for x in row) >= 3 for row in daily)
+    n = sum(sum(x > 10 for x in row) >= 3 for row in daily)
     return EnsembleRainResult(roster, daily, n, Fraction(n, len(roster)), run.availability_kind)

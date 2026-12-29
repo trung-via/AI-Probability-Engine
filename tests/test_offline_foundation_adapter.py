@@ -1,5 +1,6 @@
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
+from dataclasses import replace
+from decimal import Decimal, Inexact, Rounded, localcontext
 from fractions import Fraction
 import unittest
 
@@ -41,6 +42,27 @@ class QuantileBoundsTests(unittest.TestCase):
             quantile_exceedance_bounds([(0.5, -1)], 0, nonnegative=True)
         with self.assertRaises(ValueError):
             quantile_exceedance_bounds([(0.5, 0)], 0, zero_mass=0.5)
+
+    def test_high_precision_quantile_bounds_do_not_round_inward(self):
+        a = Decimal("0.10000000000000000000000000001")
+        z = Decimal("0.60000000000000000000000000001")
+        with localcontext() as ctx:
+            ctx.prec = 2
+            ctx.traps[Inexact] = True
+            ctx.traps[Rounded] = True
+            b = quantile_exceedance_bounds([(a, 1), (Decimal("0.9"), 2)], 0)
+            self.assertEqual(b.lower, 1-Fraction(a))
+            self.assertEqual(b.upper, 1)
+            b = quantile_exceedance_bounds([(a, 0), (Decimal("0.9"), 2)], 0)
+            self.assertEqual(b.upper, 1-Fraction(a))
+            b = quantile_exceedance_bounds([(a, 0), (Decimal("0.9"), 2)], 0,
+                                           nonnegative=True, zero_mass=z)
+            self.assertEqual(b.exact, 1-Fraction(z))
+
+    def test_oversized_numeric_exponents_refused_without_conversion(self):
+        for x in (Decimal("1e100000000"), Decimal("1e-100000000"), Decimal("sNaN")):
+            with self.assertRaises(ValueError):
+                quantile_exceedance_bounds([(0.5, x)], 0)
 
     def test_known_discrete_distribution_is_inside_all_bounds(self):
         values = [Decimal(0), Decimal(3), Decimal(10), Decimal(20)]
@@ -147,6 +169,40 @@ class NativeRainTests(unittest.TestCase):
                             self.run.cutoff, self.run.monday, self.run.coordinate)
         with self.assertRaises(ValueError):
             native_rain_week_event(self.run, [members[0], MemberRain("b",wrong,members[1].records)], ("a","b"))
+
+    def test_strict_cutoff_equality_rejected_only_for_new_lane(self):
+        equal = replace(self.run, available_at=self.run.cutoff)
+        self.assertEqual(equal.available_at, equal.cutoff)  # legacy identity still valid
+        with self.assertRaises(ValueError):
+            ict_daily_native_accumulation(equal, self.path([1]*7))
+        with self.assertRaises(ValueError):
+            native_rain_week_event(equal, [], ("a","b"))
+        with self.assertRaises(ValueError):
+            replace(self.run, available_at=self.run.cutoff+timedelta(microseconds=1))
+        pre = replace(self.run, available_at=self.run.cutoff-timedelta(microseconds=1))
+        self.assertEqual(ict_daily_native_accumulation(pre, self.path([1]*7)), (Fraction(1),)*7)
+
+    def test_sub_decimal_context_rain_increment_remains_strictly_wet(self):
+        tiny=Decimal("1e-28")
+        rows=[]
+        for i in range(7):
+            a=self.start+timedelta(days=i)
+            rows += [AccumulatedRain(a,a+timedelta(hours=1),10 if i<3 else 0),
+                     AccumulatedRain(a+timedelta(hours=1),a+timedelta(days=1),tiny if i<3 else 0)]
+        with localcontext() as ctx:
+            ctx.prec=2
+            ctx.traps[Inexact]=True
+            ctx.traps[Rounded]=True
+            a=ict_daily_native_accumulation(self.run,tuple(rows))
+            self.assertEqual(a[:3],(Fraction(10)+Fraction(tiny),)*3)
+            self.assertTrue(all(x>10 for x in a[:3]))
+            m=[MemberRain("a",self.run,tuple(rows)),MemberRain("b",self.run,self.path([10]*7))]
+            self.assertEqual(native_rain_week_event(self.run,m,("a","b")).probability_fraction,Fraction(1,2))
+            # Native same-epoch subtraction must also preserve a tiny nonzero increment.
+            old=AccumulatedRain(self.start,self.start+timedelta(hours=1),10)
+            end=AccumulatedRain(self.start,self.start+timedelta(days=1),Decimal("10.0000000000000000000000000001"))
+            daily=ict_daily_native_accumulation(self.run,(old,end)+self.path([0]*7)[1:])
+            self.assertEqual(daily[0],Fraction(10)+Fraction(tiny))
 
     def test_utc_and_bad_amounts(self):
         for a in (float("nan"), -1, True, float("inf")):

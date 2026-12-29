@@ -61,3 +61,11 @@ class BoundedResearchTest(unittest.TestCase):
         group=arms["adaptive"]["chosen_hypothesis"]
         self.assertEqual([x["expression"] for x in arms["adaptive"]["trials"]],lab.hypotheses()[group])
         self.assertEqual(sum(x["status"] in ("DUPLICATE","REJECTED","VALID") for x in arms["random"]["trials"]),24)
+
+    def test_fixed_protocol_mismatch_has_no_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d=Path(tmp); protocol=d/"protocol.json"; protocol.write_text("{}",encoding="utf8")
+            destination=d/"result"
+            with self.assertRaisesRegex(ValueError,"protocol digest mismatch"):
+                lab.run(destination,protocol)
+            self.assertFalse(destination.exists())

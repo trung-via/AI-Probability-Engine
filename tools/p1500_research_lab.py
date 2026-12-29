@@ -28,6 +28,8 @@ FEATURES = frozenset(f"x{i}" for i in range(4))
 OP = ("add", "sub", "mul")
 BASE_SEED = 9101500
 ARMS = ("fixed", "adaptive", "random", "evolution")
+# Fixed P1500 protocol, not an arbitrary configurable trial runner.
+PROTOCOL_SHA256 = "1345f3bdac850902b144756d834df5fbb84f4d88378a50163ad03056331af7e4"
 
 def clip(p):
     return min(.995, max(.005, p))
@@ -270,10 +272,12 @@ def summarize(rows, freezes, protocol_sha, source_sha):
 
 def run(output,protocol):
     if output.exists(): raise ValueError("nonempty/existing destination refused")
-    output.mkdir()
     protocol_bytes=protocol.read_bytes()
     protocol_sha=sha256(protocol_bytes).hexdigest()
-    # Protocol bytes hashed and copied, not rewritten.
+    if protocol_sha != PROTOCOL_SHA256:
+        raise ValueError("fixed P1500 protocol digest mismatch; new protocol requires separate research scope")
+    output.mkdir()
+    # The exact original fixed protocol is copied without rewriting.
     (output/"protocol.json").write_bytes(protocol_bytes)
     freeze=[]
     for r, regime in enumerate(REGIMES):
@@ -314,6 +318,6 @@ def run(output,protocol):
 if __name__=="__main__":
     p=argparse.ArgumentParser()
     p.add_argument("--output",required=True,type=Path)
-    p.add_argument("--protocol",required=True,type=Path)
+    p.add_argument("--protocol",required=True,type=Path,help="exact fixed P1500 protocol bytes, not runtime configuration")
     args=p.parse_args()
     run(args.output,args.protocol)
