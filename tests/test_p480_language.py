@@ -50,3 +50,36 @@ class P480Language(unittest.TestCase):
         a=v.begin_dialogue(q)
         for short in ("Doi phep so sanh thanh duoi 8 C neu gio lon","Doi nguong thanh 8 C va 10 C","Dung","OK","Them dieu kien gio manh"):
             b=v.dialogue_turn(a,short);self.assertNotEqual(b["status"],"READY_TO_CONFIRM");self.assertIsNone(b["confirmation_id"]);self.assertIsNone(b["probability"]);self.assertIsNone(b["job"])
+    def test_accented_polarity_before_slot_folding(self):
+        import unicodedata
+        cases=[
+            ("Xac suat nhiet do Bern UTC ngay mai vuot 10 C tai 2022-06-13?","trung binh"),
+            ("Xac suat nhiet do Bern UTC ngay mai vuot 10 C tai 2022-06-13?","cao nhat"),
+            ("Xac suat nhiet do trung binh Bern ngay mai vuot 10 C tai 2022-06-13?","UTC"),
+            ("Xac suat nhiet do trung binh UTC ngay mai vuot 10 C tai 2022-06-13?","Bern"),
+            ("Xac suat nhiet do trung binh Bern UTC ngay mai vuot 10 C?","2022-06-13"),
+            ("Xac suat nhiet do trung binh Bern UTC ngay mai tai 2022-06-13?","vuot 10 C"),
+        ]
+        for q,value in cases:
+            a=v.begin_dialogue(q);self.assertNotEqual(a["status"],"READY_TO_CONFIRM")
+            for raw in ("\u0111\u1eebng "+value,"d\u1eebng "+value,"ch\u1edb "+value,
+                        "Vui long \u0111\u1eebng "+value+" nhe!",unicodedata.normalize("NFD","\u0110\u1eebng "+value),
+                        "dung "+value,"khong, "+value,"khong: dung "+value,"khong chon "+value):
+                with self.subTest(raw=raw):
+                    b=v.dialogue_turn(a,raw)
+                    self.assertNotEqual(b["status"],"READY_TO_CONFIRM",b);self.assertIsNone(b["confirmation_id"])
+                    self.assertIsNone(b["probability"]);self.assertIsNone(b["job"])
+            for raw in (value,):
+                b=v.dialogue_turn(a,raw);self.assertEqual(b["status"],"READY_TO_CONFIRM",b)
+        a=v.begin_dialogue(cases[0][0]);b=v.dialogue_turn(a,"D\u00f9ng trung binh");self.assertEqual(b["status"],"READY_TO_CONFIRM")
+        a=v.begin_dialogue(cases[2][0]);b=v.dialogue_turn(a,"D\u00f9ng UTC");self.assertEqual(b["status"],"READY_TO_CONFIRM")
+        self.assertEqual(v.dialogue_turn(b,"\u0110\u00fang")["status"],"NOT_READY")
+        self.assertEqual(v.dialogue_turn(b,"D\u1eebng l\u1ea1i")["status"],"CANCELLED")
+        self.assertEqual(v.dialogue_turn(b,"Khong, doi nguong thanh 12 C")["preview"]["event"]["threshold"],12)
+        for raw in ("\u0110\u1eebng "+self.base(),"\u0110\u1eebng doi nguong thanh 12 C","Dung UTC"):
+            t=v.dialogue_turn(b,raw);self.assertIsNone(t["confirmation_id"])
+            with tempfile.TemporaryDirectory() as d:
+                jobs=Path(d)/"jobs"
+                with self.assertRaises(ValueError):v.confirm_dialogue(t,b["confirmation_id"],d,jobs)
+                self.assertFalse(jobs.exists())
+        self.assertNotEqual(v.parse_question(self.base().replace("vuot 10 C","\u0111\u1eebng bang 10 C"))["status"],"PARSED")

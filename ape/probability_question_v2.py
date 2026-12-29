@@ -40,6 +40,12 @@ def norm(s):
     s=unicodedata.normalize("NFKD",s.casefold().replace("đ","d"))
     s="".join(c for c in s if not unicodedata.combining(c))
     return re.sub(r"\s+"," ",s.replace("≥",">=").replace("≤","<=").replace("−","-")).strip()
+def _raw_prohibition(text):
+    # Vietnamese đừng/dừng/chớ collapse to lexical tokens with different
+    # meanings on accent folding (đúng/dùng). Check the original NFC text.
+    return bool(re.search(r"(?<!\w)(?:\u0111\u1eebng|d\u1eebng|ch\u1edb)(?!\w)",unicodedata.normalize("NFC",text.casefold())))
+
+
 def find_alias(s,table):
     found=[]
     for key,aliases in table.items():
@@ -235,6 +241,7 @@ def _grid_question(s):
 def parse_question(question):
     def done(status,event=None,reason=None):return {"status":status,"event":event,"reason":reason}
     if type(question) is not str or not 1<=len(question)<=1200:return done("INVALID",reason="INVALID_INPUT")
+    if _raw_prohibition(question):return done("ABSTAIN",reason="UNSUPPORTED_NEGATION")
     s=_canonical_question_phrases(norm(question))
     if re.search(r"(<script|javascript:|\b(?:eval|exec|system prompt|ignore previous|powershell|cmd.exe|bo qua huong dan|lenh he thong)\b|[\x00-\x1f])",s):return done("INVALID",reason="UNSAFE_TEXT")
     grid=_grid_question(s)
@@ -488,6 +495,17 @@ def _reply_text(reply):
     s=re.sub(r"\s+(?:nhe|nha|a|giup toi)$","",s,count=1).strip(" .?!;,")
     return s
 
+def _folded_dung_role(reply):
+    """Return the original accented word for a leading folded dung token."""
+    s=_reply_text(reply)
+    if not re.match(r"^dung(?:\b|$)",s):return None
+    # Polite prefix removal may move this token to the beginning; among raw
+    # tokens it is still the first corresponding 'dung'. NFC handles NFD input.
+    for token in re.findall(r"[^\W\d_]+",unicodedata.normalize("NFC",reply.casefold())):
+        if norm(token)=="dung":return token
+    return None
+
+
 def _cancel_reply(reply):
     s=_reply_text(reply)
     exact=("khong","huy","dung","thoi","khong tinh","huy yeu cau","bo qua","huy bo","huy di","dung lai",
@@ -500,9 +518,10 @@ def _cancel_reply(reply):
            "dung o day","tam dung","ngung o day","thoi dung","khong tiep tuc","khong muon tiep tuc","thoi khoi tinh")
     # Accented affirmative "đúng" and stop "dừng" must not collapse.
     # Bare accentless dung is ambiguous; neither action may execute.
-    if s=="dung":return "dừng" in reply.casefold() or "đừng" in reply.casefold()
-    # 'đúng tính...' is not a stop command; never convert an affirmation into approval.
-    if s.startswith("dung ") and "đúng" in reply.casefold():return False
+    role=_folded_dung_role(reply)
+    if s=="dung":return role in ("d\u1eebng","\u0111\u1eebng")
+    # Positive dùng/đúng cannot be interpreted as an accented stop command.
+    if role in ("d\u00f9ng","\u0111\u00fang"):return False
     if s in exact:return True
     # An explicit cancel clause takes priority even if a following clause asks
     # something else. A bare 'khong, doi ...' remains a correction, not cancel.
@@ -510,7 +529,7 @@ def _cancel_reply(reply):
 
 def _short_value(reply):
     s=_reply_text(reply)
-    s=re.sub(r"^khong\s*[,;:]\s*","",s)
+    s=re.sub(r"^khong\s*[,;:]\s*(?=(?:doi|sua|thay|chinh|cap nhat|dieu chinh|chuyen sang)\b)","",s)
     s=re.sub(r"^(?:dung|chon|theo|mui gio|tinh theo)\s+(?:gio\s+)?(utc|gmt)$",r"\1",s)
     s=re.sub(r"^(?:ngay goc la|moc la|moc ngay)\s+(?="+DATE+r"$)","ngay goc ",s)
     s=re.sub(r"^("+DATE+r")\s+(?:la ngay goc|la moc)$",r"ngay goc \1",s)
@@ -558,7 +577,7 @@ def _short_rewrite(preview, reply):
     restated=_full_restatement(reply)
     if restated is not None:return restated
     # Negative answer with actual explicit correction can still propose a new preview.
-    s=re.sub(r"^khong\s*[,;:]\s*","",s)
+    s=re.sub(r"^khong\s*[,;:]\s*(?=(?:doi|sua|thay|chinh|cap nhat|dieu chinh|chuyen sang)\b)","",s)
     clar=preview["clarification"]
     if clar:
         # Explicit values for either genuinely missing origin or UTC may be
@@ -690,6 +709,12 @@ def _dialogue_body(question,replies):
     for i,reply in enumerate(replies,1):
         if _cancel_reply(reply):
             status="CANCELLED";reason="USER_CANCELLED";continue
+        # Disallow negative/ambiguous short choices before any folded slot
+        # interpretation, including after polite wrappers. Do not revive cancelled
+        # state or an older confirmation on an unresolved reply.
+        if _raw_prohibition(reply) or _folded_dung_role(reply)=="dung":
+            if status!="CANCELLED":status="NOT_READY";reason="SHORT_REPLY_UNRESOLVED"
+            continue
         full=_is_full_reply(reply)
         if (status=="CANCELLED" or reason=="SHORT_REPLY_UNRESOLVED") and not full:continue
         rewritten=_short_rewrite(preview,reply)
