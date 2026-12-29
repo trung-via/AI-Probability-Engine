@@ -1,8 +1,9 @@
 """APE 2.0 offline research Console projection. No forecast or ledger writes."""
 from collections import Counter, defaultdict
 from dataclasses import asdict, fields as dataclass_fields
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from hashlib import sha256
+import re
 
 from .core import fingerprint
 from .versioned_evidence import VersionRecord, VersionStore, MODES, utc
@@ -165,8 +166,135 @@ def _benchmark(v, as_of):
             "diagnostics":diagnostic,"threshold_alerts":alerts,"alert_threshold":v["alert_threshold"],
             "complete_case_rows":comparable,"note":"CORP/PAV is diagnostic; NO_ALERT independent; no test p adjustment"}
 
+def _p1600_source_audit(audit, versioned, as_of):
+    """Derive per-version cutoff decisions; never certify external provenance.
+
+    Four exact audited versions are declared by the caller, not inferred from
+    the number of queries. Published metadata and archive notes do not change
+    a VersionStore decision. The pinned table verifies bytes of this report,
+    not the authenticity of external publication/observed-time claims.
+    """
+    _fields(audit, "scope rows")
+    scope=audit["scope"]
+    _require(scope in ("SYNTHETIC_FIXTURE","HISTORICAL_REVIEW_ONLY"),"invalid source audit scope")
+    rows=audit["rows"]
+    _require(type(rows) is list and len(rows)==4,"exactly four source versions required")
+    records={r["record_fingerprint"]:(t["key"],r) for t in versioned["timeline"] for r in t["versions"]}
+    queries={(tuple(q["key"]),q["cutoff"]):q for q in versioned["queries"]}
+    result=[]; seen=set(); seen_pins=set()
+    for row in rows:
+        _fields(row,"source_id record_fingerprint cutoff content_bytes source_url metadata_published_at archive_at archive_url archive_index_sha256 time_precision limitation")
+        for field in ("source_id","source_url","limitation"):
+            _require(type(row[field]) is str and 0<len(row[field].strip())<=2048 and
+                     row[field]==row[field].strip() and all(ord(c)>=32 for c in row[field]),"invalid audit text")
+        _require(row["source_url"].startswith("https://") or
+                 scope=="SYNTHETIC_FIXTURE" and row["source_url"].startswith("urn:synthetic:"),"invalid inert source locator")
+        _require(row["source_id"] not in seen,"duplicate audit source");seen.add(row["source_id"])
+        pin=_digest(row["record_fingerprint"])
+        _require(pin in records and pin not in seen_pins,"invalid or duplicate audit record pin");seen_pins.add(pin)
+        key,r=records[pin]
+        _require(row["content_bytes"] is None or type(row["content_bytes"]) is int and row["content_bytes"]>0,"invalid source byte count")
+        _require(row["time_precision"] in ("EXACT_TIMESTAMP","SECOND","DATE_ONLY","UNKNOWN"),"invalid source time precision")
+        for field in ("metadata_published_at","archive_at"):
+            if row[field] is not None:_past(row[field],as_of)
+        if row["archive_at"] is None:
+            _require(row["archive_url"] is None and row["archive_index_sha256"] is None,"orphan archive metadata")
+        else:
+            _require(type(row["archive_url"]) is str and row["archive_url"].startswith("https://") and
+                     r["evidence_ref"]==row["archive_url"]+"#archive-bounded-availability", "archive locator not bound to record")
+            _digest(row["archive_index_sha256"])
+            _require(row["source_url"].startswith("https://") and row["archive_url"].endswith(row["source_url"]) or
+                     scope=="SYNTHETIC_FIXTURE","archive URL/source mismatch")
+            if row["time_precision"]=="SECOND":
+                _require(utc(row["archive_at"]).microsecond==0,"second precision archive timestamp must align")
+            if scope=="HISTORICAL_REVIEW_ONLY":
+                # Current historical audit is explicitly Wayback id_ replay.
+                # A caller cannot attach a different earlier instant to an
+                # unchanged replay locator and use that conflicting metadata.
+                match=re.fullmatch(r"https://web[.]archive[.]org/web/(\d{14})id_/(https://[^\s]+)",row["archive_url"])
+                _require(match is not None and match.group(2)==row["source_url"] and
+                         row["time_precision"]=="SECOND","historical archive requires exact Wayback replay locator")
+                capture=datetime.strptime(match.group(1),"%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+                _require(capture==utc(row["archive_at"]),"archive capture instant conflicts with replay locator")
+            _require(row["time_precision"] in ("EXACT_TIMESTAMP","SECOND") and r["first_seen_at"] is not None and
+                     r["published_at"] is None and r["availability_status"]=="UNKNOWN" and
+                     max(utc(r["event_time"]),utc(r["valid_time"]))<=utc(row["archive_at"])<=utc(r["first_seen_at"]),
+                     "archive bound must retain separate literal availability")
+        cutoff=utc(row["cutoff"])
+        _require(cutoff<=as_of,"future audit cutoff")
+        q=queries.get((tuple(key),cutoff.isoformat(timespec="microseconds").replace("+00:00","Z")))
+        _require(q is not None,"audit cutoff must match explicit query")
+        decisions={}
+        for mode in MODES:
+            m=q["queries"][mode]; selected=m["record"]
+            same=selected is not None and VersionRecord(**selected).fingerprint==pin
+            eligible=bool(same and m["eligible_for_as_of"] and row["content_bytes"] is not None)
+            if eligible:reason="DECLARED_PRE_CUTOFF_VERSION"
+            elif mode=="LATEST_REVISED":reason="SENSITIVITY_ONLY"
+            elif selected is not None and not same:reason="DIFFERENT_VERSION_SELECTED"
+            elif same:reason="SOURCE_BYTE_COUNT_UNKNOWN"
+            elif mode=="AS_PUBLISHED" and r["availability_status"]!="VERIFIED":reason="PUBLICATION_NOT_VERIFIED"
+            else:
+                stamp=r["published_at"] if mode=="AS_PUBLISHED" else r["first_seen_at"]
+                reason="TIMESTAMP_UNKNOWN" if stamp is None else ("AT_OR_AFTER_CUTOFF" if utc(stamp)>=cutoff else m["reason"])
+            decisions[mode]={"eligible_declared":eligible,"reason":reason,
+                             "selected_version":None if selected is None else selected["revision_id"],
+                             "value":r["value"] if eligible else None}
+        result.append({**row,"key":key,"revision_id":r["revision_id"],"content_sha256":r["content_hash"],
+                       "content_sha_short":r["content_hash"][:12],"availability_status":r["availability_status"],
+                       "published_at":r["published_at"],"observed_at":r["first_seen_at"],
+                       "decisions":decisions,"externally_authenticated":False})
+    archive_keys=[(tuple(r["key"]),utc(r["archive_at"])) for r in result if r["archive_at"] is not None]
+    _require(len(set(archive_keys))==len(archive_keys),"ambiguous archive order")
+    def archive_pre_cutoff(r,cutoff):
+        if r["archive_at"] is None:return False
+        t=utc(r["archive_at"])
+        return t+timedelta(seconds=1)<=cutoff if r["time_precision"]=="SECOND" else t<cutoff
+    for row in result:
+        cutoff=utc(row["cutoff"])
+        eligible=[r for r in result if r["key"]==row["key"] and r["archive_at"] is not None
+                  and r["content_bytes"] is not None and archive_pre_cutoff(r,cutoff)]
+        selected=max(eligible,key=lambda r:utc(r["archive_at"]),default=None)
+        same=selected is not None and selected["record_fingerprint"]==row["record_fingerprint"]
+        # Conservative bound is not a literal release timestamp. Never feed these
+        # decisions back into VersionStore or forecast/maturity contracts.
+        row["decisions"]["AS_PUBLIC_BY_ARCHIVE_BOUND"]={
+            "eligible_declared":same,"reason":"DECLARED_ARCHIVE_PRE_CUTOFF" if same else
+                ("ARCHIVE_UNKNOWN" if row["archive_at"] is None else
+                 "AT_OR_AFTER_CUTOFF" if not archive_pre_cutoff(row,cutoff) else
+                 "SOURCE_BYTE_COUNT_UNKNOWN" if row["content_bytes"] is None else "DIFFERENT_VERSION_SELECTED"),
+            "selected_version":None if selected is None else selected["revision_id"],
+            "value":records[row["record_fingerprint"]][1]["value"] if same else None}
+    counts={m:sum(r["decisions"][m]["eligible_declared"] for r in result) for m in ("AS_PUBLISHED","AS_OBSERVED","AS_PUBLIC_BY_ARCHIVE_BOUND")}
+    return {"scope":scope,"denominator":4,"declared_strict_counts":counts,
+            "independently_authenticated_strict_count":0,"rows":result,
+            "note":"Declared record eligibility only; external provenance not authenticated; no estimate from proxy or missing bytes."}
+
+
+def _p1600_delayed_display(ensemble, benchmark):
+    views=[]
+    for view in ensemble["views"]:
+        matured={e["label"]["prediction_id"] for e in view["events"]
+                 if e["kind"]=="RECEIVE" and e["disposition"]=="FIRST_OBSERVED"}
+        predictions=[]
+        for e in view["events"]:
+            if e["kind"]!="PREDICT":continue
+            pr=e["prediction"]; p=pr["issued_probabilities"]; base=p["C"]
+            predictions.append({"prediction_id":pr["prediction_id"],"cutoff":pr["cutoff"],
+                                "label_status":"MATURE_FIRST_OBSERVED" if pr["prediction_id"] in matured else "PENDING",
+                                "p":p,"delta_vs_C":{a:v-base for a,v in p.items()}})
+        scores=view["scores_first_observed"]["policy"];base=scores["C"]["brier"]
+        views.append({"cutoff":view["cutoff"],"pending":view["pending"],"mature_ids":sorted(matured),
+                      "predictions":predictions,"matched":view["scores_first_observed"]["matched"],
+                      "brier_delta_vs_C":{a:None if base is None or v["brier"] is None else v["brier"]-base for a,v in scores.items()}})
+    return {"scope":"SYNTHETIC_FIXTURE","views":views,
+            "benchmark_complete_case":benchmark["report"]["complete_case"],
+            "note":"Frozen issued probabilities, first matured labels only, no new issuance or performance claim."}
+
+
 def project_research_evidence(body):
-    _fields(body,"schema as_of versioned ensemble benchmark worksheet source_receipts")
+    _require(type(body) is dict,"invalid research bundle fields")
+    _fields(body,"schema as_of versioned ensemble benchmark worksheet source_receipts" + (" source_audit" if "source_audit" in body else ""))
     _require(body["schema"]==SCHEMA,"unsupported research bundle schema")
     as_of=utc(body["as_of"])
     _require(as_of<=datetime.now(timezone.utc),"future evidence snapshot")
@@ -179,6 +307,9 @@ def project_research_evidence(body):
             "worksheet":None if body["worksheet"] is None else review_worksheet(body["worksheet"]),
             "formal_gate_advanced":False,"probability_issued":False,"default_changed":False,"job_created":False}
     if body["worksheet"] is not None:_past(body["worksheet"]["as_of"],as_of)
+    if "source_audit" in body:
+        result["source_audit"]=_p1600_source_audit(body["source_audit"],result["versioned"],as_of)
+        result["delayed_display"]=_p1600_delayed_display(result["ensemble"],result["benchmark"])
     return {**result,"projection_sha256":fingerprint(result)}
 
 def read_research_evidence(manifest_path, expected_manifest_sha256, table_path):
