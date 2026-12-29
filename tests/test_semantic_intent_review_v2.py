@@ -38,6 +38,21 @@ class EvidenceReview(unittest.TestCase):
         r=v.review_model_intent_v2(self.envelope(prior=prior,expected=prior['state_id']))
         self.check_readonly(r);self.assertTrue(r['prior_state_binding_verified'])
         with self.assertRaises(ValueError):v.review_model_intent_v2(self.envelope(prior=prior,expected=True))
+    def test_strict_prior_body_hash_and_replay_types(self):
+        prior=v.begin_dialogue(Q)
+        for path,value in ((("preview","event","horizon"),True),(("preview","event","horizon"),1.0),
+                           (("field_provenance","horizon","turn"),False),(("field_provenance","horizon","value"),1.0)):
+            forged=copy.deepcopy(prior);current=forged
+            for key in path[:-1]:current=current[key]
+            self.assertEqual(current[path[-1]],value);current[path[-1]]=value
+            self.assertNotEqual(v.fingerprint(forged),v.fingerprint(prior))
+            # Original claimed state ID, and an attacker-rehashed body/ID.
+            with self.assertRaises(ValueError):v.review_model_intent_v2(self.envelope(prior=forged,expected=prior['state_id']))
+            forged['state_id']=v.fingerprint({k:x for k,x in forged.items() if k!='state_id'})
+            with self.assertRaises(ValueError):v.review_model_intent_v2(self.envelope(prior=forged,expected=forged['state_id']))
+        exact=json.loads(json.dumps(prior));r=v.review_model_intent_v2(self.envelope(prior=exact,expected=prior['state_id']))
+        self.check_readonly(r);self.assertTrue(r['prior_state_binding_verified'])
+
     def test_cancellation_evidence_and_blocked_state(self):
         prior=v.begin_dialogue(Q);cancel={'operation':'CANCEL','canonical_question':''}
         u='Khong muon huy cau hoi'
@@ -70,8 +85,9 @@ class EvidenceReview(unittest.TestCase):
             v2=self.envelope(prior=prior,expected=prior['state_id']);i.write_text(json.dumps(v2),encoding='utf8')
             run=subprocess.run(args,capture_output=True);self.assertEqual(run.returncode,0,run.stderr)
             result=json.loads(o.read_bytes());self.assertEqual(result,v.review_model_intent_v2(v2));self.check_readonly(result)
-            for extra in (['--job-dir',str(jobs)],['--confirm-dialogue',result['review_sha256']],['--confirm-preview']):
-                self.assertNotEqual(subprocess.run(args+extra,capture_output=True).returncode,0)
+            for extra in (['--job-dir',str(jobs)],['--confirm-dialogue',result['review_sha256']],['--confirm-preview'],['--data-dir',''],['--job-dir',''],['--reply',''],['--clarify-choice',''],['--revised-question',''],['--confirm-dialogue',''],['--dialogue-in',''],['--question','']):
+                probe_out=root/'probe-out.json';probe_args=args[:-1]+[str(probe_out)]
+                self.assertNotEqual(subprocess.run(probe_args+extra,capture_output=True).returncode,0);self.assertFalse(probe_out.exists())
             with self.assertRaises(ValueError):v.confirm_dialogue(result,result['review_sha256'],temp,jobs)
             with self.assertRaises(ValueError):v.confirm_question(result,temp,jobs)
             self.assertFalse(jobs.exists());self.assertEqual({x.name for x in root.iterdir()},{'input.json','out.json'})

@@ -870,8 +870,17 @@ def review_model_intent_v2(envelope):
     prior=envelope["prior_dialogue"];expected=envelope["expected_prior_state_id"]
     if expected is not None and (type(expected) is not str or not re.fullmatch(r"[0-9a-f]{64}",expected)):
         raise ValueError("invalid expected prior state id")
-    # Existing review performs exact structural validation, including immutable
-    # dialogue replay; v1 is not modified and its result grants no authority.
+    # V1 replay compares Python values (True == 1). V2 additionally binds
+    # the exact JSON body and canonical replay, so equal-valued typed aliases
+    # cannot claim the old state ID or a newly recomputed forged state ID.
+    if prior is not None:
+        if type(prior) is not dict or type(prior.get("state_id")) is not str:
+            raise ValueError("invalid prior state identity")
+        supplied=fingerprint({k:x for k,x in prior.items() if k!="state_id"})
+        if supplied!=prior["state_id"]:raise ValueError("prior state body hash mismatch")
+        replay=validate_dialogue(prior)
+        if fingerprint(prior)!=fingerprint(replay):raise ValueError("prior state canonical replay mismatch")
+    # V1 is not modified and its result grants no authority.
     body=review_model_intent(utterance,proposal,prior_dialogue=prior)
     body.pop("review_sha256")
     binding=body["prior_state_id"]==expected
@@ -1164,6 +1173,8 @@ def main(argv=None):
             p.error("model intent review is isolated and read-only")
         envelope=json.loads(Path(a.model_intent_review_in).read_bytes(),object_pairs_hook=unique)
         if type(envelope) is dict and envelope.get("schema")==SEMANTIC_REVIEW_V2_SCHEMA:
+            if any(x is not None for x in (a.data_dir,a.job_dir,a.clarify_choice,a.revised_question,a.reply,a.confirm_dialogue)):
+                p.error("v2 model intent review requires an isolated invocation")
             r=review_model_intent_v2(envelope)
         else:
             if type(envelope) is not dict or set(envelope)!={"utterance","proposal","prior_dialogue"}:p.error("invalid model intent review envelope")
