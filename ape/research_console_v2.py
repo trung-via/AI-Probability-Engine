@@ -142,7 +142,7 @@ def _validate_research_display(pair,result):
             if (not isinstance(catalog,dict) or catalog.get("version")!=CATALOG_VERSION
                     or catalog.get("catalog_sha256")!=fingerprint({k:v for k,v in catalog.items() if k!="catalog_sha256"})
                     or catalog.get("frequency")!="SAMPLED_DAILY_EVENT" or catalog.get("timezone")!="UTC"
-                    or catalog.get("horizon")!=1 or catalog.get("origin")!=event.get("origin")
+                    or type(catalog.get("horizon")) is not int or catalog.get("horizon")!=1 or catalog.get("origin")!=event.get("origin")
                     or not re.fullmatch("[0-9a-f]{64}",str(catalog.get("history_sha256")))
                     or catalog.get("model_probabilities")!={m:models[m] for m in RESEARCH_MODELS}):
                 raise ValueError("common catalog differs from bound research model values")
@@ -175,6 +175,7 @@ def _validate_research_display(pair,result):
         require_daily()
         if not all(isinstance(r,dict) for r in routes):raise ValueError("incomplete Memory comparison")
         family=fingerprint({k:v for k,v in event.items() if k!="origin"})
+        if any(type(r.get("schema")) is not str for r in routes):raise ValueError("invalid Memory schema")
         schemas={r.get("schema") for r in routes}
         if schemas=={COMMON_SCHEMA}:
             if not isinstance(selection,dict) or not isinstance(selection.get("model_catalog"),dict):
@@ -191,6 +192,8 @@ def _validate_research_display(pair,result):
                         or route.get("p_before")!=selection["selected_p"]):
                     raise ValueError("Memory and Research catalog/selection differ")
         elif schemas=={MEMORY_SCHEMA}:
+            if isinstance(selection,dict) and selection.get("model_catalog") is not None:
+                raise ValueError("common Research cannot downgrade to legacy Memory")
             comparator={"empirical":pair["p_baseline"],"recent8_raw":pair.get("candidate_raw_p")}
             roster=MEMORY_MODELS
         else:
