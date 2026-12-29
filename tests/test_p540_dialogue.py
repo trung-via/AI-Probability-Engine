@@ -21,6 +21,13 @@ class P540Dialogue(unittest.TestCase):
             new=v.dialogue_turn(v.begin_dialogue(Q),phrase)
             self.assertEqual(new['status'],'NOT_READY',phrase)
             self.assertIsNone(new['confirmation_id'])
+    def test_prefixed_stop_vs_reuse(self):
+        for phrase in ('Tôi muốn dùng lại câu hỏi này','Hãy dùng lại yêu cầu này','Toi muon dung lai cau hoi nay','Thôi dùng lại'):
+            state=v.dialogue_turn(v.begin_dialogue(Q),phrase)
+            self.assertNotEqual(state['status'],'CANCELLED',phrase)
+            self.assertIsNone(state['job']);self.assertIsNone(state['probability'])
+        for phrase in ('Tôi muốn dừng lại câu hỏi này','Hãy dừng lại yêu cầu này'):
+            self.assertEqual(v.dialogue_turn(v.begin_dialogue(Q),phrase)['status'],'CANCELLED')
     def test_field_correction_and_stale_token(self):
         old=v.begin_dialogue(Q)
         mid=v.dialogue_turn(old,'Toi muon dieu chinh muc nguong sang 18 C')

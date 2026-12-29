@@ -522,6 +522,12 @@ def _cancel_reply(reply):
     if s=="dung":return role in ("d\u1eebng","\u0111\u1eebng")
     # Positive dùng/đúng cannot be interpreted as an accented stop command.
     if role in ("d\u00f9ng","\u0111\u00fang"):return False
+    # P540 composition adds polite/action prefixes. Inspect the original token
+    # after that prefix too: "dung lai" could mean reuse, not stop.
+    if re.match(r"^(?:(?:toi (?:muon|can)|hay|nho ban|ban|cho minh|giup minh|minh muon|thoi|tam)\s+)?dung(?:\b|$)",s):
+        raw_role=next((t for t in re.findall(r"[^\W\d_]+",unicodedata.normalize("NFC",reply.casefold())) if norm(t)=="dung"),None)
+        if raw_role in ("d\u00f9ng","\u0111\u00fang"):return False
+        if raw_role=="dung" and "dung lai" in s and s not in exact:return False
     if s in exact:return True
     # Parse an explicit stop request compositionally, not by fuzzy keyword.
     # Never accept a negated cancellation, hypothetical or extra request.
