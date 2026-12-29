@@ -62,3 +62,54 @@ are refused. Statistics are descriptive per domain and per arm
 on rows with both p and y; no pooled or comparative inference. The hash pin proves
 integrity relative to caller trust, not scientific validity. No raw evidence files
 should be committed.
+## APE 2.0 pinned offline evidence (explicit opt-in)
+
+The legacy --bundle-manifest/--bundle-pin/--bundle-table route still reads
+APE.HistoricalEvidenceBundle.v1 unchanged. A separate opt-in command:
+
+    python -m ape.research_console_v2 --ape2-manifest <manifest.json> --ape2-pin <independent_SHA256> --ape2-table <table.json> --ape2-cli
+
+Omit --ape2-cli to show the same JSON in the disabled native Tk Text widget
+with a compact section-count header. This mode is incompatible with ordinary
+question, data-dir, job-dir, result-out, intent confirmation, research-summary,
+and legacy bundle flags. It does not write a job or fetch a source.
+
+Manifest schema APE.ResearchEvidenceBundleManifest.v2 binds exact table bytes
+and SHA-256 against an independently supplied manifest digest. Table schema
+APE.ResearchEvidenceBundle.v2 includes explicit as_of, versioned, ensemble,
+benchmark, optional worksheet and source_receipts. PR97 local path/size/hash
+checks are reused; no network path or reparse traversal. A digest establishes
+integrity relative to a supplied pin, not external authenticity.
+
+- versioned: immutable VersionRecord fields and record_fingerprint, explicit
+  key/cutoff queries for AS_PUBLISHED, AS_OBSERVED, LATEST_REVISED. Preserve
+  source-declared PROXY/UNKNOWN/VERIFIED and a missing key; all publication
+  authenticity remains externally unauthenticated. Strict cutoff queries
+  exclude equality. Explicit conditional_queries only support a clearly
+  labelled alternative observation assumption (current value unchanged since
+  source-declared publication); their value is always PROXY sensitivity only
+  and never strict PIT evidence. Revised/latest values are sensitivity only.
+- ensemble: exact synthetic OfflineExpertEnsemble checkpoint and expected
+  checkpoint SHA, ordered cutoffs. Restore recomputes all journal effects.
+  Query views permit predictions at cutoff, labels/receipt effects strictly
+  before cutoff. Show each expert p and effective weight, first-label scores,
+  before/after update trace, pending origins, duplicate receipt counts, latest
+  revision sensitivity separate from first labels. Snapshot times > as_of
+  refuse. No learning or issuance against live model/state.
+- benchmark: exact synthetic frozen predictions and first labels, external
+  prediction pin and exact released report/diagnostic fingerprints. Recompute
+  existing evaluator and CORP/Triptych on common known-label non-abstain rows;
+  preserve source group splits, coverage, uncertainty, adverse counts and
+  separate NO_ALERT from explicit threshold. All diagnostics retrospective,
+  cannot mutate p. Future or premature label/release refuses. This initial
+  explicit fixture route intentionally does not admit protected/live labels.
+- worksheet: optional APE.OfflineEvidenceWorksheet.v1 with inert source
+  references, support/counterevidence, availability claims/cutoff, prior
+  knowledge caveat, and exact recomputed review_model_intent_v2 receipt.
+  No numeric probability issued, no active-state freshness inference,
+  no confirmation authority. PROXY/UNKNOWN/equal/late source evidence stays
+  visibly distinct.
+
+No implicit discovery, source authentication, job, label fetch, model
+default, scorer, release, forecast or schedule change. For an actual run,
+retain caller pins, raw evidence, GUI/CLI projection and tamper rejection.
