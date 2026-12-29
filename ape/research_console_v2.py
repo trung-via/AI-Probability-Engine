@@ -86,8 +86,8 @@ def _aware_time(value):
 def _validate_research_display(pair,result):
     """Validate receipt-bound presentation structure, not external authenticity."""
     from .core import fingerprint
-    from .paired_probability_v1 import RESEARCH_MODELS,RESEARCH_MDE
-    from .paired_memory_v1 import SCHEMA as MEMORY_SCHEMA, MODELS as MEMORY_MODELS
+    from .paired_probability_v1 import RESEARCH_MODELS,RESEARCH_MDE,CATALOG_VERSION
+    from .paired_memory_v1 import SCHEMA as MEMORY_SCHEMA, MODELS as MEMORY_MODELS, COMMON_SCHEMA
 
     event=result.get("event") or {}
     sampled_daily=(event.get("aggregation")=="daily" and type(event.get("horizon")) is int and event.get("horizon")==1
@@ -137,6 +137,22 @@ def _validate_research_display(pair,result):
         if (chosen!=selection.get("selected_model_id") or models[chosen]!=selection["selected_p"]
                 or selection.get("reason")!=("DEV_MDE_MET" if chosen!="empirical" else "DEV_BASELINE_RETAINED")):
             raise ValueError("selected probability/reason differs from development rule")
+        catalog=selection.get("model_catalog")
+        if catalog is not None:
+            if (not isinstance(catalog,dict) or catalog.get("version")!=CATALOG_VERSION
+                    or catalog.get("catalog_sha256")!=fingerprint({k:v for k,v in catalog.items() if k!="catalog_sha256"})
+                    or catalog.get("frequency")!="SAMPLED_DAILY_EVENT" or catalog.get("timezone")!="UTC"
+                    or catalog.get("horizon")!=1 or catalog.get("origin")!=event.get("origin")
+                    or not re.fullmatch("[0-9a-f]{64}",str(catalog.get("history_sha256")))
+                    or catalog.get("model_probabilities")!={m:models[m] for m in RESEARCH_MODELS}):
+                raise ValueError("common catalog differs from bound research model values")
+            definitions=catalog.get("models")
+            if (not isinstance(definitions,list) or len(definitions)!=len(RESEARCH_MODELS)
+                    or any(not isinstance(d,dict) for d in definitions)
+                    or tuple(d.get("id") for d in definitions)!=RESEARCH_MODELS
+                    or any(d.get("version")!="1" or type(d.get("fit_n")) is not int or d["fit_n"]<0 for d in definitions)
+                    or definitions[-1]["fit_n"]!=n or definitions[-1].get("reason")!=("EMPIRICAL_FALLBACK" if fallback else "DIRECT")):
+                raise ValueError("common catalog definitions differ from declared model roster")
         if (type(selection.get("selection_n")) is not int or selection["selection_n"]!=(pair.get("calibration") or {}).get("n")):
             raise ValueError("selection count differs from native calibration block")
         valid=selection.get("validation") or {};native=pair.get("validation") or {}
@@ -159,10 +175,29 @@ def _validate_research_display(pair,result):
         require_daily()
         if not all(isinstance(r,dict) for r in routes):raise ValueError("incomplete Memory comparison")
         family=fingerprint({k:v for k,v in event.items() if k!="origin"})
-        comparator={"empirical":pair["p_baseline"],"recent8_raw":pair.get("candidate_raw_p")}
+        schemas={r.get("schema") for r in routes}
+        if schemas=={COMMON_SCHEMA}:
+            if not isinstance(selection,dict) or not isinstance(selection.get("model_catalog"),dict):
+                raise ValueError("common Memory lacks research catalog")
+            cat=selection["model_catalog"]
+            comparator=cat["model_probabilities"]
+            roster=RESEARCH_MODELS
+            for route in routes:
+                if (route.get("model_catalog")!=cat or route.get("catalog_sha256")!=cat["catalog_sha256"]
+                        or route.get("model_probabilities")!=comparator or route.get("history_sha256")!=cat["history_sha256"]
+                        or route.get("selection_brier")!=selection["selection_brier"]
+                        or route.get("dev_brier")!=selection["selection_brier"]
+                        or route.get("router_model")!=selection["selected_model_id"]
+                        or route.get("p_before")!=selection["selected_p"]):
+                    raise ValueError("Memory and Research catalog/selection differ")
+        elif schemas=={MEMORY_SCHEMA}:
+            comparator={"empirical":pair["p_baseline"],"recent8_raw":pair.get("candidate_raw_p")}
+            roster=MEMORY_MODELS
+        else:
+            raise ValueError("unknown or mixed Memory route schema")
         for route,mode in zip(routes,("NONE","SELECTIVE")):
             if (route.get("route_sha256")!=fingerprint({k:v for k,v in route.items() if k!="route_sha256"})
-                    or route.get("schema")!=MEMORY_SCHEMA or route.get("mode")!=mode
+                    or route.get("mode")!=mode
                     or route.get("family")!=family or route.get("frequency")!="SAMPLED_DAILY_EVENT"
                     or "fixed_at" not in route or route["fixed_at"] is not None
                     or route.get("query_label_used") is not False or route.get("automatic_dispatch") is not False
@@ -185,7 +220,7 @@ def _validate_research_display(pair,result):
                     raise ValueError("unavailable Memory route claims change")
             else:
                 for key,model in (("p_before",route.get("router_model")),("p_after",route.get("used_model"))):
-                    if (model not in MEMORY_MODELS or comparator[model] is None or
+                    if (model not in roster or comparator[model] is None or
                             not math.isclose(route[key],comparator[model],rel_tol=0,abs_tol=1e-12)):
                         raise ValueError("Memory probability differs from receipt-bound comparator")
                 if (route["p_changed"]!=(route["p_before"]!=route["p_after"])
@@ -293,6 +328,8 @@ def answer_text(result):
     out=("HOI CUU / HISTORICAL ONLY; no current forecast\n"+context+
          f"\np_baseline: {val(pair['p_baseline'])} | raw recent8: {val(pair.get('candidate_raw_p'))} | p_candidate: {val(pair['p_candidate'])} (calibrated)")
     if sel:out+=f"\nResearch selection: {sel.get('selected_model_id','unavailable')} = {val(sel.get('selected_p'))} | {sel.get('reason','unavailable')}"
+    if sel.get("model_catalog"):
+        cat=sel["model_catalog"]; out+="\nCommon Research/Memory models: "+", ".join(f"{m} {val(p)} (dev Brier {sel['selection_brier'][m]:.4f})" for m,p in cat["model_probabilities"].items())
     out+=f"\nMemory {called}, {changed}: p before {val(memory.get('p_before'))}, after {val(memory.get('p_after'))}"
     if memory.get("reason"):out+=f" | {memory['reason']}"
     if type(bb) in (int,float) and type(cb) in (int,float):out+=f"\nBrier OOS n={v.get('n','?')}: baseline {bb:.4f}, calibrated {cb:.4f}{warning}"
