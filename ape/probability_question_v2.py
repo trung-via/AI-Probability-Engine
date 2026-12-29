@@ -181,6 +181,19 @@ def executable_certificate(text,e):
     return not s
 
 def _canonical_question_phrases(s):
+    # Bounded equivalent question syntax, never unknown residual deletion.
+    s=re.sub(r"^(?:vui long|lam on|ban co the)\s+(?=(?:tinh|cho|uoc tinh|cho biet|xac suat|kha nang|co hoi)\b)","",s,count=1)
+    s=re.sub(r"^(?:uoc tinh|cho biet|cho toi biet|tinh giup toi|tinh ho toi)\s+(?=(?:xac suat|kha nang|co hoi)\b)","",s,count=1)
+    s=re.sub(r"\b(?:nhiet do toi cao|nhiet do cuc dai trong ngay)\b","nhiet do cao nhat",s)
+    s=re.sub(r"\b(?:nhiet do toi thap|nhiet do cuc tieu trong ngay)\b","nhiet do thap nhat",s)
+    s=re.sub(r"\b(?:ngay dau tien sau|ngay hom sau|ngay lien ke sau|ngay ke tiep sau|ngay tiep theo sau)\s+("+DATE+r")",r"moc \1 ngay hom sau",s)
+    s=re.sub(r"\b(?:lay|chon|voi|theo)\s+(?:moc|ngay goc)\s+(?:la |ngay )?(?="+DATE+r")","moc ",s)
+    s=re.sub(r"\b(?:moc hoi cuu|ngay tham chieu|moc tham chieu|thoi diem goc)\s+(?:la |ngay )?(?="+DATE+r")","moc ",s)
+    s=re.sub(r"\b(?:tai|vao)\s+(?:moc|ngay goc)\s+ngay\s+(?="+DATE+r")","moc ",s)
+    s=re.sub(r"\b(?:theo|tinh theo|su dung)\s+mui gio\s+(utc|gmt)\b",r"\1",s)
+    s=re.sub(r"\b(\d{1,3})\s+ngay\s+(?:lien ke|lien sau)\b",r"\1 ngay tiep theo",s)
+    s=re.sub(r"\b(?:lon hon hay bang|cao hon hay bang)\b","lon hon hoac bang",s)
+    s=re.sub(r"\b(?:nho hon hay bang|thap hon hay bang)\b","nho hon hoac bang",s)
     # Explicit date roles / semantic equivalents; not an arbitrary paraphraser.
     s=re.sub(r"\bngay (?:lien )?sau\s+("+DATE+r")",r"moc \1 ngay hom sau",s)
     if len(list(re.finditer(DATE,s)))==1 and re.search(r"\bngay goc\s+"+DATE,s):
@@ -481,10 +494,15 @@ def _cancel_reply(reply):
            "thoi khong tinh","khong can nua","khong lam nua","khong tinh nua","bo yeu cau","xin huy","huy giup toi",
            "huy cau hoi","huy cau hoi nay","huy yeu cau nay","bo cau nay","bo cau hoi","bo cau hoi nay","bo yeu cau nay",
            "khong can tinh nua","dung tinh", "dung tinh nua","dung tinh xac suat","dung lam nua","dung hoac huy",
-           "thoi bo","thoi bo qua", "thoi dung lai","ngung lai","ngung tinh","khong muon tinh nua")
+           "thoi bo","thoi bo qua", "thoi dung lai","ngung lai","ngung tinh","khong muon tinh nua",
+           "huy luon","huy het","huy viec nay","huy tac vu","huy phep tinh","huy lenh nay","ket thuc yeu cau",
+           "bo di","bo viec nay","khong can tiep tuc","khong can tra loi","khong can tra loi nua","khong tinh tiep",
+           "dung o day","tam dung","ngung o day","thoi dung","khong tiep tuc","khong muon tiep tuc","thoi khoi tinh")
     # Accented affirmative "đúng" and stop "dừng" must not collapse.
     # Bare accentless dung is ambiguous; neither action may execute.
     if s=="dung":return "dừng" in reply.casefold() or "đừng" in reply.casefold()
+    # 'đúng tính...' is not a stop command; never convert an affirmation into approval.
+    if s.startswith("dung ") and "đúng" in reply.casefold():return False
     if s in exact:return True
     # An explicit cancel clause takes priority even if a following clause asks
     # something else. A bare 'khong, doi ...' remains a correction, not cancel.
@@ -497,39 +515,48 @@ def _short_value(reply):
     s=re.sub(r"^(?:ngay goc la|moc la|moc ngay)\s+(?="+DATE+r"$)","ngay goc ",s)
     s=re.sub(r"^("+DATE+r")\s+(?:la ngay goc|la moc)$",r"ngay goc \1",s)
     s=re.sub(r"^(?:ngay dau tien|la ngay dau tien|la ngay dich dau|la ngay dau cua khoang dich)$","ngay dau",s)
-    s=re.sub(r"^(?:lay|chon|dung)\s+(trung binh|cao nhat|toi da|thap nhat|toi thieu)$",r"\1",s)
+    s=re.sub(r"^(?:lay|chon|dung|tinh|su dung)\s+(trung binh|binh quan|cao nhat|toi da|thap nhat|toi thieu)$",r"\1",s)
+    s=re.sub(r"^(?:thoi han|khoang dich|so ngay)(?:\s+la)?\s+(?=(?:mot|\d{1,2}) (?:ngay|tuan)$)","",s)
+    s=re.sub(r"^(?:nguong|dieu kien|phep so sanh)(?:\s+la)?\s+(?=(?:"+"|".join(x[0] for x in OPS)+r")\s*"+NUM+r")","",s)
+    s=re.sub(r"^(?:ngay goc|moc hoi cuu|ngay tham chieu)(?:\s+la)?\s*:\s*(?="+DATE+r"$)","ngay goc ",s)
     return s
 
 def _correction_text(s):
     # Explicit field + replacement, otherwise leave unrecognized text intact.
-    s=re.sub(r"^(?:thay|chinh|cap nhat)\s+(?=(?:nguong|moc|ngay goc|dia diem|bien|thoi han)\b)","doi ",s)
-    s=re.sub(r"^(?:doi|sua)\s+moc\b","doi ngay goc",s)
-    s=re.sub(r"^(?:doi|sua)\s+(nguong|ngay goc|dia diem|bien|thoi han)\s+(?:sang|ve|la)\s+",r"doi \1 thanh ",s)
+    s=re.sub(r"^(?:thay|chinh|cap nhat|thay doi|dieu chinh)\s+(?=(?:nguong|moc|ngay goc|dia diem|bien|thoi han)\b)","doi ",s)
+    s=re.sub(r"^(?:doi|sua)\s+(?:moc hoi cuu|moc)\b","doi ngay goc",s)
+    s=re.sub(r"^(?:doi|sua)\s+(nguong|ngay goc|dia diem|bien|thoi han)\s+(?:sang|ve|la|lai thanh)\s+",r"doi \1 thanh ",s)
     s=re.sub(r"^(nguong|ngay goc|dia diem)\s+(?:doi sang|chuyen sang|chuyen thanh|sua thanh|la)\s+",r"doi \1 thanh ",s)
     s=re.sub(r"^(?:doi|sua)\s+(?:sang|thanh)\s+("+NUM+r"\s*"+UNITS+r")$",r"doi nguong thanh \1",s)
+    s=re.sub(r"^(?:doi|sua|thay)\s+(?:phep so sanh|dieu kien nguong)\s+(?:sang|thanh|la)\s+","doi so sanh thanh ",s)
     place=re.fullmatch(r"(?:doi sang|chuyen sang|tai|o)\s+(.+)",s)
     if place and any(place[1] in a for a in PLACES.values()):s="doi dia diem thanh "+place[1]
     return s
 
 _FULL_REPLY=r"^(?:(?:tinh|hoi|hay tinh)\s+)?(?:xac suat|kha nang|co hoi|phan vi|p\s*\()"
 
-def _is_full_reply(reply):
+def _full_restatement(reply):
     s=_short_value(reply)
-    if re.match(_FULL_REPLY,s):return True
-    changed=re.sub(r"^(?:doi y|thay doi yeu cau)\s*[:,]?\s*","",s)
-    return changed!=s and bool(re.match(_FULL_REPLY,changed))
+    s=re.sub(r"^(?:doi y|thay doi yeu cau|cau hoi moi|yeu cau moi|chuyen cau hoi)\s*[:,]?\s*","",s)
+    if re.match(_FULL_REPLY,s):return s
+    # A complete standalone question may start with a location or date, not
+    # the probability keyword. Only independently certified meaning revives
+    # a cancelled/unresolved state; no values are inherited from old intent.
+    if re.search(r"\b(?:xac suat|kha nang|co hoi)\b|\bp\s*\(",s) and parse_question(s)["status"]=="PARSED":return s
+    return None
+
+
+def _is_full_reply(reply):
+    return _full_restatement(reply) is not None
 
 def _short_rewrite(preview, reply):
     """Return explicitly revised full text, or None. No implicit old intent."""
     s=_short_value(reply)
     q=preview["question"]
-    text=norm(q)
+    text=_canonical_question_phrases(norm(q))
     reason=preview["reason"]
-    if re.match(_FULL_REPLY,s):
-        return s
-    changed=re.sub(r"^(?:doi y|thay doi yeu cau)\s*[:,]?\s*","",s)
-    if changed!=s and re.match(_FULL_REPLY,changed):
-        return changed
+    restated=_full_restatement(reply)
+    if restated is not None:return restated
     # Negative answer with actual explicit correction can still propose a new preview.
     s=re.sub(r"^khong\s*[,;:]\s*","",s)
     clar=preview["clarification"]
@@ -541,6 +568,19 @@ def _short_rewrite(preview, reply):
             if m:return q+" moc "+m[1]
         if not re.search(r"\b(?:utc|gmt|ict|cet|cest|gio viet nam|gio dia phuong)\b",text) and s in ("utc","gio utc","gmt","gio gmt"):
             return q+" UTC"
+        # Dialogue state tracks slots rather than enforcing one rigid reply order.
+        # Add only explicitly supplied, genuinely absent information. Full parser
+        # still validates all original tokens before a confirmation can appear.
+        place=re.sub(r"^(?:tai|o|dia diem la|dia diem|chon dia diem)\s+","",s)
+        if not find_alias(text,PLACES) and any(place in a for a in PLACES.values()):
+            return q+" tai "+place
+        if not find_alias(text,VARS) and len(re.findall(r"\bnhiet do\b",text))==1:
+            variants={"trung binh":"nhiet do trung binh","binh quan":"nhiet do trung binh",
+                      "cao nhat":"nhiet do cao nhat","toi da":"nhiet do cao nhat",
+                      "thap nhat":"nhiet do thap nhat","toi thieu":"nhiet do thap nhat"}
+            value=variants.get(s,s)
+            if value in ("nhiet do trung binh","nhiet do cao nhat","nhiet do thap nhat"):
+                return re.sub(r"\bnhiet do\b",value,text,count=1)
         aliases={"utc":("utc","gio utc","gmt","gio gmt"),
                  "origin":("ngay goc","la ngay goc","moc","moc hoi cuu"),
                  "first_target":("ngay dich dau","ngay dau","ngay dau khoang dich","ngay dau cua khoang dich"),
@@ -557,17 +597,24 @@ def _short_rewrite(preview, reply):
             place=re.sub(r"^(?:tai|o|dia diem la)\s+","",s)
             if any(place in a for a in PLACES.values()):return q+" tai "+place
         if reason=="HORIZON_REQUIRED":
-            m=re.fullmatch(r"(\d{1,2})\s*ngay(?:\s+tiep theo)?",s)
+            m=re.fullmatch(r"(?:trong (?:vong )?)?(\d{1,2})\s*ngay(?:\s+(?:tiep theo|ke tiep|toi))?",s)
             if m:return q+" trong "+m[1]+" ngay"
-            if s=="ngay mai":return q+" ngay mai"
+            if s in ("ngay mai","ngay hom sau","ngay ke tiep","ngay tiep theo"):return q+" ngay mai"
+            if re.fullmatch(r"(?:trong (?:vong )?)?(?:mot|\d{1,2}) tuan",s):
+                return q+" "+(s if s.startswith("trong ") else "trong "+s)
         if reason=="AGGREGATION_REQUIRED" and s in ("tong","cong don","tich luy","moi ngay","tat ca","bat ky ngay nao"):
             return q+" "+s
-        if reason=="MISSING_OR_MULTIPLE_THRESHOLD" and re.fullmatch(r"(?:vuot|tren|duoi|bang|khong qua|it nhat|>=|<=|>|<|=)\s*"+NUM+r"\s*"+UNITS,s):
-            return q+" "+s
+        if reason=="MISSING_OR_MULTIPLE_THRESHOLD":
+            e=preview["event"]
+            # An explicit comparison or inclusive range, consumed in full.
+            if e:
+                val,err=cmp_parse(s,e["variable"],e["aggregation"],with_span=True)
+                if not err and val[4:]==(0,len(s)):
+                    return q+" "+s
     # Single-field correction only against an already unambiguous, supported event.
     e=preview["event"]
     s=_correction_text(s)
-    m=re.fullmatch(r"(?:doi|sua)\s+(nguong|ngay goc|dia diem|bien|thoi han)\s+(?:thanh\s+)?(.+)",s)
+    m=re.fullmatch(r"(?:doi|sua)\s+(nguong|so sanh|ngay goc|dia diem|bien|thoi han)\s+(?:thanh\s+)?(.+)",s)
     if not m:return None
     field,value=m.groups()
     if preview["status"]!="PARSED":
@@ -587,6 +634,11 @@ def _short_rewrite(preview, reply):
         a,b=whole[4:]
         candidate=text[:a]+" "+e["comparison"]+" "+value+" "+text[b:]
         allowed={"threshold","unit"}
+    elif field=="so sanh":
+        val,err=cmp_parse(value,e["variable"],e["aggregation"],with_span=True)
+        old,err2=cmp_parse(text,e["variable"],e["aggregation"],with_span=True)
+        if err or err2 or val[4:]!=(0,len(value)) or old[:4]!=(e["comparison"],e["threshold"],e["upper"],e["unit"]):return None
+        a,b=old[4:];candidate=text[:a]+" "+value+" "+text[b:];allowed={"comparison","threshold","upper","unit"}
     elif field=="ngay goc":
         matches=list(re.finditer(DATE,text))
         if len(matches)!=1 or not re.fullmatch(DATE,value):return None
@@ -653,12 +705,15 @@ def _dialogue_body(question,replies):
             old_text=norm(preview["question"]);answer=_short_value(reply)
             if not re.search(DATE,old_text) and re.fullmatch(r"(?:ngay goc\s+|moc\s+)?"+DATE,answer):field="origin"
             elif not re.search(r"\b(?:utc|gmt|ict|cet|cest|gio viet nam|gio dia phuong)\b",old_text) and answer in ("utc","gio utc","gmt","gio gmt"):field="timezone"
+            elif not find_alias(old_text,PLACES) and len(find_alias(answer,PLACES))==1:field="place"
+            elif not find_alias(old_text,VARS) and answer in ("trung binh","binh quan","cao nhat","toi da","thap nhat","toi thieu","nhiet do trung binh","nhiet do cao nhat","nhiet do thap nhat"):field="variable"
             by_field={"date_role":("origin",),"origin":("origin",),"variable":("variable",),
                       "timezone":("timezone",),"place":("place",),"horizon":("horizon","aggregation"),
-                      "aggregation":("aggregation","count","count_comparison"),"threshold":("threshold","comparison","unit")}
-            correction=re.match(r"(?:doi|sua)\s+(nguong|ngay goc|dia diem|bien|thoi han)\b",_correction_text(answer))
+                      "aggregation":("aggregation","count","count_comparison"),"threshold":("threshold","comparison","unit"),
+                      "comparison":("comparison","threshold","upper","unit")}
+            correction=re.match(r"(?:doi|sua)\s+(nguong|so sanh|ngay goc|dia diem|bien|thoi han)\b",_correction_text(answer))
             if correction and preview["event"] is not None:
-                field={"nguong":"threshold","ngay goc":"origin","dia diem":"place","bien":"variable","thoi han":"horizon"}[correction[1]]
+                field={"nguong":"threshold","so sanh":"comparison","ngay goc":"origin","dia diem":"place","bien":"variable","thoi han":"horizon"}[correction[1]]
             for k in by_field.get(field,()):
                 # Correction records only supplied fields; derived aggregate,
                 # comparison and unit kept from the statement retain origin.
