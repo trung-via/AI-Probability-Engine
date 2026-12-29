@@ -99,6 +99,41 @@ class ResearchEvidenceV2Tests(unittest.TestCase):
         for i,obj in enumerate(cases):
             with self.subTest(i=i),self.assertRaises(ValueError):project_research_evidence(obj)
 
+    def test_empty_complete_case_still_validates_threshold_grid(self):
+        w=fixture()
+        b=w["benchmark"]
+        b["labels"]=[]
+        report=evaluate_frozen(b["manifest"],b["prediction_sha256"],[],released_at=b["released_at"])
+        b["report_sha256"]=report["report_sha256"]
+        b["diagnostics_sha256"]=fingerprint({})
+        valid=project_research_evidence(w)["benchmark"]
+        self.assertEqual(valid["report"]["complete_case"],0)
+        self.assertEqual(valid["report"]["missing_labels"],2)
+        self.assertEqual(valid["diagnostics"],{})
+        self.assertEqual(valid["threshold_alerts"],{})
+        self.assertEqual(valid["complete_case_rows"],[])
+        # Independently reseal the local table/manifest for every mutant.
+        # A valid SHA/still-empty report and diagnostics cannot license a bad grid.
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp);m=root/"manifest.json";t=root/"table.json"
+            def read(obj):
+                raw=canonical_json(obj).encode();t.write_bytes(raw)
+                mraw=canonical_json({"schema":MANIFEST,"table_bytes":len(raw),
+                                      "table_sha256":sha256(raw).hexdigest()}).encode()
+                m.write_bytes(mraw)
+                return read_research_evidence_bundle(m,sha256(mraw).hexdigest(),t)
+            self.assertEqual(read(w)["benchmark"]["diagnostics"],{})
+            for grid in (None,{},[0,2],[],[.5,0],[.5,.5],[True],list(range(101)),[".5"],[-.01]):
+                bad=deepcopy(w);bad["benchmark"]["thresholds"]=grid
+                with self.subTest(grid=grid),self.assertRaisesRegex(ValueError,"thresholds"):
+                    read(bad)
+            for grid in ([0],[.5],[0,.25,.5,1], [i/100 for i in range(100)]):
+                good=deepcopy(w);good["benchmark"]["thresholds"]=grid
+                self.assertEqual(read(good)["benchmark"]["diagnostics"],{})
+        bad=deepcopy(w);bad["benchmark"]["thresholds"]=[float("nan")]
+        with self.assertRaisesRegex(ValueError,"thresholds"):
+            project_research_evidence(bad)
+
     def test_cli_parity_tampered_and_exclusive(self):
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp);m=root/"manifest.json";t=root/"table.json"

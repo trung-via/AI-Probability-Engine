@@ -123,6 +123,14 @@ def _ensemble(v, as_of):
 
 def _benchmark(v, as_of):
     _fields(v,"manifest prediction_sha256 labels released_at report_sha256 diagnostics_sha256 thresholds alert_threshold")
+    # The declaration is a contract even when there are no complete-case
+    # labels and triptych() will not be called. Mirror its grid validation.
+    thresholds=v["thresholds"]
+    _require(type(thresholds) in (list,tuple) and 0<len(thresholds)<=100 and
+             all(type(t) in (int,float) and 0<=t<=1 for t in thresholds) and
+             list(thresholds)==sorted(set(thresholds)),
+             "thresholds must be ordered unique finite probabilities")
+    _require(type(v["alert_threshold"]) in (int,float) and 0<=v["alert_threshold"]<=1,"invalid alert threshold")
     _past(v["released_at"],as_of)
     m=v["manifest"]
     _require(type(m) is dict and type(m.get("task")) is dict and m["task"].get("scope")=="SYNTHETIC_FIXTURE","only explicit offline synthetic benchmark supported")
@@ -153,7 +161,6 @@ def _benchmark(v, as_of):
     alerts={g:{arm:threshold_decision([p for p,y in pr],[y for p,y in pr],policy="THRESHOLD",
                                        threshold=v["alert_threshold"]) for arm,pr in arm_pairs.items()}
             for g,arm_pairs in pairs.items()}
-    _require(type(v["alert_threshold"]) in (int,float) and 0<=v["alert_threshold"]<=1,"invalid alert threshold")
     return {"scope":"SYNTHETIC_FIXTURE","prediction_sha256":v["prediction_sha256"],"report":report,
             "diagnostics":diagnostic,"threshold_alerts":alerts,"alert_threshold":v["alert_threshold"],
             "complete_case_rows":comparable,"note":"CORP/PAV is diagnostic; NO_ALERT independent; no test p adjustment"}
