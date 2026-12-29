@@ -149,8 +149,23 @@ def _validate_research_display(pair,result):
                     or catalog.get("model_probabilities")!={m:models[m] for m in RESEARCH_MODELS}):
                 raise ValueError("common catalog differs from bound research model values")
             history_n=pair.get("n")
-            if type(result.get("n")) is not int or history_n!=result["n"] or catalog.get("models")!=catalog_definitions(history_n,n):
+            if (type(result.get("n")) is not int or history_n!=result["n"]
+                    or fingerprint(catalog.get("models"))!=fingerprint(catalog_definitions(history_n,n))):
                 raise ValueError("common catalog definitions/fit counts differ from native sample")
+            def count(value,total):
+                nearest=round(value)
+                if not math.isclose(value,nearest,rel_tol=0,abs_tol=1e-9) or not 0<=nearest<=total:
+                    raise ValueError("common catalog impossible implied event count")
+                return nearest
+            positives=count(models["empirical"]*(history_n+2)-1,history_n)
+            recent_n=min(8,history_n)
+            recent_k=count(models["recent8_raw"]*(recent_n+2)-1,recent_n)
+            if not max(0,positives-(history_n-recent_n))<=recent_k<=min(positives,recent_n):
+                raise ValueError("recent count incompatible with full history")
+            if not fallback:
+                season_k=count(models["seasonal_doy_45"]*(n+4)-4*models["empirical"],n)
+                if not max(0,positives-(history_n-n))<=season_k<=min(positives,n):
+                    raise ValueError("season count incompatible with full history")
         if (type(selection.get("selection_n")) is not int or selection["selection_n"]!=(pair.get("calibration") or {}).get("n")):
             raise ValueError("selection count differs from native calibration block")
         valid=selection.get("validation") or {};native=pair.get("validation") or {}
