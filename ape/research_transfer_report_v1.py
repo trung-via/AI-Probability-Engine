@@ -71,7 +71,7 @@ def _valid_p(p):
 def _physical_key(row):
     # A revision, another caller ID or another spelling of the same instant
     # does not create a new physical task. Source/site/target remain distinct.
-    return tuple(row[k] for k in TARGET_SCOPE) + (
+    return tuple(row[k] for k in TARGET_SCOPE if k != "domain") + (
         _time(row["issue_at"]).astimezone(timezone.utc),)
 
 
@@ -80,8 +80,7 @@ def _native_scope(row):
     return (row["time_zone"] in ("UTC", "UTC_DATE_PROXY")
             and row["catalog_support"] in SUPPORTED_CATALOGS
             and i.utcoffset() == m.utcoffset() == timedelta(0)
-            and i.hour == i.minute == i.second == 0
-            and m.hour == m.minute == m.second == 0)
+            and i.hour == i.minute == i.second == 0)
 
 
 def _predictions(rows):

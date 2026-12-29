@@ -8,7 +8,7 @@ from ape.research_transfer_report_v1 import (
 
 def pair(i=1, domain="rain", *, p=.25, y=1):
     issue=datetime(2020,1,1,tzinfo=timezone.utc)+timedelta(days=i)
-    r=dict(task_id=f"{domain}-{i}",domain=domain,site="site",source_family="family",
+    r=dict(task_id=f"{domain}-{i}",domain=domain,site="site",source_family=f"family-{domain}",
            source_version="v1",source_sha256="a"*64,snapshot_sha256="b"*64,
            dependency_group="group",target_definition="binary",horizon_value=1,
            horizon_unit="day",time_zone="UTC",catalog_support="ELIGIBLE",issue_at=issue.isoformat(),
@@ -112,13 +112,15 @@ class TransferTests(unittest.TestCase):
         a["time_zone"]=b["time_zone"]="UTC_DATE_PROXY"
         a["catalog_support"]=b["catalog_support"]="ELIGIBLE_DATE_LEVEL_PROXY"
         self.assertEqual(score((a,b))["known"],1)
+        a["label_mature_at"]=b["label_mature_at"]="2020-01-04T04:37:11Z"
+        self.assertEqual(score((a,b))["known"],1)
         for k,v in (("time_zone","UTC"),("catalog_support","ELIGIBLE")):
             with self.assertRaisesRegex(ValueError,"LABEL_PROVENANCE_MISMATCH"):
                 compare_frozen([a],[{**b,k:v}],expected_freeze_sha256=freeze_predictions([a]))
 
     def test_physical_alias_and_distinct_site_target(self):
         r,z=pair()
-        for overrides in ({},{"source_version":"revised","source_sha256":"d"*64},
+        for overrides in ({},{"domain":"renamed"},{"source_version":"revised","source_sha256":"d"*64},
                           {"issue_at":"2020-01-02T07:00:00+07:00"}):
             a={**copy.deepcopy(r),"task_id":"alias",**overrides}
             with self.assertRaisesRegex(ValueError,"DUPLICATE_PHYSICAL_TASK"):
