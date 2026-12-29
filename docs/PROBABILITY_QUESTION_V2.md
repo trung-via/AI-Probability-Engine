@@ -107,3 +107,6 @@ Other grid cells, station terms, local-day mismatches, changed thresholds or
 horizons, current dates and residual qualifiers do not fall through to UTC
 weather semantics. Actual data pack and mature-history admission remain the
 responsibility of the existing downstream evaluator.
+
+## Opt-in untrusted semantic intent review (development)
+`--model-intent-review-in ENVELOPE.json --out NEW.json` accepts exactly `utterance`, `proposal` (`operation` SET/CANCEL/CLARIFY, `canonical_question` string), and `prior_dialogue` (null or validated active dialogue). It does not invoke a provider, access source data, accept job parameters or produce p. It reparses canonical SET syntax, presents prior-state hash, proposed event/window and per-field differences; even valid syntax is explicitly `PROPOSAL_REVIEW` with semantic grounding unverified, not READY or an active preview. Model-only cancellation is `CANCEL_REVIEW`, not state mutation. A cancelled prior cannot be resurrected. Human must restate/accept an exact canonical question through the existing deterministic preview/confirmation path; no automatic route to jobs. The P540 shadow validator and existing CLI/default unchanged. No fresh semantic quality claim from a structural test; no model provider is configured by this mode.
