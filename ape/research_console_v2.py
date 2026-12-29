@@ -900,27 +900,38 @@ def main(argv=None):
             show_dialogue(dialogue_turn(pending_dialogue,reply_var.get().strip()))
             reply_var.set("")
         except Exception:status.set("Invalid reply; no job.")
+    def proposal_context():
+        if controller.active or pending_dialogue is None or pending_preview is None:return None
+        raw_query=query.get("1.0","end")
+        if raw_query.strip()!=pending_preview["question"]:return None
+        return (pending_dialogue["state_id"],raw_query,reply_var.get())
     def export_proposal_request():
-        if controller.active or pending_dialogue is None:return
-        if query.get("1.0","end").strip()!=pending_preview["question"]:return
-        try:request=build_console_intent_request(utterance=reply_var.get(),dialogue=pending_dialogue)
+        context=proposal_context()
+        if context is None:return
+        try:request=build_console_intent_request(utterance=context[2],dialogue=pending_dialogue)
         except (ValueError,TypeError):status.set("Enter exact caller reply; no job.");return
         path=filedialog.asksaveasfilename(title="Export proposal-only model request (no model call)",defaultextension=".json",filetypes=[("JSON","*.json")])
         if not path:return
+        # Native modal file dialogs may run nested UI events. Never treat a
+        # selection made with old text/state as a request from the new state.
+        if proposal_context()!=context:
+            status.set("Caller text/state changed during file selection; no model input saved or job.");return
         try:persist_result(request,path)
         except (OSError,ValueError):status.set("Request not saved; no model call or job.");return
         status.set("MODEL INPUT EXPORTED locally / no model call or job")
     def open_proposal_review():
         nonlocal review_open,last_result
-        if controller.active or pending_dialogue is None:return
-        if query.get("1.0","end").strip()!=pending_preview["question"]:return
+        context=proposal_context()
+        if context is None:return
         # The file picker is an explicit review-only action. Do not change the
         # deterministic state or silently use a model-authored canonical text.
         path=filedialog.askopenfilename(title="Review only: select v2 proposal or bound response JSON",filetypes=[("JSON","*.json")])
         if not path:return
         review_open=True;last_result=None;submit_button.state(["disabled"])
+        if proposal_context()!=context:
+            status.set("Caller text/state changed during file selection; no review or job. Apply reply or Preview first.");return
         try:
-            result=review_console_proposal(path,utterance=reply_var.get(),dialogue=pending_dialogue)
+            result=review_console_proposal(path,utterance=context[2],dialogue=pending_dialogue)
         except (OSError,UnicodeError,ValueError,TypeError,RecursionError):
             show(answer,"PROPOSAL REJECTED - stale or invalid; no job.")
             show(receipt,"No review receipt. Use Apply reply or Preview to return to text authority.")
