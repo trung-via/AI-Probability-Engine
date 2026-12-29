@@ -1,0 +1,213 @@
+"""Offline historical evidence presentation. Pinned integrity is not provenance."""
+from collections import Counter
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
+import math
+from pathlib import Path
+import os
+import re
+import stat
+
+SCHEMA = "APE.HistoricalEvidenceBundle.v1"
+ARMS = tuple(f"A{i}" for i in range(8))
+DOMAINS = {
+    "energy": r"[A-Za-z0-9_-]+:\d{4}-\d{2}-\d{2}:peakq90",
+    "coastal": r"NOAA_COOPS:\d+:DAILY_MAX_GT_Q85:\d{4}-\d{2}-\d{2}",
+    "DOL_vintage": r"DOL-ICSA-SA-\d{4}-\d{2}-\d{2}:.+",
+    "rain": r"rain:\d{4}-\d{2}-\d{2}",
+    "geomag": r"geomag:\d{4}-\d{2}-\d{2}",
+}
+ROW_KEYS = set(ARMS) | {
+    "domain", "event_id", "site", "split", "source_version", "source_sha",
+    "label_version_sha", "cutoff", "available_at", "label_mature_at", "y",
+    "y_first", "y_revised", "decision", "reason", "availability_note", "extra",
+}
+RARE_ARMS = ("p_E", "p_A", "p_R", "p_B0", "p_B1", "p_D1", "p_D2", "p_B", "p_D")
+
+
+def _require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def _digest(value):
+    _require(isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None,
+             "invalid SHA256")
+    return value
+
+
+def _local_bytes(path, limit):
+    raw = str(path)
+    _require(not raw.startswith(("//", "\\\\")) and "://" not in raw, "local file required")
+    p = Path(os.path.abspath(path))
+    _require(not str(p).startswith(("//", "\\\\")), "network path refused")
+    if os.name == "nt":
+        import ctypes
+        _require(ctypes.windll.kernel32.GetDriveTypeW(str(p.anchor)) != 4, "network drive refused")
+        for part in p.parts[1:]:
+            _require(":" not in part and not re.fullmatch(
+                r"(?i)(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?", part.rstrip(" .")),
+                "device/stream refused")
+    # Inspect each lexical ancestor without resolving through an untrusted link.
+    # No reparse-point (including junction) traversal. Final open uses checked path.
+    for node in [*reversed(p.parents), p]:
+        info = node.lstat()
+        _require(not stat.S_ISLNK(info.st_mode) and not (
+            getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)),
+            "symbolic link/reparse refused")
+    _require(stat.S_ISREG(info.st_mode), "local regular file required")
+    with p.open("rb") as f:
+        b = f.read(limit+1)
+    _require(len(b) <= limit, "file exceeds evidence reader limit")
+    return b
+
+
+def _unique_object(items):
+    result = {}
+    for k, v in items:
+        _require(k not in result, "duplicate JSON field")
+        result[k] = v
+    return result
+
+
+def _json(raw):
+    def reject_constant(value):
+        raise ValueError("nonfinite JSON constant")
+    return json.loads(raw, object_pairs_hook=_unique_object, parse_constant=reject_constant)
+
+
+def _text(value, nullable=False):
+    if nullable and value is None:
+        return
+    _require(isinstance(value, str) and bool(value.strip()) and len(value) <= 2048, "invalid text")
+
+
+def _time(value, nullable=True):
+    if nullable and value is None:
+        return None
+    _require(isinstance(value, str), "invalid timestamp")
+    t = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    _require(t.tzinfo is not None and t.utcoffset() is not None, "timezone required")
+    return t
+
+
+def _prob(value):
+    _require(value is None or (type(value) in (int, float) and 0 <= value <= 1 and math.isfinite(value)),
+             "invalid probability")
+
+
+def _label(value):
+    _require(value is None or (type(value) is int and value in (0, 1)), "invalid label")
+
+
+def _row(r, now):
+    _require(isinstance(r, dict) and set(r) == ROW_KEYS, "invalid row schema")
+    domain = r["domain"]
+    _require(isinstance(domain, str) and domain in DOMAINS, "invalid domain")
+    eid = r["event_id"]
+    _require(isinstance(eid, str) and re.fullmatch(DOMAINS[domain], eid) is not None, "wrong domain/ID")
+    for k in ("site", "decision", "reason", "availability_note"):
+        _text(r[k])
+    if domain == "energy":
+        _require(eid.split(":")[0] == r["site"], "wrong site/ID")
+    if domain == "coastal":
+        _require(eid.split(":")[1] == r["site"], "wrong site/ID")
+    _text(r["source_version"], nullable=True)
+    for k in ("source_sha", "label_version_sha"):
+        if r[k] is not None:
+            _digest(r[k])
+    _require(r["split"] == ("historical_provenance_only" if domain == "DOL_vintage" else "held"), "invalid split")
+    event_day = datetime.strptime(re.search(r"\d{4}-\d{2}-\d{2}", eid).group(), "%Y-%m-%d").date()
+    _require(event_day <= now.date(), "future event ID")
+    cutoff = _time(r["cutoff"])
+    available = _time(r["available_at"])
+    maturity = _time(r["label_mature_at"])
+    for t in (cutoff, available, maturity):
+        _require(t is None or t <= now, "future timestamp")
+    _require(available is None or (cutoff is not None and available <= cutoff), "future availability")
+    # v1 legacy table has no independently verified publication status. A date alone is not proof.
+    status = "UNKNOWN" if available is None else "PROXY"
+    for k in ("y", "y_first", "y_revised"):
+        _label(r[k])
+    _require(isinstance(r["extra"], dict), "invalid supplemental object")
+    p = {k:r[k] for k in ARMS}
+    _require(all(p[k] is None for k in ("A2", "A6", "A7")), "unimplemented arm populated")
+    if domain in ("rain", "geomag"):
+        _require(all(v is None for v in p.values()), "rare domain common-arm forgery")
+        p.update({k:r["extra"].get(k) for k in RARE_ARMS})
+    if domain == "DOL_vintage":
+        _require(all(v is None for v in p.values()) and cutoff is None and r["y"] is None, "provenance-only forecast")
+    for v in p.values():
+        _prob(v)
+    _require(cutoff is not None or all(v is None for v in p.values()), "probability without cutoff")
+    # The old source has no portable per-row uncertainty or alert threshold. Do not invent them.
+    return {k:r[k] for k in ROW_KEYS if k not in set(ARMS)|{"extra"}} | {
+        "availability_status":status, "label_status":"UNKNOWN" if r["y"] is None else "OBSERVED_HISTORICAL",
+        "p":p, "p_before":p["A1"], "p_after":p["A3"], "uncertainty":None, "FN":None, "FP":None,
+        "arm_status":{a:("UNAVAILABLE" if v is None else "HISTORICAL_REPORTED") for a,v in p.items()},
+        "uncertainty_note":"No row-bound interval or alert threshold supplied by this schema",
+    }
+
+
+def _statistics(rows):
+    out = {}
+    for domain in sorted({r["domain"] for r in rows}):
+        cohort = [r for r in rows if r["domain"] == domain]
+        arms = {}
+        for arm in sorted({a for r in cohort for a in r["p"]}):
+            pairs = [(r["p"][arm], r["y"]) for r in cohort if r["p"][arm] is not None and r["y"] is not None]
+            diagnostic = None
+            if pairs:
+                diagnostic = {"threshold":.5, "TP":sum(p>=.5 and y==1 for p,y in pairs),
+                              "FN":sum(p<.5 and y==1 for p,y in pairs),
+                              "FP":sum(p>=.5 and y==0 for p,y in pairs),
+                              "TN":sum(p<.5 and y==0 for p,y in pairs)}
+            arms[arm] = {"n":len(pairs), "brier":math.fsum((p-y)**2 for p,y in pairs)/len(pairs) if pairs else None,
+                         "diagnostic_at_half_not_original_policy":diagnostic}
+        # Arm-specific summaries use known labels; explicitly align candidate and A1 for paired descriptions.
+        paired = {}
+        for arm in ARMS:
+            pairs = [(r["p"]["A1"],r["p"][arm],r["y"]) for r in cohort if
+                     r["p"]["A1"] is not None and r["p"][arm] is not None and r["y"] is not None]
+            paired[arm] = {"n":len(pairs), "mean_brier_delta_vs_A1":math.fsum(
+                (candidate-y)**2-(base-y)**2 for base,candidate,y in pairs)/len(pairs) if pairs else None}
+        # No pooled or comparative scientific inference.
+        out[domain] = {
+            "rows":len(cohort), "known_labels":sum(r["y"] is not None for r in cohort),
+            "missing_labels":sum(r["y"] is None for r in cohort),
+            "availability":dict(Counter(r["availability_status"] for r in cohort)),
+            "changed_p":sum(r["p_before"] is not None and r["p_after"] is not None and
+                            r["p_before"] != r["p_after"] for r in cohort),
+            "arms":arms, "paired_descriptive_vs_A1":paired, "FN":None, "FP":None, "uncertainty":None,
+            "score_scope":"Descriptive per-arm known-label subset; no pooling or comparative claim",
+        }
+    return out
+
+
+def read_bundle(manifest_path, expected_manifest_sha256, table_path):
+    """Read only explicit local manifest/table bytes, never trust a self-supplied pin."""
+    expected = _digest(expected_manifest_sha256)
+    manifest_bytes = _local_bytes(manifest_path, 65536)
+    _require(sha256(manifest_bytes).hexdigest() == expected, "manifest SHA mismatch")
+    m = _json(manifest_bytes)
+    _require(isinstance(m, dict) and set(m) == {"schema", "table_sha256", "table_bytes", "domain_counts"},
+             "invalid manifest schema")
+    _require(m["schema"] == SCHEMA, "unsupported schema version")
+    table_hash = _digest(m["table_sha256"])
+    _require(type(m["table_bytes"]) is int and 0 < m["table_bytes"] <= 16*1024*1024, "invalid table size")
+    counts = m["domain_counts"]
+    _require(isinstance(counts, dict) and counts and set(counts) <= set(DOMAINS) and
+             all(type(n) is int and n > 0 for n in counts.values()), "invalid domains/counts")
+    table_bytes = _local_bytes(table_path, 16*1024*1024)
+    _require(len(table_bytes) == m["table_bytes"] and sha256(table_bytes).hexdigest() == table_hash,
+             "table SHA/size mismatch")
+    raw_rows = _json(table_bytes)
+    _require(isinstance(raw_rows, list) and len(raw_rows) == sum(counts.values()), "table row count mismatch")
+    now = datetime.now(timezone.utc)
+    rows = [_row(r, now) for r in raw_rows]
+    _require(len({r["event_id"] for r in rows}) == len(rows), "duplicate event ID")
+    _require(dict(Counter(r["domain"] for r in rows)) == counts, "domain count mismatch")
+    return {"schema":SCHEMA, "status":"PINNED_HISTORICAL_ONLY_NOT_AUTHENTICATED",
+            "manifest_sha256":expected, "table_sha256":table_hash,
+            "statistics":_statistics(rows), "rows":rows}

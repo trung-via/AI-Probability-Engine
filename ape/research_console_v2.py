@@ -721,10 +721,34 @@ class ConsoleController:
             items.append((kind,value))
         return items
 
+def historical_bundle_text(result):
+    """One unchanged projection for CLI and the dedicated read-only GUI."""
+    return json.dumps(result, ensure_ascii=True, sort_keys=True, indent=2)
+
+
+def historical_bundle_gui(result):
+    import tkinter as tk
+    from tkinter import ttk
+    win = tk.Tk()
+    win.title("APE Research Console V2 - Historical evidence (read-only)")
+    win.geometry("1120x780")
+    ttk.Label(win, text="Pinned historical evidence; not source authentication or scientific acceptance.").pack(anchor="w")
+    frame = ttk.Frame(win)
+    frame.pack(fill="both", expand=True)
+    body = tk.Text(frame, wrap="none")
+    sb = ttk.Scrollbar(frame, command=body.yview)
+    body.configure(yscrollcommand=sb.set)
+    sb.pack(side="right", fill="y")
+    body.pack(side="left", fill="both", expand=True)
+    body.insert("1.0", historical_bundle_text(result))
+    body.configure(state="disabled")
+    win.mainloop()
+
+
 def main(argv=None):
     p=argparse.ArgumentParser(description=NOTICE)
-    p.add_argument("--data-dir",required=True)
-    p.add_argument("--job-dir",required=True)
+    p.add_argument("--data-dir")
+    p.add_argument("--job-dir")
     p.add_argument("--research-summary")
     p.add_argument("--historical-ledger",action="append",default=[],help="Explicit public historical Supervisor V2 ledger; never a prospective ledger.")
     p.add_argument("--mode",choices=("baseline","research","paired","paired_research"),default="baseline")
@@ -740,7 +764,31 @@ def main(argv=None):
     p.add_argument("--demo-question",help="Optional one-time local reproducible GUI demonstration.")
     p.add_argument("--result-out",help="Exclusive-create JSON receipt of the next GUI result.")
     p.add_argument("--exit-after-result",action="store_true",help="For unattended local smoke test only.")
+    p.add_argument("--bundle-manifest",help="Local historical evidence manifest")
+    p.add_argument("--bundle-pin",help="Independently supplied SHA256 of exact manifest bytes")
+    p.add_argument("--bundle-table",help="Local historical evidence table")
+    p.add_argument("--bundle-cli",action="store_true",help="Print historical bundle instead of opening read-only GUI")
     a=p.parse_args(argv)
+    bundle=(a.bundle_manifest,a.bundle_pin,a.bundle_table)
+    if any(v is not None for v in bundle) or a.bundle_cli:
+        if (not all(bundle) or a.data_dir is not None or a.job_dir is not None or
+                a.question is not None or a.research_summary is not None or a.historical_ledger or
+                a.freeze_ref is not None or a.reply or a.read_only or a.intent_review_in is not None or
+                a.intent_request_out is not None or a.dialogue_preview_only or a.review_utterance is not None or
+                a.demo_question is not None or a.result_out is not None or a.exit_after_result or a.mode!="baseline"):
+            p.error("bundle reader requires all three independent local inputs and no other mode")
+        from .historical_evidence import read_bundle
+        try:
+            result=read_bundle(*bundle)
+        except (OSError, UnicodeError, ValueError, TypeError, RecursionError, OverflowError):
+            p.error("invalid or unavailable pinned historical evidence bundle")
+        if a.bundle_cli:
+            print(historical_bundle_text(result))
+        else:
+            historical_bundle_gui(result)
+        return
+    if a.data_dir is None or a.job_dir is None:
+        p.error("--data-dir and --job-dir required outside bundle reader")
     if a.exit_after_result and not a.demo_question: p.error("--exit-after-result requires --demo-question")
     if a.result_out and Path(a.result_out).exists():p.error("result-out already exists")
     if a.intent_review_in is not None or a.intent_request_out is not None or a.dialogue_preview_only:

@@ -906,6 +906,18 @@ def review_model_intent_v2(envelope):
     if not binding:
         body.update(status="BLOCKED_STALE_STATE",reason="EXPECTED_PRIOR_STATE_ID_MISMATCH",
                     proposed_event=None,target_window=None,field_deltas=[])
+    # The model may propose a syntactically valid canonical event by choosing
+    # a missing source role or aggregation itself. When the existing text
+    # parser can specifically identify either ambiguity in the actual user
+    # question, request clarification instead of displaying a chosen event.
+    # This is a narrow negative check, not semantic grounding: unsupported or
+    # differently phrased text still follows the untrusted review-only path.
+    if body["status"]=="PROPOSAL_REVIEW":
+        source=parse_question(utterance)
+        if source["status"]=="CLARIFY" and source["reason"] in (
+                "ORIGIN_OR_FIRST_TARGET_DATE_REQUIRED","AGGREGATION_REQUIRED"):
+            body.update(status="CLARIFY",reason=source["reason"],
+                        proposed_event=None,target_window=None,field_deltas=[])
     rows=envelope["field_evidence"]
     if type(rows) is not list or len(rows)>64:raise ValueError("invalid field evidence list")
     expected_fields={x["field"] for x in body["field_deltas"]}

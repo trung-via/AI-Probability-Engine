@@ -21,3 +21,39 @@ For an explicit continuation, the optional research freeze field is JSON, not a 
 Default baseline remains unchanged. Choose `paired` explicitly in GUI or CLI (`--question QUESTION --mode paired`); this calls the same receipt-bound paired evaluator, never a transfer benchmark or extra scheduler. It presents p_baseline and p_candidate for the same event, origin, horizon and historical source, with null reason if unavailable. Numeric display verifies finite range, baseline parity, exact event fingerprint and native receipt/checkpoint. Memory and calibration provenance are shown in shared evaluator JSON; separate read-only ledger snapshot verifies only native receipt and does not claim the candidate p is a separately persisted native result. Manual summaries are not verified evidence. `--reply TEXT` (repeatable) or GUI short-reply control uses the shared dialogue API; a changed question requires a new exact confirmation via current dialogue state. Stale or cancelled dialogue cannot start any job. GUI and CLI share the evaluator; read-status retains prior submitted intent.
 ## P420 REAL38 explicit research selection
 Baseline, historical paired comparator, and transfer modes remain unchanged. Opt-in mode `paired_research` delegates once to the receipt-bound query evaluator with research selection enabled. It shows empirical p, uncalibrated recent8, calibrated recent8, selected model/p with explicit reason, Memory called/not-called and changed/unchanged, OOS Brier adverse warning and source/proxy lag. No candidate default promotion. Pair and additive selection/route digests are checked independently for event, source, cutoff, horizon and terminal receipt; selection availability cannot exceed cutoff. OFF/ON Memory comparison retains the same history and native comparator probabilities. Missing inputs return null and explicit reason. For supported HCMC ERA5 grid weekly historical rain, ICT local midnight is +07, not UTC midnight, and a daily-model candidate remains unavailable rather than fabricated. Verified ledger snapshot remains native evidence, not a separately persisted selection/Memory projection. Manual text stays unverified.
+
+## P1200 offline pinned historical evidence table (opt-in)
+Supply three separate trusted local inputs (the expected manifest hash must be pinned
+independently, not copied from an untrusted manifest). GUI shows the same read-only
+JSON as the CLI, without invoking the question evaluator or opening any ledger:
+
+```powershell
+python -m ape.research_console_v2 --bundle-manifest C:\path\manifest.json --bundle-pin INDEPENDENT_SHA256 --bundle-table C:\path\events.json --bundle-cli
+```
+
+Omit --bundle-cli to open a dedicated disabled-text GUI. Do not combine with any
+existing question/proposal/demo/summary options. The default Console behavior is
+unchanged. No URL retrieval, job, token or forecast ledger writes.
+
+Manifest schema APE.HistoricalEvidenceBundle.v1 contains exactly schema,
+table_sha256 (lowercase SHA256 of exact file bytes), table_bytes, and domain_counts
+(object keyed by domain). Version 1 supports the P1100 historical evidence row
+schema (energy, coastal, DOL_vintage, rain, geomag); its exact row fields are in
+ape.historical_evidence. It refuses wrong hashes, duplicates, malformed IDs or
+domain bindings, future cutoffs/availability, missing mandatory fields, probabilities
+outside [0,1], and populated unavailable A2/A6/A7. Null labels remain UNKNOWN,
+not negative events. Legacy rows have no independently verified vintage time:
+missing availability is UNKNOWN; supplied dates alone are at most PROXY. Source
+hash/version may be null; this is not source authentication. For DOL provenance-only
+rows and rare-event studies do not infer common-arm probabilities. Named rare-event
+probabilities remain distinct. Actual FN/FP and intervals stay null when thresholds or
+uncertainty evidence are absent. Separately, a clearly labeled diagnostic at p >= .5
+counts TP/FN/FP/TN on each arm's known labels, not the original alert policy. The
+A1 matched subset delta is descriptive, not scientific acceptance. Energy regions
+are generic safe ID tokens bound to the site, with legacy peakq90 event semantics;
+coastal station IDs must match the site. Version 1 is not a universal future
+P1200 format. Local path links/reparse points, network drives and device paths
+are refused. Statistics are descriptive per domain and per arm
+on rows with both p and y; no pooled or comparative inference. The hash pin proves
+integrity relative to caller trust, not scientific validity. No raw evidence files
+should be committed.
