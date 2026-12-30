@@ -740,6 +740,13 @@ def historical_bundle_gui(result):
         ttk.Label(win, text=(f"Versions: {sum(v['record_counts'].values())} | Cutoff queries: {len(v['queries'])} | "
                              f"Delayed views: {len(e['views'])} | Matched: {b['complete_case']}/{b['requested']} | "
                              "Ensemble/benchmark: SYNTHETIC FIXTURE")).pack(anchor="w")
+        if "source_audit" in result:
+            a=result["source_audit"]; c=a["declared_strict_counts"]
+            ttk.Label(win,text=(f"Source audit {a['scope']} | Declared strict: published {c['AS_PUBLISHED']}/4 "
+                                f"observed {c['AS_OBSERVED']}/4 | Archive-bound {c['AS_PUBLIC_BY_ARCHIVE_BOUND']}/4 | Reader-authenticated 0/4")).pack(anchor="w")
+            for row in a["rows"]:
+                d=row["decisions"]; n=row["source_id"]; h=row["content_sha_short"]
+                ttk.Label(win,text=f"{n} | {h} | Published: {d['AS_PUBLISHED']['reason']} | Archive: {d['AS_PUBLIC_BY_ARCHIVE_BOUND']['reason']}").pack(anchor="w")
     frame = ttk.Frame(win)
     frame.pack(fill="both", expand=True)
     body = tk.Text(frame, wrap="none")
