@@ -15,6 +15,8 @@ from .historical_evidence import _local_bytes, _json, _digest, _require
 
 SCHEMA = "APE.ResearchEvidenceBundle.v2"
 MANIFEST = "APE.ResearchEvidenceBundleManifest.v2"
+VERSION_VIEW_SCHEMA = "APE.VersionedEvidenceView.v1"
+VERSION_VIEW_MANIFEST = "APE.VersionedEvidenceViewManifest.v1"
 LIMIT = 16 * 1024 * 1024
 
 def _fields(obj, keys):
@@ -312,16 +314,42 @@ def project_research_evidence(body):
         result["delayed_display"]=_p1600_delayed_display(result["ensemble"],result["benchmark"])
     return {**result,"projection_sha256":fingerprint(result)}
 
-def read_research_evidence(manifest_path, expected_manifest_sha256, table_path):
+def project_versioned_evidence_view(body):
+    """Read only the declared version timeline; not a full research bundle."""
+    _fields(body,"schema as_of versioned source_receipts")
+    _require(body["schema"]==VERSION_VIEW_SCHEMA,"unsupported versioned evidence view schema")
+    as_of=utc(body["as_of"])
+    _require(as_of<=datetime.now(timezone.utc),"future evidence snapshot")
+    result={"schema":VERSION_VIEW_SCHEMA,"status":"PINNED_VERSIONED_VIEW_READ_ONLY_NOT_AUTHENTICATED",
+            "as_of":body["as_of"],"source_receipts":_source_receipts(body["source_receipts"]),
+            "versioned":_versions(body["versioned"],as_of),
+            "available_sections":["versioned"],
+            "unavailable_sections":["ensemble","benchmark","worksheet","source_audit","delayed_display"],
+            "formal_gate_advanced":False,"probability":None,"probability_issued":False,
+            "default_changed":False,"job_created":False}
+    return {**result,"projection_sha256":fingerprint(result)}
+
+
+def _read_pinned_evidence(manifest_path, expected_manifest_sha256, table_path, manifest_schema, project):
     digest=_digest(expected_manifest_sha256)
     mraw=_local_bytes(manifest_path,65536)
     _require(sha256(mraw).hexdigest()==digest,"manifest SHA mismatch")
     m=_json(mraw)
     _fields(m,"schema table_sha256 table_bytes")
-    _require(m["schema"]==MANIFEST and type(m["table_bytes"]) is int and
+    _require(m["schema"]==manifest_schema and type(m["table_bytes"]) is int and
              0<m["table_bytes"]<=LIMIT,"invalid research evidence manifest")
     raw=_local_bytes(table_path,LIMIT)
     _require(len(raw)==m["table_bytes"] and sha256(raw).hexdigest()==_digest(m["table_sha256"]),
              "research evidence SHA/size mismatch")
-    result=project_research_evidence(_json(raw))
+    result=project(_json(raw))
     return {**result,"manifest_sha256":digest,"table_sha256":m["table_sha256"]}
+
+
+def read_research_evidence(manifest_path, expected_manifest_sha256, table_path):
+    return _read_pinned_evidence(manifest_path, expected_manifest_sha256, table_path,
+                                 MANIFEST, project_research_evidence)
+
+
+def read_versioned_evidence_view(manifest_path, expected_manifest_sha256, table_path):
+    return _read_pinned_evidence(manifest_path, expected_manifest_sha256, table_path,
+                                 VERSION_VIEW_MANIFEST, project_versioned_evidence_view)

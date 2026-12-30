@@ -1,6 +1,8 @@
 import io
 import json
 import tempfile
+import sys
+from unittest.mock import MagicMock, patch
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
 from copy import deepcopy
@@ -13,9 +15,12 @@ from ape.versioned_evidence import VersionRecord
 from ape.expert_ensemble_v1 import OfflineExpertEnsemble
 from ape.ape2_benchmark import freeze_predictions,evaluate_frozen
 from ape.ape2_diagnostics import triptych
-from ape.research_evidence_v2 import project_research_evidence, SCHEMA, MANIFEST
+from ape.research_evidence_v2 import (
+    project_research_evidence, SCHEMA, MANIFEST, VERSION_VIEW_SCHEMA, VERSION_VIEW_MANIFEST,
+    project_versioned_evidence_view, read_versioned_evidence_view,
+)
 from ape.historical_evidence import read_research_evidence_bundle
-from ape.research_console_v2 import main
+from ape.research_console_v2 import main, historical_bundle_gui, historical_bundle_text
 
 def fixture():
     source="Synthetic";series="fixture";site="test-site"
@@ -153,6 +158,152 @@ class ResearchEvidenceV2Tests(unittest.TestCase):
             self.assertEqual(len(t.read_bytes()),len(raw))
             with redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):main(args)
             self.assertEqual({p.name for p in root.iterdir()},{"manifest.json","table.json"})
+
+class VersionedEvidenceViewTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root=Path(self.temp.name)
+        self.manifest=self.root/"manifest.json"
+        self.table=self.root/"table.json"
+
+    def view(self):
+        b=fixture()
+        return dict(schema=VERSION_VIEW_SCHEMA, as_of=b["as_of"], versioned=b["versioned"],
+                    source_receipts=b["source_receipts"])
+
+    def seal(self, body, manifest_schema=VERSION_VIEW_MANIFEST, *, raw=None, **changes):
+        if raw is None:raw=canonical_json(body).encode()
+        self.table.write_bytes(raw)
+        m=dict(schema=manifest_schema,table_bytes=len(raw),table_sha256=sha256(raw).hexdigest())
+        m.update(changes)
+        mraw=canonical_json(m).encode();self.manifest.write_bytes(mraw)
+        self.pin=sha256(mraw).hexdigest()
+        return ["--ape2-manifest",str(self.manifest),"--ape2-table",str(self.table),"--ape2-pin",self.pin]
+
+    def read(self):
+        return read_versioned_evidence_view(self.manifest,self.pin,self.table)
+
+    def assert_cli_refused(self,args):
+        with redirect_stderr(io.StringIO()),redirect_stdout(io.StringIO()),self.assertRaises(SystemExit) as caught:
+            main(args)
+        self.assertEqual(caught.exception.code,2)
+
+    def test_versioned_projection_cli_gui_exact_no_other_effects(self):
+        b=self.view();args=self.seal(b)+["--ape2-version-only"]
+        result=self.read()
+        old=project_research_evidence(fixture())
+        self.assertEqual(result["versioned"],old["versioned"])
+        self.assertEqual(result["available_sections"],["versioned"])
+        self.assertEqual(set(result["unavailable_sections"]),{"ensemble","benchmark","worksheet","source_audit","delayed_display"})
+        self.assertTrue(all(k not in result for k in result["unavailable_sections"]))
+        self.assertEqual(result["status"],"PINNED_VERSIONED_VIEW_READ_ONLY_NOT_AUTHENTICATED")
+        self.assertEqual(result["versioned"]["independently_verified_records"],0)
+        self.assertEqual(result["versioned"]["publication_status_scope"],"DECLARED_SOURCE_EVIDENCE_NOT_AUTHENTICATED")
+        self.assertIsNone(result["probability"])
+        for k in ("formal_gate_advanced","probability_issued","default_changed","job_created"):
+            self.assertIs(result[k],False)
+        self.assertEqual(result["projection_sha256"],fingerprint({k:v for k,v in result.items() if k not in ("projection_sha256","manifest_sha256","table_sha256")}))
+        before={p.name:p.read_bytes() for p in self.root.iterdir()}
+        with redirect_stdout(io.StringIO()) as out:main(args+["--ape2-cli"])
+        self.assertEqual(out.getvalue(),historical_bundle_text(result)+"\n")
+        with patch("ape.research_console_v2.historical_bundle_gui") as gui:main(args)
+        gui.assert_called_once_with(result)
+        # No display/server necessary: exercise actual GUI widget construction
+        # and verify it receives the same read-only text and distinct summary.
+        tk=MagicMock(); tk.ttk=MagicMock()
+        with patch.dict(sys.modules,{"tkinter":tk,"tkinter.ttk":tk.ttk}):historical_bundle_gui(result)
+        tk.Tk.return_value.title.assert_called_once_with("APE 2.0 Research Console - Versioned evidence (read-only)")
+        self.assertTrue(any("Ensemble/benchmark: not supplied" in c.kwargs.get("text","") for c in tk.ttk.Label.call_args_list))
+        tk.Text.return_value.insert.assert_called_once_with("1.0",historical_bundle_text(result))
+        tk.Text.return_value.configure.assert_any_call(state="disabled")
+        self.assertEqual(before,{p.name:p.read_bytes() for p in self.root.iterdir()})
+
+    def test_cross_mode_and_all_other_input_modes_refused(self):
+        args=self.seal(self.view())
+        self.assert_cli_refused(args+["--ape2-cli"])
+        for conflict in (["--bundle-cli"],["--bundle-pin","a"*64],["--job-dir",str(self.root/"jobs")],
+                         ["--data-dir",str(self.root)],["--question","x"],["--read-only"],
+                         ["--research-summary","x"],["--historical-ledger","x"],["--freeze-ref","x"],
+                         ["--reply","x"],["--intent-review-in","x"],["--intent-request-out","x"],
+                         ["--dialogue-preview-only"],["--review-utterance","x"],
+                         ["--demo-question","x"],["--result-out",str(self.root/"out")],
+                         ["--exit-after-result"],["--mode","research"]):
+            with self.subTest(conflict=conflict):self.assert_cli_refused(args+["--ape2-version-only","--ape2-cli"]+conflict)
+        self.assert_cli_refused(["--ape2-version-only"])
+        self.assert_cli_refused(["--ape2-version-only","--ape2-manifest",str(self.manifest)])
+        full=fixture();args=self.seal(full,MANIFEST)
+        with redirect_stdout(io.StringIO()) as out:main(args+["--ape2-cli"])
+        self.assertIn("benchmark",json.loads(out.getvalue()))
+        self.assert_cli_refused(args+["--ape2-version-only","--ape2-cli"])
+        args=self.seal(full,VERSION_VIEW_MANIFEST)
+        self.assert_cli_refused(args+["--ape2-version-only","--ape2-cli"])
+        old_partial=self.view();old_partial["schema"]=SCHEMA;args=self.seal(old_partial,MANIFEST)
+        self.assert_cli_refused(args+["--ape2-cli"])
+        self.assert_cli_refused(args+["--ape2-version-only","--ape2-cli"])
+        self.assertEqual({p.name for p in self.root.iterdir()},{"manifest.json","table.json"})
+
+    def test_resealed_semantic_mutations_future_duplicate_and_false_provenance(self):
+        b=self.view();mutants=[]
+        for field,value in (("schema","unknown"),("ensemble",None),("benchmark",{}),("probability",.9),
+                            ("independently_verified_records",2),("as_of","2999-01-01T00:00:00Z"),
+                            ("source_receipts",[])):
+            q=deepcopy(b);q[field]=value;mutants.append(q)
+        for field in b:
+            q=deepcopy(b);q.pop(field);mutants.append(q)
+        q=deepcopy(b);q["versioned"]["records"][0]["value"]=99;mutants.append(q)
+        q=deepcopy(b);q["versioned"]["records"].append(q["versioned"]["records"][0]);mutants.append(q)
+        q=deepcopy(b);q["versioned"]["queries"].append(q["versioned"]["queries"][0]);mutants.append(q)
+        q=deepcopy(b);q["versioned"]["queries"][0]["cutoff"]="2024-03-01T00:00:00Z";mutants.append(q)
+        q=deepcopy(b);q["versioned"]["records"][0]["published_at"]=None;mutants.append(q)
+        q=deepcopy(b);q["versioned"]["independently_verified_records"]=2;mutants.append(q)
+        q=deepcopy(b);q["source_receipts"].append(q["source_receipts"][0]);mutants.append(q)
+        for i,q in enumerate(mutants):
+            with self.subTest(i=i):
+                args=self.seal(q)
+                with self.assertRaises(ValueError):self.read()
+                self.assert_cli_refused(args+["--ape2-version-only","--ape2-cli"])
+        # Caller can assert a published timestamp, but cannot manufacture
+        # external authentication, authorization, prediction or benchmark.
+        forged=deepcopy(b);fields={k:v for k,v in forged["versioned"]["records"][0].items() if k!="record_fingerprint"}
+        fields["published_at"]="2024-01-01T12:00:00Z"
+        r=VersionRecord(**fields)
+        forged["versioned"]["records"][0]=asdict(r)|{"record_fingerprint":r.fingerprint}
+        forged["versioned"]["queries"].append({"key":list(r.key),"cutoff":"2024-01-01T18:00:00Z"})
+        forged["source_receipts"][0]["description"]="caller says independently verified"
+        self.seal(forged);res=self.read()
+        self.assertEqual(res["versioned"]["independently_verified_records"],0)
+        query=res["versioned"]["queries"][-1]
+        self.assertTrue(query["queries"]["AS_PUBLISHED"]["eligible_for_as_of"])
+        self.assertFalse(query["queries"]["AS_OBSERVED"]["eligible_for_as_of"])
+        self.assertEqual(query["source_authentication"],"CALLER_DECLARED_NOT_INDEPENDENTLY_VERIFIED")
+        self.assertIsNone(res["probability"]);self.assertFalse(res["probability_issued"])
+
+    def test_manifest_hash_size_path_and_malformed_json_refused(self):
+        b=self.view();args=self.seal(b)
+        bad=[(self.manifest,"f"*64,self.table),(self.manifest,self.pin,"https://example.invalid/x"),
+             ("//example.invalid/share",self.pin,self.table)]
+        for x in bad:
+            with self.subTest(x=x),self.assertRaises(ValueError):read_versioned_evidence_view(*x)
+        raw=self.table.read_bytes();self.table.write_bytes(raw[:-1]+b" ")
+        self.assert_cli_refused(args+["--ape2-version-only","--ape2-cli"])
+        for changes in ({"table_bytes":1},{"table_bytes":True},{"table_bytes":16*1024*1024+1},
+                        {"table_sha256":"f"*64},{"schema":"unsupported"},{"extra":None}):
+            with self.subTest(changes=changes):
+                args=self.seal(b,**changes);self.assert_cli_refused(args+["--ape2-version-only","--ape2-cli"])
+        for raw in (b'{"schema":"A","schema":"B"}', b'{"bad":NaN}',b'not json'):
+            args=self.seal(b,raw=raw);self.assert_cli_refused(args+["--ape2-version-only","--ape2-cli"])
+
+    def test_local_symlink_refused_if_available(self):
+        self.seal(self.view());link=self.root/"table-link.json"
+        try:link.symlink_to(self.table)
+        except (OSError,NotImplementedError):
+            # Windows unprivileged creation may not be available; network path
+            # refusal is still exercised in the always-run test above.
+            self.skipTest("local symlink creation unavailable")
+        with self.assertRaisesRegex(ValueError,"symbolic link/reparse"):
+            read_versioned_evidence_view(self.manifest,self.pin,link)
+
 
 if __name__=="__main__":
     unittest.main()
