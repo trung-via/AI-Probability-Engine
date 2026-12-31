@@ -113,3 +113,26 @@ integrity relative to a supplied pin, not external authenticity.
 No implicit discovery, source authentication, job, label fetch, model
 default, scorer, release, forecast or schedule change. For an actual run,
 retain caller pins, raw evidence, GUI/CLI projection and tamper rejection.
+
+## NEXT76 pinned KDEN retrospective temperature description (explicit opt-in)
+
+Use the independently verified local raw archive pin (not a fresh download or a
+hash derived from the unchecked file). Both questions are returned together:
+
+    python -m ape.research_console_v2 --kden-raw PATH --kden-pin INDEPENDENT_RAW_SHA256 --kden-cli
+
+Omit `--kden-cli` for the native Tk read-only cards and identical JSON body.
+Optional `--question` accepts either exact Vietnamese question displayed in the
+result. Other modes, jobs, ledger, data-dir, live queries and output write options
+are refused. This narrow NEXT76 reader parses the observed 112-byte layout,
+station 03017/KDEN/DEN and LST UTC-7 with a separate UTC HHMM check. No general
+archive-layout claim. It computes only (2022-05-15 12Z, 2022-05-16 06Z] endpoints;
+1,080 candidate minutes and four required preceding minutes, never future values.
+Only dry-bulb temperature is used (blank dew or precipitation does not disqualify it).
+Temperature-identical duplicates are counted as consensus, conflicting or
+invalid temperature and missing minutes exclude affected windows. All ties and
+five integer values per tie are returned. An observed maximum is descriptive on
+valid windows only, 0 is distinct from null, and the probability remains null
+because source integers cannot establish the standard native ASOS Tmax label,
+threshold and corresponding predictive distribution. No scorer, scientific
+acceptance, issuance, default or schedule change.

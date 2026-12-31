@@ -755,6 +755,20 @@ def historical_bundle_gui(result):
         v=result["versioned"]
         ttk.Label(win,text=(f"Versions: {sum(v['record_counts'].values())} | Cutoff queries: {len(v['queries'])} | "
                             "Independently authenticated: 0 | Ensemble/benchmark: not supplied")).pack(anchor="w")
+    if result.get("schema") == "APE.KDENHistoricalDescription.v1":
+        win.title("APE Research Console - KDEN historical description (read-only)")
+        pair = ttk.Frame(win); pair.pack(fill="x", padx=12, pady=12)
+        for key, value in (("description", result["description"]["maximum_f"]), ("probability", result["probability"]["p"])):
+            block = ttk.Frame(pair); block.pack(side="left", fill="both", expand=True, padx=8)
+            item = result[key]
+            ttk.Label(block, text=item["question"], wraplength=490, font=("Segoe UI", 12)).pack(anchor="w")
+            answer = (f"{value} °F" if value is not None else "null") if key == "description" else "p = null"
+            ttk.Label(block, text=answer, font=("Segoe UI", 20)).pack(anchor="w")
+            ttk.Label(block, text=item.get("scope_vi", item.get("reason_vi")), wraplength=490).pack(anchor="w")
+        ttk.Label(win, text=f"KDEN | UTC 2022-05-15 12:00 → 2022-05-16 06:00 | {result['valid_windows']}/{result['expected_endpoints']} cửa sổ | °F").pack(anchor="w", padx=12)
+        ttk.Label(win, text=result["source"], wraplength=1080).pack(anchor="w", padx=12)
+        ttk.Label(win, text="SHA256: " + result["raw_sha256"], wraplength=1080).pack(anchor="w", padx=12)
+        ttk.Label(win, text=result["limitations_vi"], wraplength=1080).pack(anchor="w", padx=12)
     if label_sensitivity:
         for release, score in result["scores"].items():
             ttk.Label(win, text=(f"{release} | {score['role']} | Matched: {score['matched']} | "
@@ -792,6 +806,9 @@ def main(argv=None):
     p.add_argument("--demo-question",help="Optional one-time local reproducible GUI demonstration.")
     p.add_argument("--result-out",help="Exclusive-create JSON receipt of the next GUI result.")
     p.add_argument("--exit-after-result",action="store_true",help="For unattended local smoke test only.")
+    p.add_argument("--kden-raw",help="Explicit local NEXT76 KDEN Page2 raw archive")
+    p.add_argument("--kden-pin",help="Independently obtained raw SHA256")
+    p.add_argument("--kden-cli",action="store_true",help="Print the read-only historical KDEN description and probability limitation")
     p.add_argument("--bundle-manifest",help="Local historical evidence manifest")
     p.add_argument("--bundle-pin",help="Independently supplied SHA256 of exact manifest bytes")
     p.add_argument("--bundle-table",help="Local historical evidence table")
@@ -807,6 +824,26 @@ def main(argv=None):
     a=p.parse_args(argv)
     bundle=(a.bundle_manifest,a.bundle_pin,a.bundle_table)
     ape2=(a.ape2_manifest,a.ape2_pin,a.ape2_table)
+    if a.kden_raw is not None or a.kden_pin is not None or a.kden_cli:
+        if (not a.kden_raw or not a.kden_pin or any(v is not None for v in bundle + ape2) or
+                a.bundle_cli or a.ape2_cli or a.ape2_version_only or a.ape2_label_sensitivity or a.ape2_cohort_pin is not None or
+                a.data_dir is not None or a.job_dir is not None or a.research_summary is not None or a.historical_ledger or
+                a.freeze_ref is not None or a.reply or a.read_only or a.intent_review_in is not None or a.intent_request_out is not None or
+                a.dialogue_preview_only or a.review_utterance is not None or a.demo_question is not None or a.result_out is not None or
+                a.exit_after_result or a.mode != "baseline"):
+            p.error("KDEN requires explicit raw and independent SHA256; no other mode")
+        from .historical_evidence import read_kden_description, KDEN_DESCRIPTION, KDEN_PROBABILITY
+        if a.question is not None and a.question not in (KDEN_DESCRIPTION, KDEN_PROBABILITY):
+            p.error("KDEN supports only the two explicit historical questions")
+        try:
+            result = read_kden_description(a.kden_raw, a.kden_pin)
+        except (OSError, UnicodeError, ValueError, TypeError, OverflowError):
+            p.error("invalid or unavailable pinned KDEN archive")
+        if a.kden_cli:
+            print(historical_bundle_text(result))
+        else:
+            historical_bundle_gui(result)
+        return
     if any(v is not None for v in ape2) or a.ape2_cli or a.ape2_version_only or a.ape2_label_sensitivity or a.ape2_cohort_pin is not None:
         if (not all(ape2) or a.ape2_label_sensitivity!=(a.ape2_cohort_pin is not None) or any(v is not None for v in bundle) or a.bundle_cli or
                 a.data_dir is not None or a.job_dir is not None or
