@@ -229,3 +229,22 @@ short form beginning "Xác suất số ca nhập viện do cúm đã xác nhận
 Death wording, mismatch, GE/negation and unsupported conditions do not
 produce a bracket. No source lookup, model fitting, exact p, job, forecast
 issuance or ordinary question route. Original ECDC view/grammar unchanged.
+
+#### Explicit historical GUI case selector (NEXT93)
+For two to eight already acquired, independently pinned local case
+attachments, repeat the GUI-only option --ape2-case with five arguments:
+ADAPTER MANIFEST PIN TABLE RAW (ADAPTER is ecdc or flusight). Example:
+python -m ape.research_console_v2 --ape2-case ecdc ecdc-manifest.json <pin-E> ecdc-table.json ecdc-raw.csv --ape2-case flusight flu-manifest.json <pin-F> flu-table.json flu-raw.csv
+
+Each attachment is verified by its existing reader before the window opens;
+invalid/crossed/duplicate logical case tuples fail closed. No registry,
+bundle file, directory scan, source lookup or persistence. Initially no
+case is selected and query entry/button are disabled. Select explicitly
+in the read-only combo: the pinned model, location, date/unit, commit and
+cutoff are displayed; switching clears the old entry and answer and shows
+the source-specific template. Then enter and submit a new question. A
+different case named by the question does not switch attachments. Missing
+case remains UNKNOWN. Each answer derives only from the selected in-memory
+parent with unchanged provenance; no raw reread, job, exact p, forecast or
+promotion. This mode cannot be combined with any ordinary, one-case,
+bundle, KDEN or other CLI mode. Existing single-case use is unchanged.
