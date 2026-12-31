@@ -136,3 +136,42 @@ valid windows only, 0 is distinct from null, and the probability remains null
 because source integers cannot establish the standard native ASOS Tmax label,
 threshold and corresponding predictive distribution. No scorer, scientific
 acceptance, issuance, default or schedule change.
+
+### Historical quantile view (opt-in, NEXT86)
+The Console can read one archived EuroCOVIDhub-ensemble CSV case (reported
+weekly deaths, two-week horizon) with a separate
+`APE.HistoricalQuantileView.v1` table and
+`APE.HistoricalQuantileViewManifest.v1` manifest. The independent manifest
+SHA256 binds the table; the table binds the exact local raw CSV bytes and Git
+blob, declared model/commit/path, historical case, query and cutoff. For
+example, use the same read-only CLI/GUI renderer with:
+
+```
+python -m ape.research_console_v2 --ape2-manifest manifest.json --ape2-pin <manifest-sha256> --ape2-table table.json --ape2-quantile-view --ape2-quantile-raw archive.csv --ape2-cli
+```
+
+Remove `--ape2-cli` for the dedicated read-only GUI. No other mode flags,
+score, job, default change, ledger or new forecast are permitted. The
+reader accepts only declared archive-commit chronology as a proxy, not
+independent publication proof. Complete, ordered 23-point nonnegative
+quantile grids are required for a matched case; absent cases have UNKNOWN
+grid/bracket, not zero probability. The strict-GT bracket is conditional on
+generalized-inverse quantile semantics (rounding/conventions may limit it);
+no interpolation and the ordinary probability field stays null.
+The table uses exactly `schema`, `scope` (HISTORICAL_RESEARCH_ONLY),
+`as_of`, `source`, `case`, and `query`. Source keys are `provider`
+(European COVID-19 Forecast Hub), `archive`
+(european-modelling-hubs/covid19-forecast-hub-europe_archive), `model`
+(EuroCOVIDhub-ensemble), `license` (CC-BY-4.0), `commit`, `git_blob`,
+`raw_sha256`, `raw_bytes`, `source_url`, `selected_commit_author_at`,
+`selected_commit_committed_at`, `observed_receipt_at`, `availability_basis`
+(ARCHIVE_COMMIT_TIME_PROXY), and `evidence_ref_sha256` (caller-declared
+receipt reference). The case keys are `origin`, `country`, `target`
+(2 wk ahead inc death), `target_start`, `target_end`, `horizon` (2),
+`unit` (reported_weekly_deaths_count). Query keys are `comparator` (GT),
+`threshold` (nonnegative integer), `cutoff` (timezone-aware timestamp).
+Dates are ISO calendar dates; the Monday origin and Sunday-to-Saturday
+target are date coordinates, not independently established within-day
+timing. Both commit timestamps must be strictly before the analytical cutoff
+and the cutoff cannot follow target start. The source URL is an inert exact
+raw GitHub locator; the reader performs no network lookup.

@@ -1,8 +1,11 @@
 """APE 2.0 offline research Console projection. No forecast or ledger writes."""
 from collections import Counter, defaultdict
 from dataclasses import asdict, fields as dataclass_fields
-from datetime import datetime, timezone, timedelta
-from hashlib import sha256
+from datetime import date, datetime, time, timezone, timedelta
+from hashlib import sha256, sha1
+from decimal import Decimal
+import csv
+import io
 import re
 
 from .core import fingerprint
@@ -443,3 +446,149 @@ def project_release_label_sensitivity_view(body, expected_cohort_sha256):
 def read_release_label_sensitivity_view(manifest_path, expected_manifest_sha256, table_path, expected_cohort_sha256):
     return _read_pinned_evidence(manifest_path, expected_manifest_sha256, table_path,
                                  LABEL_VIEW_MANIFEST, lambda body:project_release_label_sensitivity_view(body,expected_cohort_sha256))
+
+
+# Narrow historical distribution reader. All provenance is caller-declared.
+QUANTILE_VIEW_SCHEMA = "APE.HistoricalQuantileView.v1"
+QUANTILE_VIEW_MANIFEST = "APE.HistoricalQuantileViewManifest.v1"
+_QUANTILE_LEVELS = tuple(map(Decimal, (
+    ".01", ".025", ".05", ".10", ".15", ".20", ".25", ".30", ".35", ".40",
+    ".45", ".50", ".55", ".60", ".65", ".70", ".75", ".80", ".85", ".90",
+    ".95", ".975", ".99")))
+_QUANTILE_ARCHIVE = "european-modelling-hubs/covid19-forecast-hub-europe_archive"
+_QUANTILE_MODEL = "EuroCOVIDhub-ensemble"
+_QUANTILE_TARGET = "2 wk ahead inc death"
+_QUANTILE_COLUMNS = ["forecast_date", "target", "target_end_date",
+                     "location", "type", "quantile", "value"]
+
+
+def _quantile_date(value):
+    _require(type(value) is str and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value),
+             "canonical date required")
+    return date.fromisoformat(value)
+
+
+def _quantile_number(value):
+    # Finite bounded decimal token; no binary float or implicit rounding.
+    _require(type(value) is str and len(value) <= 64 and re.fullmatch(
+        r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d{1,3})?", value),
+        "invalid decimal quantile token")
+    n = Decimal(value)
+    _require(n.is_finite() and n >= 0, "nonfinite or negative quantile")
+    return n
+
+
+def project_historical_quantile_view(body, raw_bytes):
+    """One declared archived CSV case; conditional grid bracket, not issued p.
+
+    Source identity/chronology is a caller-bound proxy. The CSV has no model
+    column. Exact URL, commit, blob and bytes are consistency checks, not
+    independent proof that the archive was publicly available before cutoff.
+    """
+    _fields(body, "schema scope as_of source case query")
+    _require(body["schema"] == QUANTILE_VIEW_SCHEMA and
+             body["scope"] == "HISTORICAL_RESEARCH_ONLY", "unsupported quantile scope")
+    as_of = utc(body["as_of"])
+    _require(as_of <= datetime.now(timezone.utc), "future as-of")
+    source, case, query = body["source"], body["case"], body["query"]
+    _fields(source, "provider archive model license commit git_blob raw_sha256 raw_bytes "
+            "source_url selected_commit_author_at selected_commit_committed_at "
+            "observed_receipt_at availability_basis evidence_ref_sha256")
+    _fields(case, "origin country target target_start target_end horizon unit")
+    _fields(query, "comparator threshold cutoff")
+    _require(source["provider"] == "European COVID-19 Forecast Hub" and
+             source["archive"] == _QUANTILE_ARCHIVE and source["model"] == _QUANTILE_MODEL
+             and source["license"] == "CC-BY-4.0" and
+             source["availability_basis"] == "ARCHIVE_COMMIT_TIME_PROXY",
+             "unsupported or unknown source provenance")
+    for k in ("commit", "git_blob"):
+        _require(type(source[k]) is str and re.fullmatch(r"[0-9a-f]{40}", source[k]),
+                 "invalid git object pin")
+    _digest(source["evidence_ref_sha256"])
+    _require(type(raw_bytes) is bytes and type(source["raw_bytes"]) is int and
+             0 < len(raw_bytes) == source["raw_bytes"] <= LIMIT and
+             sha256(raw_bytes).hexdigest() == _digest(source["raw_sha256"]) and
+             sha1(b"blob " + str(len(raw_bytes)).encode("ascii") + b"\0" + raw_bytes).hexdigest()
+             == source["git_blob"], "raw forecast pin/size mismatch")
+    origin = _quantile_date(case["origin"])
+    start, end = _quantile_date(case["target_start"]), _quantile_date(case["target_end"])
+    _require(origin.weekday() == 0 and start == origin + timedelta(days=6) and
+             end == origin + timedelta(days=12) and type(case["horizon"]) is int and
+             case["horizon"] == 2 and case["target"] == _QUANTILE_TARGET and
+             case["unit"] == "reported_weekly_deaths_count" and
+             type(case["country"]) is str and re.fullmatch(r"[A-Z]{2}", case["country"]),
+             "unsupported historical case definition")
+    expected_url = ("https://raw.githubusercontent.com/" + _QUANTILE_ARCHIVE + "/" +
+                    source["commit"] + "/data-processed/" + _QUANTILE_MODEL + "/" +
+                    case["origin"] + "-" + _QUANTILE_MODEL + ".csv")
+    _require(source["source_url"] == expected_url, "source URL/case mismatch")
+    author = utc(source["selected_commit_author_at"])
+    committed = utc(source["selected_commit_committed_at"])
+    seen, cutoff = utc(source["observed_receipt_at"]), utc(query["cutoff"])
+    origin_at = datetime.combine(origin, time.min, timezone.utc)
+    start_at = datetime.combine(start, time.min, timezone.utc)
+    end_exclusive = datetime.combine(end + timedelta(days=1), time.min, timezone.utc)
+    _require(origin_at <= author < cutoff <= start_at and origin_at <= committed < cutoff
+             and max(author, committed) <= seen <= as_of and end_exclusive <= as_of,
+             "invalid historical chronology")
+    _require(query["comparator"] == "GT" and type(query["threshold"]) is int and
+             query["threshold"] >= 0, "unsupported finite count threshold")
+    threshold = Decimal(query["threshold"])
+    reader = csv.DictReader(io.StringIO(raw_bytes.decode("utf-8"), newline=""), strict=True)
+    _require(reader.fieldnames == _QUANTILE_COLUMNS, "invalid forecast CSV header")
+    selected = {}
+    rows_seen = 0
+    case_seen = False
+    for row in reader:
+        rows_seen += 1
+        _require(None not in row and all(type(row[k]) is str and row[k] for k in _QUANTILE_COLUMNS)
+                 and row["forecast_date"] == case["origin"] and
+                 re.fullmatch(r"[A-Z]{2}", row["location"]) and
+                 row["type"] in ("point", "quantile"), "invalid or mixed-origin forecast row")
+        _quantile_date(row["target_end_date"])
+        if row["location"] != case["country"] or row["target"] != case["target"]:
+            continue
+        _require(row["target_end_date"] == case["target_end"], "forecast target end mismatch")
+        case_seen = True
+        if row["type"] != "quantile":
+            continue
+        q, value = _quantile_number(row["quantile"]), _quantile_number(row["value"])
+        _require(q in _QUANTILE_LEVELS and q not in selected, "unexpected or duplicate quantile")
+        selected[q] = value
+    _require(rows_seen > 0, "empty forecast source")
+    quantiles = bracket = None
+    if case_seen:
+        _require(set(selected) == set(_QUANTILE_LEVELS), "missing quantile levels")
+        values = [selected[q] for q in _QUANTILE_LEVELS]
+        _require(values == sorted(values), "crossed quantiles")
+        quantiles = [{"q": str(q), "value": str(v)} for q, v in zip(_QUANTILE_LEVELS, values)]
+        gt = [q for q in _QUANTILE_LEVELS if selected[q] > threshold]
+        le = [q for q in _QUANTILE_LEVELS if selected[q] <= threshold]
+        bracket = {"lower": str(Decimal(1) - min(gt) if gt else Decimal(0)),
+                   "lower_inclusive": not bool(gt),
+                   "upper": str(Decimal(1) - max(le) if le else Decimal(1)),
+                   "upper_inclusive": True, "exact_probability": None}
+    result = {"schema": QUANTILE_VIEW_SCHEMA, "scope": body["scope"], "as_of": body["as_of"],
+              "status": "PINNED_HISTORICAL_QUANTILES" if selected else "UNKNOWN_CASE_NOT_FOUND",
+              "source": source, "case": case, "query": query, "quantiles": quantiles,
+              "probability_bracket": bracket, "availability_status": "PROXY",
+              "eligible_for_strict_pit": False,
+              "source_authentication": "CALLER_DECLARED_NOT_AUTHENTICATED",
+              "limitations": ("Conditional only on the archived generalized-inverse quantile grid; "
+                              "producer rounding/convention may limit interpretation. "
+                              "The source commit chronology is a proxy, not an independently "
+                              "verified publication timestamp. No clinical or current forecast."),
+              "formal_gate_advanced": False, "probability": None, "probability_issued": False,
+              "default_changed": False, "job_created": False}
+    return {**result, "projection_sha256": fingerprint(result)}
+
+
+def read_historical_quantile_view(manifest_path, expected_manifest_sha256, table_path, raw_path):
+    """Verify pinned metadata first, then read the single local raw file once."""
+    def project(body):
+        try:
+            return project_historical_quantile_view(body, _local_bytes(raw_path, LIMIT))
+        except csv.Error as exc:
+            raise ValueError("malformed forecast CSV") from exc
+    return _read_pinned_evidence(manifest_path, expected_manifest_sha256, table_path,
+                                 QUANTILE_VIEW_MANIFEST, project)

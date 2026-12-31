@@ -755,6 +755,9 @@ def historical_bundle_gui(result):
         v=result["versioned"]
         ttk.Label(win,text=(f"Versions: {sum(v['record_counts'].values())} | Cutoff queries: {len(v['queries'])} | "
                             "Independently authenticated: 0 | Ensemble/benchmark: not supplied")).pack(anchor="w")
+    if result.get("schema") == "APE.HistoricalQuantileView.v1":
+        win.title("APE Research Console - Historical quantile view (read-only)")
+        ttk.Label(win, text="Archived grid only | Commit-time proxy | No probability issued").pack(anchor="w")
     if result.get("schema") == "APE.KDENHistoricalDescription.v1":
         win.title("APE Research Console - KDEN historical description (read-only)")
         pair = ttk.Frame(win); pair.pack(fill="x", padx=12, pady=12)
@@ -820,13 +823,15 @@ def main(argv=None):
     view=p.add_mutually_exclusive_group()
     view.add_argument("--ape2-version-only",action="store_true",help="Explicit pinned versioned evidence view (no ensemble/benchmark); read-only, not source authentication")
     view.add_argument("--ape2-label-sensitivity",action="store_true",help="Historical monthly target-release label sensitivity; no forecast issuance")
+    view.add_argument("--ape2-quantile-view",action="store_true",help="Explicit pinned historical quantile grid; no forecast issuance")
+    p.add_argument("--ape2-quantile-raw",help="Explicit local archived forecast CSV for quantile view only")
     p.add_argument("--ape2-cohort-pin",help="Independent frozen cohort fingerprint; required only for label sensitivity")
     a=p.parse_args(argv)
     bundle=(a.bundle_manifest,a.bundle_pin,a.bundle_table)
     ape2=(a.ape2_manifest,a.ape2_pin,a.ape2_table)
     if a.kden_raw is not None or a.kden_pin is not None or a.kden_cli:
         if (not a.kden_raw or not a.kden_pin or any(v is not None for v in bundle + ape2) or
-                a.bundle_cli or a.ape2_cli or a.ape2_version_only or a.ape2_label_sensitivity or a.ape2_cohort_pin is not None or
+                a.bundle_cli or a.ape2_cli or a.ape2_version_only or a.ape2_label_sensitivity or a.ape2_quantile_view or a.ape2_quantile_raw is not None or a.ape2_cohort_pin is not None or
                 a.data_dir is not None or a.job_dir is not None or a.research_summary is not None or a.historical_ledger or
                 a.freeze_ref is not None or a.reply or a.read_only or a.intent_review_in is not None or a.intent_request_out is not None or
                 a.dialogue_preview_only or a.review_utterance is not None or a.demo_question is not None or a.result_out is not None or
@@ -844,8 +849,8 @@ def main(argv=None):
         else:
             historical_bundle_gui(result)
         return
-    if any(v is not None for v in ape2) or a.ape2_cli or a.ape2_version_only or a.ape2_label_sensitivity or a.ape2_cohort_pin is not None:
-        if (not all(ape2) or a.ape2_label_sensitivity!=(a.ape2_cohort_pin is not None) or any(v is not None for v in bundle) or a.bundle_cli or
+    if any(v is not None for v in ape2) or a.ape2_cli or a.ape2_version_only or a.ape2_label_sensitivity or a.ape2_quantile_view or a.ape2_quantile_raw is not None or a.ape2_cohort_pin is not None:
+        if (not all(ape2) or a.ape2_quantile_view != (a.ape2_quantile_raw is not None) or a.ape2_label_sensitivity!=(a.ape2_cohort_pin is not None) or any(v is not None for v in bundle) or a.bundle_cli or
                 a.data_dir is not None or a.job_dir is not None or
                 a.question is not None or a.research_summary is not None or a.historical_ledger or
                 a.freeze_ref is not None or a.reply or a.read_only or a.intent_review_in is not None or
@@ -853,10 +858,13 @@ def main(argv=None):
                 a.demo_question is not None or a.result_out is not None or a.exit_after_result or a.mode!="baseline"):
             p.error("APE 2.0 reader requires all three local inputs and no other mode")
         from .historical_evidence import read_research_evidence_bundle
-        from .research_evidence_v2 import read_versioned_evidence_view, read_release_label_sensitivity_view
+        from .research_evidence_v2 import read_versioned_evidence_view, read_release_label_sensitivity_view, read_historical_quantile_view
         reader=read_versioned_evidence_view if a.ape2_version_only else read_research_evidence_bundle
         try:
-            result=read_release_label_sensitivity_view(*ape2,a.ape2_cohort_pin) if a.ape2_label_sensitivity else reader(*ape2)
+            if a.ape2_quantile_view:
+                result=read_historical_quantile_view(*ape2,a.ape2_quantile_raw)
+            else:
+                result=read_release_label_sensitivity_view(*ape2,a.ape2_cohort_pin) if a.ape2_label_sensitivity else reader(*ape2)
         except (OSError, UnicodeError, ValueError, TypeError, RecursionError, OverflowError):
             p.error("invalid or unavailable pinned APE 2.0 evidence bundle")
         if a.ape2_cli:
