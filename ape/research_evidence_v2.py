@@ -6,6 +6,7 @@ from hashlib import sha256, sha1
 from decimal import Decimal
 import csv
 import io
+import unicodedata
 import re
 
 from .core import fingerprint
@@ -478,6 +479,15 @@ def _quantile_number(value):
     return n
 
 
+def _historical_quantile_gt_bracket(grid, threshold):
+    gt = [q for q in _QUANTILE_LEVELS if grid[q] > threshold]
+    le = [q for q in _QUANTILE_LEVELS if grid[q] <= threshold]
+    return {"lower": str(Decimal(1) - min(gt) if gt else Decimal(0)),
+            "lower_inclusive": not bool(gt),
+            "upper": str(Decimal(1) - max(le) if le else Decimal(1)),
+            "upper_inclusive": True, "exact_probability": None}
+
+
 def project_historical_quantile_view(body, raw_bytes):
     """One declared archived CSV case; conditional grid bracket, not issued p.
 
@@ -562,12 +572,7 @@ def project_historical_quantile_view(body, raw_bytes):
         values = [selected[q] for q in _QUANTILE_LEVELS]
         _require(values == sorted(values), "crossed quantiles")
         quantiles = [{"q": str(q), "value": str(v)} for q, v in zip(_QUANTILE_LEVELS, values)]
-        gt = [q for q in _QUANTILE_LEVELS if selected[q] > threshold]
-        le = [q for q in _QUANTILE_LEVELS if selected[q] <= threshold]
-        bracket = {"lower": str(Decimal(1) - min(gt) if gt else Decimal(0)),
-                   "lower_inclusive": not bool(gt),
-                   "upper": str(Decimal(1) - max(le) if le else Decimal(1)),
-                   "upper_inclusive": True, "exact_probability": None}
+        bracket = _historical_quantile_gt_bracket(selected, threshold)
     result = {"schema": QUANTILE_VIEW_SCHEMA, "scope": body["scope"], "as_of": body["as_of"],
               "status": "PINNED_HISTORICAL_QUANTILES" if selected else "UNKNOWN_CASE_NOT_FOUND",
               "source": source, "case": case, "query": query, "quantiles": quantiles,
@@ -592,3 +597,104 @@ def read_historical_quantile_view(manifest_path, expected_manifest_sha256, table
             raise ValueError("malformed forecast CSV") from exc
     return _read_pinned_evidence(manifest_path, expected_manifest_sha256, table_path,
                                  QUANTILE_VIEW_MANIFEST, project)
+
+
+# Question projection only over an already verified pinned historical parent.
+QUANTILE_QUESTION_SCHEMA = "APE.HistoricalQuantileQuestionView.v1"
+_QUANTILE_QUESTION_SHORT = (
+    r"xác suất số ca tử vong báo cáo (?:lớn hơn|vượt|trên) "
+    r"(?P<threshold>[0-9]+)(?: ca)? là bao nhiêu\??")
+_QUANTILE_QUESTION_FULL = (
+    r"theo eurocovidhub-ensemble, kỳ (?P<origin>[0-9]{4}-[0-9]{2}-[0-9]{2}), "
+    r"quốc gia (?P<country>[a-z]{2}), tuần kết thúc "
+    r"(?P<end>[0-9]{4}-[0-9]{2}-[0-9]{2}), " + _QUANTILE_QUESTION_SHORT)
+_QUANTILE_PROMPT = "Xác suất số ca tử vong báo cáo lớn hơn 150 là bao nhiêu?"
+
+
+def project_historical_quantile_question(parent, utterance):
+    """Read-only query of an atomic parent; cannot select another case or source.
+
+    Callers must obtain parent from read_historical_quantile_view, not an
+    arbitrary resealed result. Integrity validation here is not source
+    authentication. No new raw read, job or probability issuance.
+    """
+    _require(type(parent) is dict and parent.get("schema") == QUANTILE_VIEW_SCHEMA,
+             "historical quantile parent required")
+    _fields(parent, "schema scope as_of status source case query quantiles probability_bracket "
+            "availability_status eligible_for_strict_pit source_authentication limitations "
+            "formal_gate_advanced probability probability_issued default_changed job_created "
+            "projection_sha256 manifest_sha256 table_sha256")
+    parent_sha = _digest(parent["projection_sha256"])
+    snapshot = {k:v for k,v in parent.items() if k not in
+                ("projection_sha256", "manifest_sha256", "table_sha256")}
+    _require(fingerprint(snapshot) == parent_sha and parent["scope"] == "HISTORICAL_RESEARCH_ONLY"
+             and parent["availability_status"] == "PROXY"
+             and parent["eligible_for_strict_pit"] is False
+             and parent["source_authentication"] == "CALLER_DECLARED_NOT_AUTHENTICATED"
+             and parent["probability"] is None and parent["probability_issued"] is False
+             and parent["job_created"] is False and parent["default_changed"] is False
+             and parent["formal_gate_advanced"] is False,
+             "invalid historical quantile parent")
+    _digest(parent["manifest_sha256"])
+    _digest(parent["table_sha256"])
+    _require(type(utterance) is str and len(utterance) <= 1200,
+             "bounded historical question required")
+    # Exact original text in the receipt. Only NFC, case and ordinary spaces
+    # are normalized for an anchored grammar; no arbitrary semantic extraction.
+    text = re.sub(r" +", " ", unicodedata.normalize("NFC", utterance).casefold().strip(" "))
+    full = re.fullmatch(_QUANTILE_QUESTION_FULL, text)
+    short = re.fullmatch(_QUANTILE_QUESTION_SHORT, text)
+    match = full or short
+    status, reason = "CLARIFY", "UNSUPPORTED_HISTORICAL_QUESTION"
+    query = bracket = None
+    case = parent["case"]
+    prompt = (f"Theo {_QUANTILE_MODEL}, kỳ {case['origin']}, quốc gia {case['country']}, "
+              f"tuần kết thúc {case['target_end']}, xác suất số ca tử vong báo cáo "
+              "lớn hơn 150 là bao nhiêu?")
+    if match:
+        if full and (full["origin"], full["country"].upper(), full["end"]) != (
+                case["origin"], case["country"], case["target_end"]):
+            status, reason = "ABSTAIN", "ATTACHED_CASE_MISMATCH"
+        elif parent["status"] == "UNKNOWN_CASE_NOT_FOUND":
+            status, reason = "ABSTAIN", "UNKNOWN_CASE_NOT_FOUND"
+        else:
+            _require(parent["status"] == "PINNED_HISTORICAL_QUANTILES"
+                     and type(parent["quantiles"]) is list and len(parent["quantiles"]) == len(_QUANTILE_LEVELS),
+                     "valid atomic quantiles required")
+            grid = {}
+            for row in parent["quantiles"]:
+                _fields(row, "q value")
+                q, v = _quantile_number(row["q"]), _quantile_number(row["value"])
+                _require(q in _QUANTILE_LEVELS and q not in grid, "invalid parent quantile grid")
+                grid[q] = v
+            values = [grid[q] for q in _QUANTILE_LEVELS]
+            _require(values == sorted(values), "crossed parent quantile grid")
+            threshold = int(match["threshold"])
+            query = {"comparator":"GT", "threshold":threshold, "cutoff":parent["query"]["cutoff"]}
+            bracket = _historical_quantile_gt_bracket(grid, Decimal(threshold))
+            status, reason = "HISTORICAL_QUANTILE_ANSWER", None
+    if bracket is not None:
+        left = "[" if bracket["lower_inclusive"] else "("
+        answer_vi = (f"Khoảng xác suất điều kiện theo lưới lưu trữ: "
+                     f"{left}{bracket['lower']}, {bracket['upper']}]. "
+                     "Không phải xác suất điểm hoặc dự báo mới.")
+    elif reason == "ATTACHED_CASE_MISMATCH":
+        answer_vi = "Câu hỏi không khớp case lịch sử đã gắn; không tra cứu case khác."
+    elif reason == "UNKNOWN_CASE_NOT_FOUND":
+        answer_vi = "Không có lưới phân vị cho case đã gắn; chưa thể trả khoảng."
+    else:
+        answer_vi = "Chỉ hỗ trợ ngưỡng lớn hơn/vượt/trên, ví dụ: " + _QUANTILE_PROMPT
+    result = {"schema":QUANTILE_QUESTION_SCHEMA, "scope":parent["scope"], "as_of":parent["as_of"],
+              "status":status, "reason":reason, "utterance":utterance,
+              "utterance_sha256":sha256(utterance.encode("utf-8")).hexdigest(),
+              "parent_projection_sha256":parent_sha, "manifest_sha256":parent["manifest_sha256"],
+              "table_sha256":parent["table_sha256"], "source":dict(parent["source"]), "case":dict(case),
+              "parent_threshold":parent["query"]["threshold"],
+              "cutoff":parent["query"]["cutoff"], "query":query, "probability_bracket":bracket,
+              "supported_prompt_vi":prompt, "short_prompt_vi":_QUANTILE_PROMPT, "answer_vi":answer_vi,
+              "availability_status":"PROXY", "eligible_for_strict_pit":False,
+              "source_authentication":"CALLER_DECLARED_NOT_AUTHENTICATED",
+              "limitations":parent["limitations"], "formal_gate_advanced":False,
+              "probability":None, "probability_issued":False, "default_changed":False,
+              "job_created":False}
+    return {**result, "projection_sha256":fingerprint(result)}

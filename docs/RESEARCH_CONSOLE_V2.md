@@ -175,3 +175,30 @@ target are date coordinates, not independently established within-day
 timing. Both commit timestamps must be strictly before the analytical cutoff
 and the cutoff cannot follow target start. The source URL is an inert exact
 raw GitHub locator; the reader performs no network lookup.
+
+#### Vietnamese question on an attached historical case (NEXT88)
+The dedicated historical quantile GUI displays the pinned model, country,
+origin, target week, commit/cutoff and source proxy. Its Tra cứu khoảng
+button (or Enter) reads a strict question **on that attached grid**. It
+does not start a job, choose another case, reload an archive or change the
+source table/manifest. The CLI accepts the same question through the
+additional explicit option --ape2-quantile-question (only with all pinned
+quantile-view arguments above). Normal --question is unchanged and cannot
+be combined with this option.
+
+Supported whole-question templates (country code and dates must match the
+attachment; exact model/variable/unit, nonnegative integer strict GT):
+- Theo EuroCOVIDhub-ensemble, kỳ 2022-09-05, quốc gia PL, tuần kết thúc 2022-09-17, xác suất số ca tử vong báo cáo lớn hơn 150 là bao nhiêu?
+- Xác suất số ca tử vong báo cáo vượt 150 là bao nhiêu?
+
+"Lớn hơn", "vượt", "trên" are strict GT; optional "ca" after the integer
+is allowed. Short form requires the explicit attached case. No free-form
+extraction, implicit source selection or conversion of negation/GE,
+conditions, additional thresholds, unsupported units, aliases or mismatched
+case. A rejected query clears the answer bracket; an absent case remains
+UNKNOWN/ABSTAIN. APE.HistoricalQuantileQuestionView.v1 binds exact utterance,
+typed GT threshold, parent projection, manifest/table, raw/source/commit,
+case and cutoff; parent threshold is identified separately, never reused
+for a rejected question. The output bracket is conditional on the native
+quantile grid and its convention; no exact probability, no forecast
+issuance and no scientific or source-authenticity claim.
