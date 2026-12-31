@@ -136,7 +136,7 @@ class QuantileViewTests(unittest.TestCase):
             self.assertEqual(out.getvalue().strip(),historical_bundle_text(result))
             with patch("ape.research_console_v2.historical_bundle_gui") as ui:
                 main(argv);ui.assert_called_once_with(result)
-            with patch("tkinter.Tk") as tk,patch("tkinter.Text") as text,patch("tkinter.ttk.Frame"),patch("tkinter.ttk.Label"),patch("tkinter.ttk.Scrollbar"):
+            with patch("tkinter.Tk") as tk,patch("tkinter.Text") as text,patch("tkinter.ttk.Frame"),patch("tkinter.ttk.Label"),patch("tkinter.ttk.Scrollbar"),patch("tkinter.ttk.Entry"),patch("tkinter.ttk.Button"):
                 historical_bundle_gui(result)
                 text.return_value.insert.assert_called_once_with("1.0",historical_bundle_text(result))
                 text.return_value.configure.assert_any_call(state="disabled")
@@ -160,5 +160,118 @@ class QuantileViewTests(unittest.TestCase):
             for b in (b"wrong,header\n1,2", raw(rows())+b'"unfinished'):
                 args=self.fixture(d,b)
                 with self.assertRaises(ValueError):ev.read_historical_quantile_view(*args)
+
+
+
+    def test_question_bound_case_and_threshold(self):
+        with tempfile.TemporaryDirectory() as s:
+            args=self.fixture(Path(s));parent=ev.read_historical_quantile_view(*args)
+            frozen=copy.deepcopy(parent)
+            q100="Xác suất số ca tử vong báo cáo lớn hơn 100 là bao nhiêu?"
+            qfull="Theo EuroCOVIDhub-ensemble, kỳ 2022-09-05, quốc gia PL, tuần kết thúc 2022-09-17, xác suất số ca tử vong báo cáo vượt 150 ca là bao nhiêu?"
+            a=ev.project_historical_quantile_question(parent,q100)
+            b=ev.project_historical_quantile_question(parent,qfull)
+            self.assertEqual(a["probability_bracket"],parent["probability_bracket"])
+            self.assertEqual(b["query"],{"comparator":"GT","threshold":150,"cutoff":parent["query"]["cutoff"]})
+            self.assertEqual(b["probability_bracket"]["upper"],"0.01")
+            self.assertEqual(b["parent_threshold"],100)
+            self.assertEqual(a["parent_projection_sha256"],b["parent_projection_sha256"])
+            self.assertNotEqual(a["projection_sha256"],b["projection_sha256"])
+            self.assertEqual(a["utterance_sha256"],sha256(q100.encode()).hexdigest())
+            for x in (a,b):
+                self.assertIsNone(x["probability"])
+                self.assertFalse(x["probability_issued"])
+                self.assertFalse(x["job_created"])
+                self.assertFalse(x["eligible_for_strict_pit"])
+            c=ev.project_historical_quantile_question(parent,q100.replace("lớn hơn","trên"))
+            self.assertEqual(c["probability_bracket"],a["probability_bracket"])
+            self.assertNotEqual(c["projection_sha256"],a["projection_sha256"])
+            self.assertEqual(parent,frozen)
+            b["source"]["commit"]="bad";b["case"]["country"]="VN"
+            self.assertEqual(parent,frozen)
+
+    def test_question_scope_refusals_and_missing_grid(self):
+        short="Xác suất số ca tử vong báo cáo lớn hơn 100 là bao nhiêu?"
+        full="Theo EuroCOVIDhub-ensemble, kỳ 2022-09-05, quốc gia PL, tuần kết thúc 2022-09-17, "+short
+        with tempfile.TemporaryDirectory() as s:
+            args=self.fixture(Path(s));parent=ev.read_historical_quantile_view(*args)
+            for q in (short.replace("lớn hơn","không lớn hơn"),short.replace("lớn hơn","từ"),
+                      short.replace("100","100.5"),short.replace("100","-1"),
+                      short.replace("100","1e3"),short+" Hoặc 50?",
+                      short.replace("100","100 hoặc 150"),short.replace("100",""),
+                      short.replace("100","100\n"),full.replace("EuroCOVIDhub-ensemble","OtherModel"),
+                      short.replace("ca tử vong","ca nhiễm")):
+                with self.subTest(question=q):
+                    x=ev.project_historical_quantile_question(parent,q)
+                    self.assertEqual(x["status"],"CLARIFY")
+                    self.assertIsNone(x["probability_bracket"]);self.assertIsNone(x["query"])
+            for q in (full.replace("quốc gia PL","quốc gia VN"),
+                      full.replace("2022-09-05","2022-09-12"),
+                      full.replace("2022-09-17","2022-09-18")):
+                x=ev.project_historical_quantile_question(parent,q)
+                self.assertEqual(x["reason"],"ATTACHED_CASE_MISMATCH")
+                self.assertIsNone(x["probability_bracket"])
+            bad=copy.deepcopy(parent);bad["quantiles"][0]["value"]="0"
+            with self.assertRaises(ValueError):ev.project_historical_quantile_question(bad,short)
+            other=rows();[z.__setitem__(3,"CZ") for z in other]
+            missing=ev.read_historical_quantile_view(*self.fixture(Path(s),raw(other)))
+            x=ev.project_historical_quantile_question(missing,short)
+            self.assertEqual(x["reason"],"UNKNOWN_CASE_NOT_FOUND")
+            self.assertIsNone(x["probability_bracket"])
+
+    def test_question_cli_parent_once_and_gui_callback(self):
+        q="Xác suất số ca tử vong báo cáo vượt 150 là bao nhiêu?"
+        bad=q.replace("vượt","không vượt")
+        with tempfile.TemporaryDirectory() as s:
+            d=Path(s);args=self.fixture(d)
+            parent=ev.read_historical_quantile_view(*args)
+            expected=ev.project_historical_quantile_question(parent,q)
+            argv=["--ape2-manifest",str(args[0]),"--ape2-pin",args[1],"--ape2-table",str(args[2]),
+                  "--ape2-quantile-view","--ape2-quantile-raw",str(args[3]),"--ape2-quantile-question",q]
+            original=[x.read_bytes() for x in (args[0],args[2],args[3])]
+            with patch.object(ev,"_local_bytes",wraps=ev._local_bytes) as read,redirect_stdout(io.StringIO()) as out:
+                main(argv+["--ape2-cli"])
+                self.assertEqual(read.call_count,3)
+            self.assertEqual(json.loads(out.getvalue()),expected)
+            with patch("ape.research_console_v2.historical_bundle_gui") as ui:
+                main(argv);ui.assert_called_once_with(expected,quantile_parent=parent)
+            with patch("tkinter.Tk"),patch("tkinter.Text") as text,patch("tkinter.ttk.Frame"),patch("tkinter.ttk.Label"),patch("tkinter.ttk.Scrollbar"),patch("tkinter.ttk.Entry") as entry,patch("tkinter.ttk.Button") as button:
+                historical_bundle_gui(parent)
+                command=button.call_args.kwargs["command"]
+                entry.return_value.get.return_value=q;command()
+                self.assertEqual(json.loads(text.return_value.insert.call_args.args[1]),expected)
+                entry.return_value.get.return_value=bad;command()
+                shown=json.loads(text.return_value.insert.call_args.args[1])
+                self.assertEqual(shown["status"],"CLARIFY")
+                self.assertIsNone(shown["probability_bracket"])
+                text.return_value.configure.assert_called_with(state="disabled")
+            self.assertEqual([x.read_bytes() for x in (args[0],args[2],args[3])],original)
+            for flags in (["--ape2-quantile-question",q],
+                          argv[:6]+["--ape2-quantile-question",q],
+                          argv+["--question",q],argv+["--read-only"],
+                          argv+["--ape2-version-only"],argv+["--ape2-label-sensitivity"],
+                          argv+["--kden-cli"],argv+["--bundle-cli"]):
+                with redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
+                    main(flags)
+            args[3].write_bytes(original[2]+b"x")
+            with redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
+                main(argv+["--ape2-cli"])
+
+    def test_normal_question_does_not_route_attached_archive(self):
+        base="Trong bản lưu trữ EuroCOVIDhub-ensemble, kỳ dự báo 2022-09-05, Ba Lan (PL), tuần mục tiêu kết thúc 2022-09-17, xác suất số ca tử vong báo cáo "
+        questions=[base+"lớn hơn 100 là bao nhiêu?",base+"lớn hơn 150 là bao nhiêu?",
+                   base.replace("Ba Lan (PL)","Việt Nam (VN)")+"lớn hơn 100 là bao nhiêu?",
+                   base+"không lớn hơn 100 là bao nhiêu?",base+"từ 100 là bao nhiêu?"]
+        with tempfile.TemporaryDirectory() as s:
+            with patch("ape.research_console_v2.ask_shared") as ask,patch.object(ev,"read_historical_quantile_view") as read:
+                for q in questions:
+                    with redirect_stdout(io.StringIO()) as out:
+                        main(["--question",q,"--read-only","--data-dir",s,"--job-dir",s])
+                    result=json.loads(out.getvalue())
+                    self.assertEqual(result["status"],"ABSTAIN")
+                    self.assertEqual(result["reason"],"UNSUPPORTED_VARIABLE")
+                    self.assertIsNone(result["job"])
+                ask.assert_not_called();read.assert_not_called()
+            self.assertEqual(list(Path(s).iterdir()),[])
 
 if __name__=="__main__":unittest.main()
