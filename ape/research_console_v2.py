@@ -831,6 +831,111 @@ def historical_bundle_gui(result, *, quantile_parent=None):
     win.mainloop()
 
 
+def load_historical_case_attachments(attachments):
+    """Load only explicit independently pinned tuples; no discovery or guessing."""
+    from .research_evidence_v2 import read_historical_quantile_view, read_flusight_quantile_view
+    if not 2 <= len(attachments) <= 8:
+        raise ValueError("provide two to eight explicit case attachments")
+    parents = []; seen = set()
+    for index, attachment in enumerate(attachments, 1):
+        try:
+            adapter, manifest, pin, table, raw = attachment
+            reader = {"ecdc":read_historical_quantile_view,
+                      "flusight":read_flusight_quantile_view}.get(adapter)
+            if reader is None:
+                raise ValueError("unsupported adapter")
+            try:
+                parent = reader(manifest, pin, table, raw)
+            except (OSError, UnicodeError, ValueError, TypeError, RecursionError, OverflowError) as exc:
+                raise ValueError("invalid or unavailable pinned evidence") from exc
+            # Same logical case/grid and cutoff is duplicate even if a
+            # different threshold/as-of or path alias was used in its manifest.
+            source = parent["source"]
+            identity = (parent["schema"], source["archive"], source["model"],
+                        source["commit"], source["raw_sha256"],
+                        json.dumps(parent["case"],sort_keys=True),
+                        parent["query"]["cutoff"])
+            if identity in seen:
+                raise ValueError("duplicate case attachment")
+            seen.add(identity);parents.append(parent)
+        except (OSError, UnicodeError, ValueError, TypeError, RecursionError, OverflowError) as exc:
+            raise ValueError(f"attachment {index}: {str(exc)[:160]}") from exc
+    return tuple(parents)
+
+
+def historical_case_selection_gui(parents):
+    """Explicit selector over already verified in-memory parents, read-only."""
+    import tkinter as tk
+    from tkinter import ttk
+    from .research_evidence_v2 import project_historical_quantile_question, project_flusight_quantile_question
+    win=tk.Tk()
+    win.title("APE Research Console - Historical case selector (read-only)")
+    win.geometry("1120x780")
+    ttk.Label(win,text="Chọn case đã gắn; không tự tìm nguồn, không phát hành dự báo.").pack(anchor="w")
+    labels=[]
+    for parent in parents:
+        c=parent["case"]; f=parent["schema"]=="APE.FluSightHistoricalQuantileView.v1"
+        site,origin,end=(c["location"],c["reference_date"],c["target_end_date"]) if f else (c["country"],c["origin"],c["target_end"])
+        unit="số ca nhập viện do cúm đã xác nhận báo cáo" if f else "số ca tử vong báo cáo"
+        labels.append(f"{parent['source']['model']} | {site} | {origin} → {end} | {unit} | "
+                      f"{parent['source']['commit'][:8]} | {parent['projection_sha256'][:12]}")
+    chooser=ttk.Combobox(win,state="readonly",values=labels,width=108)
+    chooser.set("")
+    chooser.pack(fill="x",padx=12,pady=8)
+    case_label=ttk.Label(win,text="Chưa chọn case.",wraplength=1080)
+    case_label.pack(anchor="w",padx=12)
+    prompt_label=ttk.Label(win,text="",wraplength=1080)
+    prompt_label.pack(anchor="w",padx=12)
+    panel=ttk.Frame(win);panel.pack(fill="x",padx=12,pady=8)
+    entry=ttk.Entry(panel,width=100,state="disabled")
+    entry.pack(side="left",fill="x",expand=True)
+    answer_label=ttk.Label(win,text="",wraplength=1080);answer_label.pack(anchor="w",padx=12)
+    frame=ttk.Frame(win);frame.pack(fill="both",expand=True)
+    body=tk.Text(frame,wrap="none",state="disabled")
+    sb=ttk.Scrollbar(frame,command=body.yview);body.configure(yscrollcommand=sb.set)
+    sb.pack(side="right",fill="y");body.pack(side="left",fill="both",expand=True)
+    active=None
+    def clear_body():
+        answer_label.configure(text="")
+        body.configure(state="normal");body.delete("1.0","end");body.configure(state="disabled")
+    def select_case(_event=None):
+        nonlocal active
+        index=chooser.current()
+        active=index if 0 <= index < len(parents) else None
+        clear_body()
+        entry.configure(state="normal");entry.delete(0,"end")
+        if active is None:
+            case_label.configure(text="Chưa chọn case.");prompt_label.configure(text="")
+            entry.configure(state="disabled");button.configure(state="disabled");return
+        parent=parents[active];c=parent["case"];f=parent["schema"]=="APE.FluSightHistoricalQuantileView.v1"
+        case_label.configure(text=labels[active]+f" | Commit {parent['source']['commit']} | "
+                                  f"Cutoff {parent['query']['cutoff']} | PROXY")
+        prompt_label.configure(text=("Xác suất số ca nhập viện do cúm đã xác nhận báo cáo lớn hơn 100 là bao nhiêu?" if f
+                                     else "Xác suất số ca tử vong báo cáo lớn hơn 100 là bao nhiêu?"))
+        button.configure(state="normal")
+    def submit():
+        # A changed combobox index without the selection event is not a
+        # confirmed switch. Clear old state; require an explicit selection.
+        if active is None or chooser.current()!=active:
+            chooser.set("");select_case();return
+        parent=parents[active]
+        projector=(project_flusight_quantile_question if parent["schema"]=="APE.FluSightHistoricalQuantileView.v1"
+                   else project_historical_quantile_question)
+        try:result=projector(parent,entry.get())
+        except (TypeError,ValueError):
+            result={"status":"CLARIFY","reason":"INVALID_HISTORICAL_QUESTION","probability":None,
+                    "probability_bracket":None,"job_created":False,
+                    "answer_vi":"Câu hỏi không hợp lệ; chưa thể trả khoảng."}
+        clear_body()
+        answer_label.configure(text=result["answer_vi"])
+        body.configure(state="normal");body.insert("1.0",historical_bundle_text(result));body.configure(state="disabled")
+    button=ttk.Button(panel,text="Tra cứu khoảng",state="disabled",command=submit)
+    button.pack(side="left",padx=6)
+    entry.bind("<Return>",lambda event:submit())
+    chooser.bind("<<ComboboxSelected>>",select_case)
+    win.mainloop()
+
+
 def main(argv=None):
     p=argparse.ArgumentParser(description=NOTICE)
     p.add_argument("--data-dir")
@@ -869,7 +974,17 @@ def main(argv=None):
     p.add_argument("--ape2-quantile-raw",help="Explicit local archived forecast CSV for quantile view only")
     p.add_argument("--ape2-quantile-question",help="Explicit Vietnamese GT question on the attached historical case only")
     p.add_argument("--ape2-cohort-pin",help="Independent frozen cohort fingerprint; required only for label sensitivity")
+    p.add_argument("--ape2-case",action="append",nargs=5,metavar=("ADAPTER","MANIFEST","PIN","TABLE","RAW"),
+                   help="Explicit pinned GUI case tuple; repeat for the dedicated selector")
     a=p.parse_args(argv)
+    if a.ape2_case is not None:
+        if any(value != p.get_default(name) for name,value in vars(a).items() if name!="ape2_case"):
+            p.error("historical case selector accepts only repeated --ape2-case tuples")
+        try: parents=load_historical_case_attachments(a.ape2_case)
+        except (ValueError,TypeError) as exc:
+            p.error(str(exc))
+        historical_case_selection_gui(parents)
+        return
     bundle=(a.bundle_manifest,a.bundle_pin,a.bundle_table)
     ape2=(a.ape2_manifest,a.ape2_pin,a.ape2_table)
     if a.kden_raw is not None or a.kden_pin is not None or a.kden_cli:
