@@ -226,3 +226,72 @@ def read_research_evidence_bundle(manifest_path, expected_manifest_sha256, table
     """Explicit separate APE 2.0 bundle; legacy v1 format/reader unchanged."""
     from .research_evidence_v2 import read_research_evidence
     return read_research_evidence(manifest_path, expected_manifest_sha256, table_path)
+
+# Explicit NEXT76 archive description only; never a native Tmax label or forecast.
+KDEN_SOURCE = "https://www.ncei.noaa.gov/pub/data/asos-onemin/6406-2022/64060KDEN202205.dat"
+KDEN_DESCRIPTION = "Tại KDEN, giá trị lớn nhất của trung bình trượt 5 phút tính từ số nguyên °F đã lưu trong 1.080 mốc là bao nhiêu?"
+KDEN_PROBABILITY = "Xác suất vượt ngưỡng Tmax chuẩn là bao nhiêu?"
+
+
+def read_kden_description(raw_path, expected_sha256):
+    """Compute only NEXT76's fixed historical endpoints from pinned local bytes."""
+    from datetime import timedelta
+    from collections import defaultdict
+
+    raw = _local_bytes(raw_path, 10 * 1024 * 1024)
+    _require(sha256(raw).hexdigest() == _digest(expected_sha256), "raw SHA mismatch")
+    start = datetime(2022, 5, 15, 12, tzinfo=timezone.utc)
+    minute = timedelta(minutes=1)
+    end = start + 1080 * minute
+    rows = defaultdict(list)
+    for line in raw.splitlines():
+        s = line.decode("ascii")
+        _require(len(s) == 112 and s[:13] == "03017KDEN DEN", "unexpected NEXT76 row layout/station")
+        t = datetime.strptime(s[13:25], "%Y%m%d%H%M").replace(tzinfo=timezone(timedelta(hours=-7))).astimezone(timezone.utc)
+        _require(t.strftime("%H%M") == s[25:29] and s[13:19] == "202205", "UTC/month mismatch")
+        if start - 3 * minute <= t <= end:
+            temp = s[92:97].strip()
+            tail = re.search(r"(?<!\S)([-+]?\d+)\s+([-+]?\d+)\s*$", s)
+            valid = re.fullmatch(r"[-+]?\d+", temp) and tail and tail[1] == temp and tail[2] == s[97:102].strip()
+            rows[t].append(int(temp) if valid else None)
+    values = {}
+    statuses = Counter()
+    for i in range(-3, 1081):
+        t = start + i * minute
+        r = rows[t]
+        if not r:
+            statuses["missing"] += 1
+        elif None in r or len(set(r)) != 1:
+            statuses["conflicting_or_invalid"] += 1
+        else:
+            values[t] = r[0]
+            statuses["duplicate_temperature_consensus" if len(r) > 1 else "unique"] += 1
+    maxima = []
+    maximum_sum = None
+    valid_windows = 0
+    for i in range(1, 1081):
+        t = start + i * minute
+        window = [values.get(t - j * minute) for j in range(4, -1, -1)]
+        if any(v is None for v in window):
+            continue
+        valid_windows += 1
+        total = sum(window)
+        if maximum_sum is None or total > maximum_sum:
+            maximum_sum, maxima = total, []
+        if total == maximum_sum:
+            maxima.append({"endpoint_utc": t.isoformat(), "integer_f": window})
+    core = [v for t, v in values.items() if start < t <= end]
+    return {
+        "schema": "APE.KDENHistoricalDescription.v1", "source": KDEN_SOURCE,
+        "raw_sha256": expected_sha256, "raw_bytes": len(raw), "station": "03017/KDEN/DEN",
+        "window_utc": {"start_exclusive": start.isoformat(), "end_inclusive": end.isoformat(), "trailing_minutes": 5},
+        "unit": "°F", "expected_endpoints": 1080, "required_history_minutes": 4,
+        "minute_status": {key: statuses[key] for key in ("missing", "conflicting_or_invalid", "duplicate_temperature_consensus", "unique")},
+        "valid_windows": valid_windows, "excluded_windows": 1080 - valid_windows,
+        "description": {"question": KDEN_DESCRIPTION, "maximum_f": maximum_sum / 5 if maximum_sum is not None else None,
+                        "raw_point_maximum_f": max(core) if core else None, "ties": maxima,
+                        "scope_vi": "Mô tả hồi cứu trên các cửa sổ đủ 5 phút; không suy ra cực đại của cửa sổ thiếu."},
+        "probability": {"question": KDEN_PROBABILITY, "p": None,
+                        "reason_vi": "Thiếu ngưỡng xác định, dự báo phân phối tương ứng và nhãn Tmax chuẩn ASOS: số nguyên °F không chứng minh độ chính xác, quy tắc làm tròn và QC gốc."},
+        "limitations_vi": "Giá trị tính từ số nguyên lưu trữ, không phải Tmax vận hành chuẩn; hash xác minh tính toàn vẹn theo pin độc lập, không xác thực nguồn.",
+    }
