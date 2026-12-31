@@ -202,3 +202,30 @@ case and cutoff; parent threshold is identified separately, never reused
 for a rejected question. The output bracket is conditional on the native
 quantile grid and its convention; no exact probability, no forecast
 issuance and no scientific or source-authenticity claim.
+
+#### Archived FluSight admissions view (NEXT91)
+Separate opt-in --ape2-flusight-quantile-view with the same explicit
+--ape2-manifest, --ape2-pin, --ape2-table and --ape2-quantile-raw arguments,
+using APE.FluSightHistoricalQuantileView.v1 and
+APE.FluSightHistoricalQuantileViewManifest.v1. No ECDC metadata substitution.
+The source is CDC FluSight Forecast Hub / cdcepi/FluSight-forecast-hub /
+FluSight-ensemble / CC-BY-4.0 with the same source receipt fields and exact
+model-output path. Only target wk inc flu hosp, native reference_date
+Saturday, location string 2-digit code (preserve leading zero), horizon 1,
+target_start Sunday and target_end_date next Saturday, unit
+confirmed_influenza_hospital_admissions_count. Both commit timestamps
+strictly precede the caller analytical cutoff, itself strictly before target
+start. Commit dates may precede reference date; no independent publication
+or official deadline claim. Only declared archive proxy. Unrelated native
+peak/rate/categorical output rows are not selected, and no arbitrary target
+or horizon is inferred. All 23 required quantiles for exact key must be
+finite, nonnegative, ordered and unique. Missing case is UNKNOWN.
+
+The dedicated Vietnamese question option and GUI entry accept only the
+attached admissions unit, e.g. "Theo FluSight-ensemble, kỳ 2025-11-22,
+mã địa điểm 04, tuần kết thúc 2025-11-29, xác suất số ca nhập viện do cúm
+đã xác nhận báo cáo lớn hơn 100 là bao nhiêu?" (one line), or the attached
+short form beginning "Xác suất số ca nhập viện do cúm đã xác nhận báo cáo".
+Death wording, mismatch, GE/negation and unsupported conditions do not
+produce a bracket. No source lookup, model fitting, exact p, job, forecast
+issuance or ordinary question route. Original ECDC view/grammar unchanged.

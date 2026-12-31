@@ -612,13 +612,17 @@ _QUANTILE_PROMPT = "Xác suất số ca tử vong báo cáo lớn hơn 150 là b
 
 
 def project_historical_quantile_question(parent, utterance):
+    return _project_attached_quantile_question(parent, utterance, flusight=False)
+
+
+def _project_attached_quantile_question(parent, utterance, *, flusight):
     """Read-only query of an atomic parent; cannot select another case or source.
 
     Callers must obtain parent from read_historical_quantile_view, not an
     arbitrary resealed result. Integrity validation here is not source
     authentication. No new raw read, job or probability issuance.
     """
-    _require(type(parent) is dict and parent.get("schema") == QUANTILE_VIEW_SCHEMA,
+    _require(type(parent) is dict and parent.get("schema") == (FLUSIGHT_VIEW_SCHEMA if flusight else QUANTILE_VIEW_SCHEMA),
              "historical quantile parent required")
     _fields(parent, "schema scope as_of status source case query quantiles probability_bracket "
             "availability_status eligible_for_strict_pit source_authentication limitations "
@@ -642,18 +646,23 @@ def project_historical_quantile_question(parent, utterance):
     # Exact original text in the receipt. Only NFC, case and ordinary spaces
     # are normalized for an anchored grammar; no arbitrary semantic extraction.
     text = re.sub(r" +", " ", unicodedata.normalize("NFC", utterance).casefold().strip(" "))
-    full = re.fullmatch(_QUANTILE_QUESTION_FULL, text)
-    short = re.fullmatch(_QUANTILE_QUESTION_SHORT, text)
+    full = re.fullmatch(_FLUSIGHT_FULL if flusight else _QUANTILE_QUESTION_FULL, text)
+    short = re.fullmatch(_FLUSIGHT_SHORT if flusight else _QUANTILE_QUESTION_SHORT, text)
     match = full or short
     status, reason = "CLARIFY", "UNSUPPORTED_HISTORICAL_QUESTION"
     query = bracket = None
     case = parent["case"]
-    prompt = (f"Theo {_QUANTILE_MODEL}, kỳ {case['origin']}, quốc gia {case['country']}, "
+    prompt = "" if flusight else (f"Theo {_QUANTILE_MODEL}, kỳ {case['origin']}, quốc gia {case['country']}, "
               f"tuần kết thúc {case['target_end']}, xác suất số ca tử vong báo cáo "
               "lớn hơn 150 là bao nhiêu?")
+    if flusight:
+        prompt = (f"Theo {_FLUSIGHT_MODEL}, kỳ {case['reference_date']}, mã địa điểm {case['location']}, "
+                  f"tuần kết thúc {case['target_end_date']}, xác suất số ca nhập viện do cúm "
+                  "đã xác nhận báo cáo lớn hơn 100 là bao nhiêu?")
+    coords = (case["reference_date"],case["location"],case["target_end_date"]) if flusight else (case["origin"],case["country"],case["target_end"])
+    short_prompt = _FLUSIGHT_PROMPT if flusight else _QUANTILE_PROMPT
     if match:
-        if full and (full["origin"], full["country"].upper(), full["end"]) != (
-                case["origin"], case["country"], case["target_end"]):
+        if full and (full["origin"], full["country"].upper(), full["end"]) != coords:
             status, reason = "ABSTAIN", "ATTACHED_CASE_MISMATCH"
         elif parent["status"] == "UNKNOWN_CASE_NOT_FOUND":
             status, reason = "ABSTAIN", "UNKNOWN_CASE_NOT_FOUND"
@@ -683,18 +692,135 @@ def project_historical_quantile_question(parent, utterance):
     elif reason == "UNKNOWN_CASE_NOT_FOUND":
         answer_vi = "Không có lưới phân vị cho case đã gắn; chưa thể trả khoảng."
     else:
-        answer_vi = "Chỉ hỗ trợ ngưỡng lớn hơn/vượt/trên, ví dụ: " + _QUANTILE_PROMPT
-    result = {"schema":QUANTILE_QUESTION_SCHEMA, "scope":parent["scope"], "as_of":parent["as_of"],
+        answer_vi = "Chỉ hỗ trợ ngưỡng lớn hơn/vượt/trên, ví dụ: " + short_prompt
+    result = {"schema":FLUSIGHT_QUESTION_SCHEMA if flusight else QUANTILE_QUESTION_SCHEMA, "scope":parent["scope"], "as_of":parent["as_of"],
               "status":status, "reason":reason, "utterance":utterance,
               "utterance_sha256":sha256(utterance.encode("utf-8")).hexdigest(),
               "parent_projection_sha256":parent_sha, "manifest_sha256":parent["manifest_sha256"],
               "table_sha256":parent["table_sha256"], "source":dict(parent["source"]), "case":dict(case),
               "parent_threshold":parent["query"]["threshold"],
               "cutoff":parent["query"]["cutoff"], "query":query, "probability_bracket":bracket,
-              "supported_prompt_vi":prompt, "short_prompt_vi":_QUANTILE_PROMPT, "answer_vi":answer_vi,
+              "supported_prompt_vi":prompt, "short_prompt_vi":short_prompt, "answer_vi":answer_vi,
               "availability_status":"PROXY", "eligible_for_strict_pit":False,
               "source_authentication":"CALLER_DECLARED_NOT_AUTHENTICATED",
               "limitations":parent["limitations"], "formal_gate_advanced":False,
               "probability":None, "probability_issued":False, "default_changed":False,
               "job_created":False}
     return {**result, "projection_sha256":fingerprint(result)}
+
+
+FLUSIGHT_VIEW_SCHEMA = "APE.FluSightHistoricalQuantileView.v1"
+FLUSIGHT_VIEW_MANIFEST = "APE.FluSightHistoricalQuantileViewManifest.v1"
+FLUSIGHT_QUESTION_SCHEMA = "APE.FluSightHistoricalQuantileQuestionView.v1"
+_FLUSIGHT_ARCHIVE = "cdcepi/FluSight-forecast-hub"
+_FLUSIGHT_MODEL = "FluSight-ensemble"
+_FLUSIGHT_TARGET = "wk inc flu hosp"
+_FLUSIGHT_COLUMNS = ["reference_date", "location", "horizon", "target", "target_end_date",
+                     "output_type", "output_type_id", "value"]
+_FLUSIGHT_SHORT = (r"xác suất số ca nhập viện do cúm đã xác nhận báo cáo (?:lớn hơn|vượt|trên) "
+                   r"(?P<threshold>[0-9]+)(?: ca)? là bao nhiêu\??")
+_FLUSIGHT_FULL = (r"theo flusight-ensemble, kỳ (?P<origin>[0-9]{4}-[0-9]{2}-[0-9]{2}), "
+                  r"mã địa điểm (?P<country>[0-9]{2}), tuần kết thúc "
+                  r"(?P<end>[0-9]{4}-[0-9]{2}-[0-9]{2}), " + _FLUSIGHT_SHORT)
+_FLUSIGHT_PROMPT = "Xác suất số ca nhập viện do cúm đã xác nhận báo cáo lớn hơn 100 là bao nhiêu?"
+
+
+def project_flusight_quantile_view(body, raw_bytes):
+    """Fixed FluSight h1 admissions adapter, not a general CSV registry."""
+    _fields(body, "schema scope as_of source case query")
+    _require(body["schema"] == FLUSIGHT_VIEW_SCHEMA and
+             body["scope"] == "HISTORICAL_RESEARCH_ONLY", "unsupported FluSight scope")
+    as_of = utc(body["as_of"])
+    _require(as_of <= datetime.now(timezone.utc), "future as-of")
+    source, case, query = body["source"], body["case"], body["query"]
+    _fields(source, "provider archive model license commit git_blob raw_sha256 raw_bytes "
+            "source_url selected_commit_author_at selected_commit_committed_at "
+            "observed_receipt_at availability_basis evidence_ref_sha256")
+    _fields(case, "reference_date location target target_start target_end_date horizon unit")
+    _fields(query, "comparator threshold cutoff")
+    _require(source["provider"] == "CDC FluSight Forecast Hub" and
+             source["archive"] == _FLUSIGHT_ARCHIVE and source["model"] == _FLUSIGHT_MODEL
+             and source["license"] == "CC-BY-4.0" and
+             source["availability_basis"] == "ARCHIVE_COMMIT_TIME_PROXY",
+             "unsupported or unknown FluSight provenance")
+    for k in ("commit", "git_blob"):
+        _require(type(source[k]) is str and re.fullmatch(r"[0-9a-f]{40}", source[k]),
+                 "invalid git object pin")
+    _digest(source["evidence_ref_sha256"])
+    _require(type(raw_bytes) is bytes and type(source["raw_bytes"]) is int and
+             0 < len(raw_bytes) == source["raw_bytes"] <= LIMIT and
+             sha256(raw_bytes).hexdigest() == _digest(source["raw_sha256"]) and
+             sha1(b"blob " + str(len(raw_bytes)).encode("ascii") + b"\0" + raw_bytes).hexdigest()
+             == source["git_blob"], "raw forecast pin/size mismatch")
+    ref = _quantile_date(case["reference_date"])
+    start, end = _quantile_date(case["target_start"]), _quantile_date(case["target_end_date"])
+    _require(ref.weekday() == 5 and start == ref + timedelta(days=1) and
+             end == ref + timedelta(days=7) and type(case["horizon"]) is int and
+             case["horizon"] == 1 and case["target"] == _FLUSIGHT_TARGET and
+             case["unit"] == "confirmed_influenza_hospital_admissions_count" and
+             type(case["location"]) is str and re.fullmatch(r"[0-9]{2}", case["location"]),
+             "unsupported FluSight historical case")
+    expected_url = ("https://raw.githubusercontent.com/" + _FLUSIGHT_ARCHIVE + "/" +
+                    source["commit"] + "/model-output/" + _FLUSIGHT_MODEL + "/" +
+                    case["reference_date"] + "-" + _FLUSIGHT_MODEL + ".csv")
+    _require(source["source_url"] == expected_url, "FluSight source URL/case mismatch")
+    author, committed = utc(source["selected_commit_author_at"]), utc(source["selected_commit_committed_at"])
+    seen, cutoff = utc(source["observed_receipt_at"]), utc(query["cutoff"])
+    start_at = datetime.combine(start, time.min, timezone.utc)
+    end_exclusive = datetime.combine(end + timedelta(days=1), time.min, timezone.utc)
+    _require(max(author, committed) < cutoff < start_at and max(author, committed) <= seen <= as_of
+             and end_exclusive <= as_of, "invalid FluSight historical chronology")
+    _require(query["comparator"] == "GT" and type(query["threshold"]) is int
+             and query["threshold"] >= 0, "unsupported finite count threshold")
+    reader = csv.DictReader(io.StringIO(raw_bytes.decode("utf-8"), newline=""), strict=True)
+    _require(reader.fieldnames == _FLUSIGHT_COLUMNS, "invalid FluSight CSV header")
+    selected = {}; rows_seen = 0; case_seen = False
+    for row in reader:
+        rows_seen += 1
+        _require(None not in row and all(type(row[k]) is str and row[k] for k in _FLUSIGHT_COLUMNS)
+                 and row["reference_date"] == case["reference_date"], "invalid or mixed reference row")
+        if row["location"] != case["location"] or row["target"] != case["target"]:
+            continue
+        _require(re.fullmatch(r"(?:0|-?[1-9][0-9]*)", row["horizon"]),
+                 "invalid native FluSight horizon coordinate")
+        if row["horizon"] != "1":
+            continue
+        case_seen = True
+        _require(row["target_end_date"] == case["target_end_date"] and row["output_type"] == "quantile",
+                 "FluSight case target/output mismatch")
+        q, value = _quantile_number(row["output_type_id"]), _quantile_number(row["value"])
+        _require(q in _QUANTILE_LEVELS and q not in selected, "unexpected or duplicate quantile")
+        selected[q] = value
+    _require(rows_seen > 0, "empty forecast source")
+    quantiles = bracket = None
+    if case_seen:
+        _require(set(selected) == set(_QUANTILE_LEVELS), "missing quantile levels")
+        values = [selected[q] for q in _QUANTILE_LEVELS]
+        _require(values == sorted(values), "crossed quantiles")
+        quantiles = [{"q":str(q),"value":str(v)} for q,v in zip(_QUANTILE_LEVELS,values)]
+        bracket = _historical_quantile_gt_bracket(selected, Decimal(query["threshold"]))
+    result = {"schema":FLUSIGHT_VIEW_SCHEMA,"scope":body["scope"],"as_of":body["as_of"],
+              "status":"PINNED_HISTORICAL_QUANTILES" if selected else "UNKNOWN_CASE_NOT_FOUND",
+              "source":source,"case":case,"query":query,"quantiles":quantiles,"probability_bracket":bracket,
+              "availability_status":"PROXY","eligible_for_strict_pit":False,
+              "source_authentication":"CALLER_DECLARED_NOT_AUTHENTICATED",
+              "limitations":("Conditional only on archived generalized-inverse FluSight quantile grid; "
+                             "rounding/convention may limit interpretation. Commit chronology is not "
+                             "independently verified publication. No clinical or current forecast."),
+              "formal_gate_advanced":False,"probability":None,"probability_issued":False,
+              "default_changed":False,"job_created":False}
+    return {**result,"projection_sha256":fingerprint(result)}
+
+
+def read_flusight_quantile_view(manifest_path, expected_manifest_sha256, table_path, raw_path):
+    def project(body):
+        try:
+            return project_flusight_quantile_view(body, _local_bytes(raw_path, LIMIT))
+        except csv.Error as exc:
+            raise ValueError("malformed FluSight forecast CSV") from exc
+    return _read_pinned_evidence(manifest_path, expected_manifest_sha256, table_path,
+                                 FLUSIGHT_VIEW_MANIFEST, project)
+
+
+def project_flusight_quantile_question(parent, utterance):
+    return _project_attached_quantile_question(parent, utterance, flusight=True)
