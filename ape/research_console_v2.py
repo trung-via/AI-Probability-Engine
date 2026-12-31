@@ -732,7 +732,9 @@ def historical_bundle_gui(result):
     win = tk.Tk()
     ape2 = result.get("schema") == "APE.ResearchEvidenceBundle.v2"
     version_only = result.get("schema") == "APE.VersionedEvidenceView.v1"
-    win.title("APE 2.0 Research Console - Versioned evidence (read-only)" if version_only else
+    label_sensitivity = result.get("schema") == "APE.MonthlyReleaseLabelSensitivityView.v1"
+    win.title("APE 2.0 Research Console - Historical label sensitivity (read-only)" if label_sensitivity else
+              "APE 2.0 Research Console - Versioned evidence (read-only)" if version_only else
               "APE 2.0 Research Console - Offline evidence (read-only)" if ape2 else
               "APE Research Console V2 - Historical evidence (read-only)")
     win.geometry("1120x780")
@@ -753,6 +755,12 @@ def historical_bundle_gui(result):
         v=result["versioned"]
         ttk.Label(win,text=(f"Versions: {sum(v['record_counts'].values())} | Cutoff queries: {len(v['queries'])} | "
                             "Independently authenticated: 0 | Ensemble/benchmark: not supplied")).pack(anchor="w")
+    if label_sensitivity:
+        for release, score in result["scores"].items():
+            ttk.Label(win, text=(f"{release} | {score['role']} | Matched: {score['matched']} | "
+                                 f"Brier B/C: {score['brier_baseline']:.6f}/{score['brier_candidate']:.6f} | "
+                                 f"Label flips: {score['flips_from_primary']}")).pack(anchor="w")
+        ttk.Label(win, text="Monthly vintage only; no publication, label maturity or new forecast claim.").pack(anchor="w")
     frame = ttk.Frame(win)
     frame.pack(fill="both", expand=True)
     body = tk.Text(frame, wrap="none")
@@ -792,12 +800,15 @@ def main(argv=None):
     p.add_argument("--ape2-pin",help="Independently supplied manifest SHA256")
     p.add_argument("--ape2-table",help="Explicit local APE 2.0 research evidence table")
     p.add_argument("--ape2-cli",action="store_true",help="Print the same read-only APE 2.0 projection as GUI")
-    p.add_argument("--ape2-version-only",action="store_true",help="Explicit pinned versioned evidence view (no ensemble/benchmark); read-only, not source authentication")
+    view=p.add_mutually_exclusive_group()
+    view.add_argument("--ape2-version-only",action="store_true",help="Explicit pinned versioned evidence view (no ensemble/benchmark); read-only, not source authentication")
+    view.add_argument("--ape2-label-sensitivity",action="store_true",help="Historical monthly target-release label sensitivity; no forecast issuance")
+    p.add_argument("--ape2-cohort-pin",help="Independent frozen cohort fingerprint; required only for label sensitivity")
     a=p.parse_args(argv)
     bundle=(a.bundle_manifest,a.bundle_pin,a.bundle_table)
     ape2=(a.ape2_manifest,a.ape2_pin,a.ape2_table)
-    if any(v is not None for v in ape2) or a.ape2_cli or a.ape2_version_only:
-        if (not all(ape2) or any(v is not None for v in bundle) or a.bundle_cli or
+    if any(v is not None for v in ape2) or a.ape2_cli or a.ape2_version_only or a.ape2_label_sensitivity or a.ape2_cohort_pin is not None:
+        if (not all(ape2) or a.ape2_label_sensitivity!=(a.ape2_cohort_pin is not None) or any(v is not None for v in bundle) or a.bundle_cli or
                 a.data_dir is not None or a.job_dir is not None or
                 a.question is not None or a.research_summary is not None or a.historical_ledger or
                 a.freeze_ref is not None or a.reply or a.read_only or a.intent_review_in is not None or
@@ -805,10 +816,10 @@ def main(argv=None):
                 a.demo_question is not None or a.result_out is not None or a.exit_after_result or a.mode!="baseline"):
             p.error("APE 2.0 reader requires all three local inputs and no other mode")
         from .historical_evidence import read_research_evidence_bundle
-        from .research_evidence_v2 import read_versioned_evidence_view
+        from .research_evidence_v2 import read_versioned_evidence_view, read_release_label_sensitivity_view
         reader=read_versioned_evidence_view if a.ape2_version_only else read_research_evidence_bundle
         try:
-            result=reader(*ape2)
+            result=read_release_label_sensitivity_view(*ape2,a.ape2_cohort_pin) if a.ape2_label_sensitivity else reader(*ape2)
         except (OSError, UnicodeError, ValueError, TypeError, RecursionError, OverflowError):
             p.error("invalid or unavailable pinned APE 2.0 evidence bundle")
         if a.ape2_cli:
