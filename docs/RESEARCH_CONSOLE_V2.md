@@ -128,6 +128,7 @@ are refused. This narrow NEXT76 reader parses the observed 112-byte layout,
 station 03017/KDEN/DEN and LST UTC-7 with a separate UTC HHMM check. No general
 archive-layout claim. It computes only (2022-05-15 12Z, 2022-05-16 06Z] endpoints;
 1,080 candidate minutes and four required preceding minutes, never future values.
+Only dry-bulb temperature is used (blank dew or precipitation does not disqualify it).
 Temperature-identical duplicates are counted as consensus, conflicting or
 invalid temperature and missing minutes exclude affected windows. All ties and
 five integer values per tie are returned. An observed maximum is descriptive on

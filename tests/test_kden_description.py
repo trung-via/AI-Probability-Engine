@@ -52,6 +52,16 @@ class KdenDescriptionTests(unittest.TestCase):
         self.assertEqual(result['description']['maximum_f'], 8)
         self.assertEqual(result['description']['ties'][0]['integer_f'], [8]*5)
 
+    def test_missing_dew_does_not_invalidate_temperature(self):
+        rows = [row(i, 8) for i in range(-3, 2)]
+        rows[1] = rows[1][:97] + b' ' * 5 + rows[1][102:]
+        duplicate = rows[0][:97] + b' ' * 5 + rows[0][102:]
+        result = self.read(rows + [duplicate])
+        self.assertEqual(result['valid_windows'], 1)
+        self.assertEqual(result['description']['maximum_f'], 8)
+        self.assertEqual(result['minute_status']['duplicate_temperature_consensus'], 1)
+        self.assertEqual(result['minute_status']['conflicting_or_invalid'], 0)
+
     def test_hash_tamper_and_utc_conflict(self):
         raw = row(1, 4)
         self.path.write_bytes(raw + b' ')

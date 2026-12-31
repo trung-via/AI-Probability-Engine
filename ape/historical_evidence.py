@@ -251,8 +251,9 @@ def read_kden_description(raw_path, expected_sha256):
         _require(t.strftime("%H%M") == s[25:29] and s[13:19] == "202205", "UTC/month mismatch")
         if start - 3 * minute <= t <= end:
             temp = s[92:97].strip()
-            tail = re.search(r"(?<!\S)([-+]?\d+)\s+([-+]?\d+)\s*$", s)
-            valid = re.fullmatch(r"[-+]?\d+", temp) and tail and tail[1] == temp and tail[2] == s[97:102].strip()
+            # Fixed dry-bulb field only: unrelated dew/precip missingness is not
+            # a reason to exclude a temperature-identical minute.
+            valid = re.fullmatch(r"[-+]?\d+", temp)
             rows[t].append(int(temp) if valid else None)
     values = {}
     statuses = Counter()
