@@ -12,11 +12,15 @@ from .ape2_benchmark import evaluate_frozen
 from .ape2_diagnostics import triptych, threshold_decision
 from .evidence_worksheet_v1 import review_worksheet
 from .historical_evidence import _local_bytes, _json, _digest, _require
+from .mathematics import binary_brier
+from math import fsum
 
 SCHEMA = "APE.ResearchEvidenceBundle.v2"
 MANIFEST = "APE.ResearchEvidenceBundleManifest.v2"
 VERSION_VIEW_SCHEMA = "APE.VersionedEvidenceView.v1"
 VERSION_VIEW_MANIFEST = "APE.VersionedEvidenceViewManifest.v1"
+LABEL_VIEW_SCHEMA = "APE.MonthlyReleaseLabelSensitivityView.v1"
+LABEL_VIEW_MANIFEST = "APE.MonthlyReleaseLabelSensitivityViewManifest.v1"
 LIMIT = 16 * 1024 * 1024
 
 def _fields(obj, keys):
@@ -353,3 +357,89 @@ def read_research_evidence(manifest_path, expected_manifest_sha256, table_path):
 def read_versioned_evidence_view(manifest_path, expected_manifest_sha256, table_path):
     return _read_pinned_evidence(manifest_path, expected_manifest_sha256, table_path,
                                  VERSION_VIEW_MANIFEST, project_versioned_evidence_view)
+
+
+def _month(value):
+    _require(type(value) is str and re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", value) is not None,
+             "invalid monthly vintage coordinate")
+    year, month = map(int, value.split("-"))
+    _require(year > 0, "invalid monthly vintage year")
+    return year * 12 + month - 1
+
+
+def project_release_label_sensitivity_view(body, expected_cohort_sha256):
+    """Historical, complete-case diagnostic for one frozen monthly cohort.
+
+    The second independent caller pin binds target coordinates, release meanings,
+    selected probabilities and labels together, not merely the enclosing table.
+    It attests caller-supplied bytes only; no publication or maturity inference.
+    """
+    _fields(body,"schema scope as_of cohort source_receipts")
+    _require(body["schema"]==LABEL_VIEW_SCHEMA and body["scope"]=="HISTORICAL_RESEARCH_ONLY",
+             "unsupported historical label sensitivity scope")
+    as_of=utc(body["as_of"])
+    _require(as_of<=datetime.now(timezone.utc),"future evidence snapshot")
+    limit=as_of.year*12+as_of.month-1
+    cohort=body["cohort"]
+    _fields(cohort,"source_rows_sha256 event_definition primary_release alternate_releases rows")
+    pin=_digest(expected_cohort_sha256)
+    _require(fingerprint(cohort)==pin,"independent frozen cohort pin mismatch")
+    source_pin=_digest(cohort["source_rows_sha256"])
+    receipts=_source_receipts(body["source_receipts"])
+    _require(any(r["artifact_sha256"]==source_pin for r in receipts),"frozen row source receipt missing")
+    _require(type(cohort["event_definition"]) is str and 0<len(cohort["event_definition"].strip())<=2048,
+             "event definition required")
+    primary=cohort["primary_release"]
+    _require(primary=="FIRST_SCHEDULED","primary release must be first scheduled")
+    alternatives=cohort["alternate_releases"]
+    _fields(alternatives,"THIRD_SCHEDULED FIXED_VINTAGE")
+    _require(alternatives["THIRD_SCHEDULED"]=="THIRD_SCHEDULED","third release semantics mismatch")
+    fixed_month=_month(alternatives["FIXED_VINTAGE"])
+    _require(fixed_month<=limit,"future fixed vintage coordinate")
+    releases=(primary,"THIRD_SCHEDULED","FIXED_VINTAGE")
+    rows=cohort["rows"]
+    _require(type(rows) is list and 0<len(rows)<=10000,"nonempty bounded complete cohort required")
+    targets=[]
+    for row in rows:
+        _fields(row,"target_month origin_month p labels")
+        target=_month(row["target_month"])
+        _require(_month(row["origin_month"])<target,"origin must precede target month")
+        targets.append(target)
+        _fields(row["p"],"baseline candidate")
+        _require(all(type(p) in (int,float) and 0<=p<=1 for p in row["p"].values()),"invalid frozen probability")
+        _fields(row["labels"]," ".join(releases))
+        expected=(target+1,target+3,fixed_month)
+        _require(expected[1]<fixed_month<=limit,"fixed vintage must follow third release")
+        for release, vintage in zip(releases,expected):
+            label=row["labels"][release]
+            _fields(label,"vintage_month y")
+            _require(_month(label["vintage_month"])==vintage<=limit,"release vintage coordinate mismatch or future month")
+            _require(type(label["y"]) is int and label["y"] in (0,1),"complete binary labels required")
+    _require(targets==sorted(set(targets)),"duplicate or unordered target month")
+    baseline=[r["p"]["baseline"] for r in rows]
+    candidate=[r["p"]["candidate"] for r in rows]
+    ys={k:[r["labels"][k]["y"] for r in rows] for k in releases}
+    primary_y=ys[primary]
+    summary={}
+    for release in releases:
+        y=ys[release]
+        b,c=binary_brier(baseline,y),binary_brier(candidate,y)
+        contributions=[-2*(pc-pb)*(yi-y0) for pb,pc,yi,y0 in zip(baseline,candidate,y,primary_y)]
+        summary[release]={"role":"PRIMARY_TARGET" if release==primary else "LABEL_SENSITIVITY_ONLY",
+            "matched":len(rows),"positive":sum(y),"flips_from_primary":sum(a!=b for a,b in zip(y,primary_y)),
+            "brier_baseline":b,"brier_candidate":c,"paired_gap_candidate_minus_baseline":c-b,
+            "paired_gap_shift_from_primary":fsum(contributions)/len(rows),
+            "flip_attribution":[{"target_month":row["target_month"],"gap_shift":v} for row,yi,y0,v in zip(rows,y,primary_y,contributions) if yi!=y0]}
+    result={"schema":LABEL_VIEW_SCHEMA,"scope":body["scope"],"as_of":body["as_of"],
+        "status":"PINNED_HISTORICAL_LABEL_SENSITIVITY_READ_ONLY_NOT_AUTHENTICATED",
+        "cohort_sha256":pin,"source_receipts":receipts,"cohort":cohort,"scores":summary,
+        "availability_basis":"MONTHLY_VINTAGE_COORDINATES_ONLY_NOT_PUBLICATION_OR_LABEL_MATURITY",
+        "independently_authenticated_records":0,"probability":None,"probability_issued":False,
+        "formal_gate_advanced":False,"default_changed":False,"job_created":False,
+        "note":"Same frozen probabilities for all labels. Alternate labels are retrospective sensitivity, not new predictions or prospective score; no inference or acceptance."}
+    return {**result,"projection_sha256":fingerprint(result)}
+
+
+def read_release_label_sensitivity_view(manifest_path, expected_manifest_sha256, table_path, expected_cohort_sha256):
+    return _read_pinned_evidence(manifest_path, expected_manifest_sha256, table_path,
+                                 LABEL_VIEW_MANIFEST, lambda body:project_release_label_sensitivity_view(body,expected_cohort_sha256))
