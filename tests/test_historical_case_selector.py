@@ -20,7 +20,7 @@ class CaseSelectorTests(unittest.TestCase):
    with patch.object(ev,'_local_bytes',wraps=ev._local_bytes) as read,patch.object(console,'historical_case_selection_gui') as gui:
     console.main(self.cli(a));self.assertEqual(read.call_count,6)
     parents=gui.call_args.args[0];self.assertEqual(len(parents),2)
-   for extra in [['--ape2-cli'],['--question','any'],['--ape2-version-only'],['--ape2-flusight-quantile-view'],['--ape2-quantile-view'],['--bundle-cli'],['--kden-cli'],['--read-only'],['--data-dir',s],['--job-dir',s],['--mode','research']]:
+   for extra in [['--ape2-cli'],['--question','any'],['--ape2-version-only'],['--ape2-flusight-quantile-view'],['--ape2-quantile-view'],['--bundle-cli'],['--kden-cli'],['--read-only'],['--data-dir',s],['--job-dir',s],['--mode','research'],['--mode','baseline']]:
     with redirect_stderr(io.StringIO()),patch.object(ev,'_local_bytes') as read,patch.object(console,'historical_case_selection_gui') as gui:
      with self.assertRaises(SystemExit):console.main(self.cli(a)+extra)
      read.assert_not_called();gui.assert_not_called()
@@ -35,7 +35,7 @@ class CaseSelectorTests(unittest.TestCase):
      gui.assert_not_called()
    # Different table/manifest threshold but same logical parent identity.
    import hashlib
-   table=Path(a[0][3]);b=json.loads(table.read_text());b['query']['threshold']=150
+   table=Path(a[0][3]);b=json.loads(table.read_text());b['query']['threshold']=150;b['query']['cutoff']='2022-09-08T07:00:00+07:00'
    t=d/'alt-table.json';t.write_text(json.dumps(b));raw_t=t.read_bytes()
    m=d/'alt-m.json';m.write_text(json.dumps(dict(schema=ev.QUANTILE_VIEW_MANIFEST,table_sha256=hashlib.sha256(raw_t).hexdigest(),table_bytes=len(raw_t))))
    alt=('ecdc',str(m),hashlib.sha256(m.read_bytes()).hexdigest(),str(t),a[0][-1])

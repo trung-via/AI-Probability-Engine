@@ -834,6 +834,7 @@ def historical_bundle_gui(result, *, quantile_parent=None):
 def load_historical_case_attachments(attachments):
     """Load only explicit independently pinned tuples; no discovery or guessing."""
     from .research_evidence_v2 import read_historical_quantile_view, read_flusight_quantile_view
+    from .versioned_evidence import utc
     if not 2 <= len(attachments) <= 8:
         raise ValueError("provide two to eight explicit case attachments")
     parents = []; seen = set()
@@ -854,7 +855,7 @@ def load_historical_case_attachments(attachments):
             identity = (parent["schema"], source["archive"], source["model"],
                         source["commit"], source["raw_sha256"],
                         json.dumps(parent["case"],sort_keys=True),
-                        parent["query"]["cutoff"])
+                        utc(parent["query"]["cutoff"]).isoformat())
             if identity in seen:
                 raise ValueError("duplicate case attachment")
             seen.add(identity);parents.append(parent)
@@ -978,7 +979,13 @@ def main(argv=None):
                    help="Explicit pinned GUI case tuple; repeat for the dedicated selector")
     a=p.parse_args(argv)
     if a.ape2_case is not None:
-        if any(value != p.get_default(name) for name,value in vars(a).items() if name!="ape2_case"):
+        # Explicit ordinary-default flags (e.g. --mode baseline) are still
+        # mixed mode. Accept only literal repeated six-token case tuples.
+        import sys
+        raw_args=list(sys.argv[1:] if argv is None else argv)
+        if (len(raw_args)!=6*len(a.ape2_case) or
+                any(raw_args[i*6:i*6+6] != ["--ape2-case", *case]
+                    for i,case in enumerate(a.ape2_case))):
             p.error("historical case selector accepts only repeated --ape2-case tuples")
         try: parents=load_historical_case_attachments(a.ape2_case)
         except (ValueError,TypeError) as exc:
