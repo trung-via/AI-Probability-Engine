@@ -269,7 +269,7 @@ python -X utf8 -m ape.research_console_v2 --ape2-intelligence-case --ape2-manife
 Manifest uses the existing exact local reader with schema `APE.IntelligenceCaseViewManifest.v1`,
 `table_bytes` and `table_sha256`. Table schema `APE.IntelligenceCaseView.v1` contains
 `scope` (only `SYNTHETIC_FIXTURE` or `PUBLIC_DEV_EXPLORATORY`), historical `as_of`,
-`cohort_sha256`, `rows`, and `score_uncertainty`. Scope is explicitly declared, not independently
+`cohort_sha256`, `display_scope` (EXCERPT or COMPLETE), `rows`, and `score_uncertainty`. Scope is explicitly declared, not independently
 authenticated. A row binds case/event/domain/split, source reference/hash, model ID/hash,
 receipt hash, issue/cutoff/target interval/fit cutoff, fold, latency, raw A and fixed B probabilities,
 reason, fallback, historical label/receipt/maturity, Memory C/D, optional point interval and canonical
@@ -288,4 +288,9 @@ historical comparison. A known outcome allows arithmetic Brier delta and adverse
 Point uncertainty is explicitly null unless a probability interval with method/receipt is supplied.
 `score_uncertainty` records separately supplied aggregate B-A/C-B/D-B Brier differences, paired n,
 intervals and receipt hashes, never a per-case interval. A NOT_RUN score has null values and
-cannot be presented as zero effect. No score aggregation or scientific promotion occurs in this view.
+cannot be presented as zero effect. A NOT_RUN aggregate cannot contradict displayed same-model
+APPLIED cases with known outcomes. For a complete display or when the displayed scored rows
+already cover its paired count, the reader requires a measured branch for Memory and checks the
+supplied arithmetic mean Brier difference against those cases. An EXCERPT may legitimately display
+fewer cases than the aggregate paired count; its interval remains caller-bound and is not
+reconstructed from a subset. No scientific promotion occurs in this view.
