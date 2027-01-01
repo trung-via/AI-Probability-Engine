@@ -1,0 +1,82 @@
+{
+  "as_of": "2027-01-01T10:10:11Z",
+  "rows": [
+    {
+      "case_id": "TMIN_W04_OCT_NOV",
+      "metrics": {
+        "a_brier": 0.10569701953,
+        "b_brier": 0.09726359691,
+        "b_minus_a_ci14": null,
+        "b_minus_a_ci7": null,
+        "event_ci": null,
+        "event_n": 1142,
+        "non_event_n": 2750,
+        "paired_n": 3892,
+        "relative_gain_pct": 7.978865,
+        "requested_n": 4087,
+        "unknown_n": 195
+      },
+      "row_sha256": "7f68e002998ee1d5ea423f055d4de43d6144a8ed01d586608cef90ae9be73a32",
+      "source": {
+        "artifact_sha256": "018e1bdfb6973f4ab99babf882fe82e3dcef3a9caf2d78ae361e4d17a242759f",
+        "body_sha256": "5caba99ceccac0ec698e7e437b4718a333f9c03bcd03c56d869bda7180541f13",
+        "receipt_at": "2027-01-01T06:09:18Z",
+        "url": "https://github.com/trung-via/AI-Probability-Engine/issues/13#issuecomment-8274579849"
+      }
+    },
+    {
+      "case_id": "TMIN_W09_JUNE",
+      "metrics": {
+        "a_brier": 1.988862370724e-06,
+        "b_brier": 1.027945646872e-05,
+        "b_minus_a_ci14": [
+          1.312985e-10,
+          1.7950371614e-05
+        ],
+        "b_minus_a_ci7": [
+          1.312985e-10,
+          2.3601373195e-05
+        ],
+        "event_ci": null,
+        "event_n": 0,
+        "non_event_n": 1257,
+        "paired_n": 1257,
+        "relative_gain_pct": -416.8511,
+        "requested_n": 1290,
+        "unknown_n": 33
+      },
+      "row_sha256": "ebe3ffb4f295dd21431b2b5badd2fa658bd8b94987f0094683aa8136367df574",
+      "source": {
+        "artifact_sha256": "4720a3d2857566f40ca5a50e0b71bcea2ee846893bc68b35b56c82c5592d8a62",
+        "body_sha256": "2be3107186c11dbfdae87fc3356357d8c782405f1868b9eaa1a972750c92d42c",
+        "receipt_at": "2027-01-01T10:10:11Z",
+        "url": "https://github.com/trung-via/AI-Probability-Engine/issues/13#issuecomment-8278637604"
+      }
+    },
+    {
+      "case_id": "ROUTER_V22_METADATA",
+      "metrics": {
+        "compatible_target_horizon_pairs": 0,
+        "considered_decisions": 12,
+        "directional_pairs": 12,
+        "fallbacks": 12,
+        "learned_decisions": 0,
+        "prior_ab_receipt_pairs": 6,
+        "prior_full_abef": 0,
+        "regret": null,
+        "scored_comparisons": 0,
+        "switches": 0,
+        "verified_common_pair_ids": 0
+      },
+      "row_sha256": "a111596ac9d15ef18bd4683a2cc0a1e74caaa81b92fe5ace93f7b0f96e8674d7",
+      "source": {
+        "artifact_sha256": "84394485b674a5823f044a3ebc618cfb387874bfad9421fc12e206766839387c",
+        "body_sha256": "d6e71e7e4825fc5599b6fdc97c3ee4ba6cbec3a31d6e25171da533d65c8759b6",
+        "receipt_at": "2027-01-01T08:54:46Z",
+        "url": "https://github.com/trung-via/AI-Probability-Engine/issues/13#issuecomment-8277407927"
+      }
+    }
+  ],
+  "schema": "APE.Intelligence32ReceiptSummary.v1",
+  "scope": "PUBLISHED_AGGREGATES"
+}
