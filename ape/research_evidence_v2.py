@@ -490,8 +490,9 @@ def _case_row(row, as_of, expected_split):
                 ("B xấu hơn A trên ca này" if delta>0 else "B không xấu hơn A trên ca này")}
 
 
-def _case_score_uncertainty(values, models):
+def _case_score_uncertainty(values, rows, display_scope):
     _require(type(values) is list and len(values)<=128,"invalid score uncertainty summaries")
+    models={r["model_id"] for r in rows}
     seen=set()
     for v in values:
         _fields(v,"model_id comparison status paired_n delta_brier ci_lower ci_upper method receipt_sha256")
@@ -501,12 +502,32 @@ def _case_score_uncertainty(values, models):
         _require(v["model_id"] in models and key not in seen,"unknown or duplicate score comparison")
         seen.add(key)
         _require(v["status"] in ("MEASURED_EXPLORATORY","NOT_RUN"),"invalid score comparison status")
+        # Rows may be an excerpt of the aggregate cohort. A supplied summary
+        # cannot contradict same-model observed cases actually displayed.
+        paired=[r for r in rows if r["model_id"]==v["model_id"] and r["y"] is not None
+                and r["p_before"] is not None and r["p_after"] is not None]
+        arm=None if comparison=="B-A" else comparison[0]
+        measured_branch=arm is None or any(r["memory"][arm]["status"]=="APPLIED" for r in paired)
         if v["status"]=="NOT_RUN":
-            _require(comparison!="B-A" and all(v[k] is None for k in ("paired_n","delta_brier","ci_lower","ci_upper","method")),
-                     "NOT_RUN is not measured zero effect")
+            _require(arm is not None and not measured_branch and
+                     all(v[k] is None for k in ("paired_n","delta_brier","ci_lower","ci_upper","method")),
+                     "NOT_RUN contradicts displayed measured branch or contains measured values")
             continue
-        _require(type(v["paired_n"]) is int and v["paired_n"]>0,"invalid score case count")
-        _require(type(v["delta_brier"]) in (int,float) and -1<=v["delta_brier"]<=1,"invalid score delta")
+        n=v["paired_n"]
+        _require(type(n) is int and n>0 and n>=len(paired),"invalid score case count")
+        _require(display_scope!="COMPLETE" or n==len(paired),"complete display score count mismatch")
+        delta=v["delta_brier"]
+        _require(type(delta) in (int,float) and -1<=delta<=1,"invalid score delta")
+        if display_scope=="COMPLETE" or n==len(paired):
+            _require(measured_branch,"measured memory summary has no measured branch in covered cases")
+            # In a genuinely measured aggregate, fallback rows are included
+            # as mechanical B copies; they are never evidence of Memory benefit.
+            displayed_delta=fsum(
+                r["brier_delta_B_minus_A"] if arm is None else
+                (r["memory"][arm]["probability"]-r["y"])**2-(r["p_after"]-r["y"])**2
+                for r in paired)/n
+            _require(math.isclose(delta,displayed_delta,rel_tol=1e-12,abs_tol=1e-12),
+                     "covered score delta contradicts displayed cases")
         lo=v["ci_lower"];hi=v["ci_upper"]
         if lo is None or hi is None:
             _require(lo is None and hi is None and v["method"] is None,"partial score interval")
@@ -519,7 +540,8 @@ def _case_score_uncertainty(values, models):
 
 def project_intelligence_case_view(body):
     """Read caller-bound historical DEV/fixture comparisons only; no evaluator."""
-    _fields(body,"schema scope as_of cohort_sha256 rows score_uncertainty")
+    _fields(body,"schema scope as_of cohort_sha256 display_scope rows score_uncertainty")
+    _require(body["display_scope"] in ("EXCERPT","COMPLETE"),"invalid historical display scope")
     _require(body["schema"]==INTELLIGENCE_CASE_SCHEMA,"unsupported intelligence case view")
     scopes={"SYNTHETIC_FIXTURE":"FIXTURE","PUBLIC_DEV_EXPLORATORY":"DEV"}
     _require(type(body["scope"]) is str and body["scope"] in scopes,"protected or unsupported scope")
@@ -531,11 +553,13 @@ def project_intelligence_case_view(body):
     _require(len({r["case_id"] for r in rows})==len(rows),"duplicate case ID")
     _require(len({(r["event_id"],r["model_id"],utc(r["cutoff"])) for r in rows})==len(rows),
              "duplicate case/model/cutoff")
-    scores=_case_score_uncertainty(body["score_uncertainty"],{r["model_id"] for r in rows})
+    scores=_case_score_uncertainty(body["score_uncertainty"],rows,body["display_scope"])
     scope_vi="DỮ LIỆU GIẢ LẬP — KHÔNG PHẢI KẾT QUẢ THỰC" if body["scope"]=="SYNTHETIC_FIXTURE" else "DEV HỒI CỨU KHAI BÁO — CHỈ KHÁM PHÁ"
     result={"schema":INTELLIGENCE_CASE_SCHEMA,"status":"PINNED_INTELLIGENCE_CASE_VIEW_READ_ONLY_NOT_AUTHENTICATED",
             "scope":body["scope"],"scope_vi":scope_vi,"as_of":body["as_of"],"cohort_sha256":body["cohort_sha256"],
-            "rows":rows,"score_uncertainty":scores,
+            "rows":rows,"display_scope":body["display_scope"],
+            "display_scope_vi":"Trích đoạn ca; điểm tổng hợp có thể bao phủ nhiều ca hơn" if body["display_scope"]=="EXCERPT" else "Bảng ca đầy đủ theo khai báo của receipt",
+            "score_uncertainty":scores,
             "score_uncertainty_vi":("Khoảng Brier tổng hợp của mô hình do receipt cung cấp; không phải khoảng xác suất từng ca"
                  if any(v["ci_lower"] is not None for v in scores) else "Không có khoảng Brier tổng hợp do receipt cung cấp"),
             "note_vi":"Chỉ đọc artefact đã ghim SHA. Không chứng thực nguồn, không dự báo mới, không thay mặc định; sai khác Brier từng ca là mô tả hồi cứu.",
