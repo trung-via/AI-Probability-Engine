@@ -743,6 +743,7 @@ def historical_bundle_gui(result, *, quantile_parent=None):
         win.title("APE Intelligence 3.0 — So sánh DEV (chỉ đọc)")
         ttk.Label(win,text=result["scope_vi"],font=("Segoe UI",12,"bold")).pack(anchor="w")
         ttk.Label(win,text=result["note_vi"],wraplength=1080).pack(anchor="w")
+        ttk.Label(win,text=result["display_scope_vi"],wraplength=1080).pack(anchor="w")
         ttk.Label(win,text=result["score_uncertainty_vi"],wraplength=1080).pack(anchor="w")
         for score in result["score_uncertainty"][:3]:
             text=(f"Điểm {score['comparison']} | NOT_RUN — không đo hiệu ứng" if score["status"]=="NOT_RUN" else
