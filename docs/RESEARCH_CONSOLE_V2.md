@@ -328,3 +328,34 @@ displayed eligible paired deltas; excerpts may describe a larger caller-pinned c
 Intervals are aggregate score uncertainty, not individual probability intervals. UNKNOWN=null is distinct from 0.
 No new model, donor search, job, forecast, default, scorer, publication-time authentication or gate is introduced.
 Private actual DEV receipts and synthetic fixture test are separate; no historical comparison implies new Router execution.
+
+## Intelligence 3.2 — published aggregate summary, read-only
+
+The three frozen #13 aggregate receipts are transcribed in
+`examples/intelligence32_receipts.json` with exact count, published metric,
+comment body SHA256 and published artifact SHA256. They are independent of
+the individual-probability Intelligence 3.1 case view. The table pin and
+the three built-in published row pins bind the extracts; even a re-sealed
+table cannot alter published values or source references. The reader does
+not authenticate GitHub, open the referenced artifact, access consumed
+p/y, fit a model, or infer that a published receipt existed before a forecast.
+
+```console
+python -m ape.research_console_v2 --ape3-intelligence-summary --ape2-manifest examples/intelligence32_receipts_manifest.json --ape2-pin f6cab77f2f7c5eb034b9a99c57084e0154fa955cc1a60f2518585439f4600c87 --ape2-table examples/intelligence32_receipts.json --ape2-cli
+```
+
+Omit `--ape2-cli` for the Vietnamese Tk Console V3 view. Internal Python API:
+`ape.research_evidence_v2.read_intelligence32_receipt_summary(manifest_path, expected_manifest_sha256, table_path)`.
+The three cases are W04 Oct–Nov Tmin ([#8274579849](https://github.com/trung-via/AI-Probability-Engine/issues/13#issuecomment-8274579849)),
+W09 June Tmin ([#8278637604](https://github.com/trung-via/AI-Probability-Engine/issues/13#issuecomment-8278637604)),
+and Router v2.2 metadata ([#8277407927](https://github.com/trung-via/AI-Probability-Engine/issues/13#issuecomment-8277407927)).
+W04 reports B's +7.978865% relative Brier improvement; no B−A interval was
+published there (the C−A interval must not be substituted). W09 reports
+zero events, not unknown event count; event uncertainty is unavailable.
+The Router has zero compatible pairs and zero learned decisions in 12
+considered metadata decisions. Fallbacks are not learned switches;
+unmeasured regret is null, not zero. No original scorer is called; B−A
+is simple subtraction of the published displayed Brier numbers, not a
+new score. Actual retrospective scores and metadata-only NOT_RUN are
+distinguished from a `SYNTHETIC_FIXTURE` scope with null receipt provenance.
+No predicted probability, production default change, forecast or job is issued.
