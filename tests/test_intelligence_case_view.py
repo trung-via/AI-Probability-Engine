@@ -286,6 +286,50 @@ class Intelligence31CaseTests(unittest.TestCase):
         reject(lambda b,r:b["scores"][1].update(delta_brier=0))
         reject(lambda b,r:b["rows"].append(copy.deepcopy(r)))
 
+    def test_v3_endpoint_e_exact_fixed_b_or_raw_fallback(self):
+        def endpoint_case(idx, probability):
+            b=fixture31();r=b["rows"][idx];c=r["case"]
+            if idx==0:
+                c["p_raw"]=0.0
+                # Remove F/its decision so this tests only E endpoint semantics.
+                r["F"].update(status="NOT_RUN",probability=None,receipt_sha256=None)
+                r["alpha"]=None
+            r["E"]=dict(status="HISTORICAL",probability=probability,reason="SYNTHETIC_E",
+                        receipt_sha256=fingerprint("endpoint-e"))
+            r["router"]=dict(status="HISTORICAL_REPLAY",selected="E",probability=probability,
+                        reason="SYNTHETIC_E_REPLAY",receipt_sha256=fingerprint("endpoint-router"))
+            r["case"]=seal(c);b["rows"][idx]=seal(r)
+            # Remove old summary when paired values change; recompute below when needed.
+            b["scores"]=[]
+            return b
+        for idx in (0,2):
+            with self.subTest(idx=idx):
+                bad=endpoint_case(idx,.9)
+                with self.assertRaises(ValueError):ev.project_intelligence31_case_view(bad)
+                with tempfile.TemporaryDirectory() as tmp:
+                    m,p,t=write_fixture31(Path(tmp),bad)
+                    with self.assertRaises(ValueError):ev.read_intelligence31_case_view(m,p,t)
+                    args=["--ape3-intelligence-case","--ape2-manifest",str(m),"--ape2-pin",p,"--ape2-table",str(t)]
+                    with redirect_stderr(io.StringIO()),patch.object(console,"historical_bundle_gui") as gui,self.assertRaises(SystemExit):
+                        console.main(args)
+                    gui.assert_not_called()
+        a=ev.project_intelligence31_case_view(endpoint_case(0,.2))["rows"][0]
+        self.assertEqual(a["candidates"]["E"]["probability"],.2)
+        self.assertEqual(a["historical_final_probability"],.2)
+        c=ev.project_intelligence31_case_view(endpoint_case(2,0.0))["rows"][2]
+        self.assertEqual(c["candidates"]["E"]["probability"],0.0)
+        self.assertEqual(c["historical_final_probability"],0.0)
+        self.assertIsNone(c["case"]["brier_delta_B_minus_A"])
+        self.assertIsNone(c["case"]["adverse"])
+        self.assertIsNone(c["candidate_brier_delta_vs_A"]["B"])
+        miss=fixture31()
+        self.assertIsNone(ev.project_intelligence31_case_view(miss)["rows"][1]["candidates"]["E"]["probability"])
+        # Bad E cannot be rescued by a matching-but-fabricated aggregate or router replay.
+        wrong=endpoint_case(0,.9)
+        wrong["scores"]=[dict(comparison="E-A",status="MEASURED_EXPLORATORY",requested_n=3,
+             paired_n=1,delta_brier=.81,ci_lower=None,ci_upper=None,method=None,receipt_sha256=fingerprint("bad-e-score"))]
+        with self.assertRaises(ValueError):ev.project_intelligence31_case_view(wrong)
+
     def test_v3_api_cli_gui_same_projection_and_corruption(self):
         with tempfile.TemporaryDirectory() as tmp:
             m,p,t=write_fixture31(Path(tmp));result=ev.read_intelligence31_case_view(m,p,t)

@@ -1068,6 +1068,11 @@ def _int31_row(row, as_of, split):
                  "source available after cutoff or without source")
     raw,model=case["p_before"],case["p_after"]
     e=_int31_candidate(row["E"],raw,"E")
+    if e["status"]=="HISTORICAL" and raw in (0,1):
+        # At an exact endpoint E must reuse the frozen B, or raw when B
+        # explicitly fell back. A separately pinned receipt cannot invent E.
+        endpoint=raw if case["fallback"] is not None else model
+        _require(e["probability"]==endpoint,"E endpoint not bound to frozen B/raw fallback")
     f=_int31_candidate(row["F"],raw,"F")
     alpha=row["alpha"]
     if f["status"]=="NOT_RUN":
@@ -1110,6 +1115,12 @@ def _int31_row(row, as_of, split):
     if b_status!="HISTORICAL":
         _require(all(x["status"]=="NOT_RUN" for x in case["memory"].values()),
                  "Memory may not apply on an unrun B")
+        # Retain legacy A/B input/fallback provenance, but an unrun B is not
+        # a measured zero-difference comparison in this V3 projection.
+        case={**case,"brier_delta_B_minus_A":None,"adverse":None,
+              "adverse_vi":"B chưa chạy; giá trị fallback không phải kết quả đo",
+              "status":"UNKNOWN" if raw is None else "B_NOT_RUN_FALLBACK",
+              "status_vi":"Không có xác suất" if raw is None else "B chưa chạy; dùng raw fallback"}
     deltas={name:None if case["y"] is None or raw is None or v["status"]!="HISTORICAL"
             else (v["probability"]-case["y"])**2-(raw-case["y"])**2
             for name,v in candidates.items() if name!="A"}
