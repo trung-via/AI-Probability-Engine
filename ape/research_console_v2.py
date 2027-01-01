@@ -723,7 +723,7 @@ class ConsoleController:
 
 def historical_bundle_text(result):
     """One unchanged projection for CLI and the dedicated read-only GUI."""
-    return json.dumps(result, ensure_ascii=result.get("schema")!="APE.IntelligenceCaseView.v1", sort_keys=True, indent=2)
+    return json.dumps(result, ensure_ascii=result.get("schema") not in ("APE.IntelligenceCaseView.v1","APE.Intelligence31CaseView.v1"), sort_keys=True, indent=2)
 
 
 def historical_bundle_gui(result, *, quantile_parent=None):
@@ -739,6 +739,27 @@ def historical_bundle_gui(result, *, quantile_parent=None):
               "APE Research Console V2 - Historical evidence (read-only)")
     win.geometry("1120x780")
     ttk.Label(win, text="Pinned historical evidence; not source authentication or scientific acceptance.").pack(anchor="w")
+    if result.get("schema")=="APE.Intelligence31CaseView.v1":
+        win.title("APE Intelligence 3.1 — Console V3 (chỉ đọc)")
+        task=result["task"]
+        ttk.Label(win,text=result["scope_vi"],font=("Segoe UI",12,"bold")).pack(anchor="w")
+        ttk.Label(win,text=f"{task['task_id']} | {task['event_definition']} | As-of {result['as_of']}",wraplength=1080).pack(anchor="w")
+        ttk.Label(win,text=f"Nguồn/version: {task['source_version']} | {task['availability_basis']}",wraplength=1080).pack(anchor="w")
+        ttk.Label(win,text=result["note_vi"]+" | "+result["display_scope_vi"],wraplength=1080).pack(anchor="w")
+        for v in result["scores"]:
+            ttk.Label(win,text=(f"{v['comparison']} | NOT_RUN" if v["status"]=="NOT_RUN" else
+                f"{v['comparison']} | Phủ {v['paired_n']}/{v['requested_n']} | Δ Brier {v['delta_brier']!r} | CI {v['ci_lower']!r}, {v['ci_upper']!r}"),wraplength=1080).pack(anchor="w")
+        def p_text(p):
+            return "UNKNOWN" if p is None else repr(p)
+        for r in result["rows"][:3]:
+            c=r["case"]
+            candidate=" | ".join(f"{name} {p_text(v['probability'])} ({v['status']})" for name,v in r["candidates"].items())
+            alpha=None if r["alpha"] is None else r["alpha"]["value"]
+            donor=", ".join(f"{arm}:{d['donor_id']}@{d['available_at']}" for arm,b in c["memory"].items() for d in b["donors"])
+            ttk.Label(win,text=(f"{c['case_id']} | {candidate} | α {p_text(alpha)} | Cuối {p_text(r['historical_final_probability'])} ({r['historical_decision_status']})\n"
+                f"Vintage {r['source_vintage'] or 'UNKNOWN'} | Cutoff {c['cutoff']} | Đích {c['target_start']} → {c['target_end']} | Nhãn {c['label_status']}, y={p_text(c['y'])}\n"
+                f"Δ B−A {p_text(r['candidate_brier_delta_vs_A']['B'])} | Lý do: {r['router']['reason']} | Donor B: {donor or 'NONE/NOT_RUN'}"),
+                wraplength=1080).pack(anchor="w")
     if result.get("schema")=="APE.IntelligenceCaseView.v1":
         win.title("APE Intelligence 3.0 — So sánh DEV (chỉ đọc)")
         ttk.Label(win,text=result["scope_vi"],font=("Segoe UI",12,"bold")).pack(anchor="w")
@@ -989,6 +1010,7 @@ def main(argv=None):
     p.add_argument("--ape2-table",help="Explicit local APE 2.0 research evidence table")
     p.add_argument("--ape2-cli",action="store_true",help="Print the same read-only APE 2.0 projection as GUI")
     view=p.add_mutually_exclusive_group()
+    view.add_argument("--ape3-intelligence-case",action="store_true",help="Explicit pinned Intelligence 3.1 historical case view; read only")
     view.add_argument("--ape2-intelligence-case",action="store_true",help="Explicit pinned historical DEV/fixture algorithm and Memory comparison; read-only")
     view.add_argument("--ape2-version-only",action="store_true",help="Explicit pinned versioned evidence view (no ensemble/benchmark); read-only, not source authentication")
     view.add_argument("--ape2-label-sensitivity",action="store_true",help="Historical monthly target-release label sensitivity; no forecast issuance")
@@ -1000,13 +1022,14 @@ def main(argv=None):
     p.add_argument("--ape2-case",action="append",nargs=5,metavar=("ADAPTER","MANIFEST","PIN","TABLE","RAW"),
                    help="Explicit pinned GUI case tuple; repeat for the dedicated selector")
     a=p.parse_args(argv)
-    if a.ape2_intelligence_case:
+    if a.ape2_intelligence_case or a.ape3_intelligence_case:
         # The isolated reader accepts only the explicit attachment flags,
         # never default/live/job/scheduler switches, even explicit defaults.
         import sys
         raw=list(sys.argv[1:] if argv is None else argv)
         seen=set();i=0
-        unary={"--ape2-intelligence-case","--ape2-cli"}
+        selector="--ape3-intelligence-case" if a.ape3_intelligence_case else "--ape2-intelligence-case"
+        unary={selector,"--ape2-cli"}
         binary={"--ape2-manifest","--ape2-pin","--ape2-table"}
         while i<len(raw):
             flag=raw[i];i+=1
@@ -1017,10 +1040,11 @@ def main(argv=None):
                 if i>=len(raw) or raw[i].startswith("--"):
                     p.error("missing intelligence case evidence input")
                 i+=1
-        if seen-{"--ape2-cli"} != binary|{"--ape2-intelligence-case"}:
+        if seen-{"--ape2-cli"} != binary|{selector}:
             p.error("intelligence case reader needs manifest, independent SHA256 and table")
-        from .research_evidence_v2 import read_intelligence_case_view
-        try:result=read_intelligence_case_view(a.ape2_manifest,a.ape2_pin,a.ape2_table)
+        from .research_evidence_v2 import read_intelligence_case_view, read_intelligence31_case_view
+        reader=read_intelligence31_case_view if a.ape3_intelligence_case else read_intelligence_case_view
+        try:result=reader(a.ape2_manifest,a.ape2_pin,a.ape2_table)
         except (OSError,UnicodeError,ValueError,TypeError,RecursionError,OverflowError):
             p.error("invalid or unavailable pinned intelligence case view")
         if a.ape2_cli:print(historical_bundle_text(result))
