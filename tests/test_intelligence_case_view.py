@@ -49,7 +49,7 @@ def fixture():
     no_donor={**copy.deepcopy(base),"case_id":"fixture-no-donor","event_id":"fixture-e3",
               "p_raw":.4,"p_model":.3,"memory":{"C":not_run(.3),"D":not_run(.3)}}
     return dict(schema=ev.INTELLIGENCE_CASE_SCHEMA,scope="SYNTHETIC_FIXTURE",as_of="2024-08-01T00:00:00Z",
-                cohort_sha256=fingerprint("fixture-cohort"),rows=[seal(x) for x in (base,unknown,no_donor)],
+                cohort_sha256=fingerprint("fixture-cohort"),display_scope="COMPLETE",rows=[seal(x) for x in (base,unknown,no_donor)],
                 score_uncertainty=[])
 
 
@@ -130,7 +130,7 @@ class IntelligenceCaseViewTests(unittest.TestCase):
     def test_score_interval_separate_from_case(self):
         b=fixture();b["score_uncertainty"]=[
             dict(model_id="fixture-model",comparison="B-A",status="MEASURED_EXPLORATORY",
-                 paired_n=2,delta_brier=.03,ci_lower=-.04,ci_upper=.08,
+                 paired_n=2,delta_brier=-.02,ci_lower=-.04,ci_upper=.08,
                  method="SYNTHETIC_FIXTURE interval",receipt_sha256=fingerprint("fixture-score")),
             dict(model_id="fixture-model",comparison="D-B",status="NOT_RUN",paired_n=None,delta_brier=None,
                  ci_lower=None,ci_upper=None,method=None,receipt_sha256=fingerprint("fixture-donor"))]
@@ -138,6 +138,32 @@ class IntelligenceCaseViewTests(unittest.TestCase):
         self.assertIsNone(x["rows"][0]["point_interval"])
         self.assertEqual(x["score_uncertainty"][0]["ci_lower"],-.04)
         self.assertIsNone(x["score_uncertainty"][1]["delta_brier"])
+
+    def test_aggregate_cannot_contradict_displayed_memory_even_if_resealed(self):
+        b=fixture(); c=dict(model_id="fixture-model",comparison="C-B",status="NOT_RUN",
+             paired_n=None,delta_brier=None,ci_lower=None,ci_upper=None,method=None,receipt_sha256=fingerprint("s"))
+        for scope in ("COMPLETE","EXCERPT"):
+            b["display_scope"]=scope;b["score_uncertainty"]=[c]
+            with self.assertRaisesRegex(ValueError,"NOT_RUN contradicts"):ev.project_intelligence_case_view(b)
+        d=dict(model_id="fixture-model",comparison="D-B",status="MEASURED_EXPLORATORY",
+             paired_n=2,delta_brier=0,ci_lower=0,ci_upper=0,method="fake",receipt_sha256=fingerprint("s"))
+        for scope in ("COMPLETE","EXCERPT"):
+            b["display_scope"]=scope;b["score_uncertainty"]=[d]
+            with self.assertRaisesRegex(ValueError,"no measured branch"):ev.project_intelligence_case_view(b)
+        b["score_uncertainty"]=[{**d,"paired_n":1}]
+        with self.assertRaisesRegex(ValueError,"case count"):ev.project_intelligence_case_view(b)
+        b["score_uncertainty"]=[{**d,"comparison":"B-A","delta_brier":0}]
+        with self.assertRaisesRegex(ValueError,"covered score delta"):ev.project_intelligence_case_view(b)
+        # An actual excerpt may omit applied cases. The aggregate remains
+        # caller-bound and cannot be recomputed from fewer than paired_n rows.
+        b["score_uncertainty"]=[{**d,"paired_n":852,"ci_lower":-.001,"ci_upper":.002}]
+        x=ev.project_intelligence_case_view(b);self.assertEqual(x["display_scope"],"EXCERPT")
+        self.assertEqual(x["score_uncertainty"][0]["paired_n"],852)
+        b["display_scope"]="COMPLETE"
+        with self.assertRaisesRegex(ValueError,"complete display score count"):ev.project_intelligence_case_view(b)
+        b["score_uncertainty"]=[{**d,"comparison":"C-B","delta_brier":(-.0175)/2,
+                                  "ci_lower":-.03,"ci_upper":.02}]
+        x=ev.project_intelligence_case_view(b);self.assertEqual(x["display_scope"],"COMPLETE")
 
     def test_byte_pins_missing_and_duplicate_json(self):
         with tempfile.TemporaryDirectory() as s:
