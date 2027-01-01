@@ -6,6 +6,7 @@ from hashlib import sha256, sha1
 from decimal import Decimal
 import csv
 import io
+import math
 import unicodedata
 import re
 
@@ -361,6 +362,190 @@ def read_research_evidence(manifest_path, expected_manifest_sha256, table_path):
 def read_versioned_evidence_view(manifest_path, expected_manifest_sha256, table_path):
     return _read_pinned_evidence(manifest_path, expected_manifest_sha256, table_path,
                                  VERSION_VIEW_MANIFEST, project_versioned_evidence_view)
+
+
+
+INTELLIGENCE_CASE_SCHEMA = "APE.IntelligenceCaseView.v1"
+INTELLIGENCE_CASE_MANIFEST = "APE.IntelligenceCaseViewManifest.v1"
+
+
+def _case_text(value):
+    _require(type(value) is str and 0<len(value)<=2048 and value.strip() and
+             not any(ord(c)<32 for c in value), "invalid intelligence case text")
+    return value
+
+
+def _case_probability(value):
+    _require(value is None or (type(value) in (int,float) and 0<=value<=1),
+             "invalid intelligence case probability")
+    return value
+
+
+def _case_latency(value):
+    _require(value is None or (type(value) in (int,float) and math.isfinite(value) and value>=0),
+             "invalid latency")
+
+
+def _case_donor(branch, *, arm, model_probability, row, cutoff, target_start):
+    _fields(branch,"status probability donors reason latency_ms evidence_sha256")
+    _case_latency(branch["latency_ms"])
+    if branch["evidence_sha256"] is not None:_digest(branch["evidence_sha256"])
+    p=_case_probability(branch["probability"])
+    _case_text(branch["reason"])
+    donors=branch["donors"]
+    _require(type(donors) is list and len(donors)<=128, "invalid donor list")
+    _require(branch["status"] in ("NOT_RUN","APPLIED"), "invalid memory status")
+    if branch["status"]=="NOT_RUN":
+        _require(not donors and p==model_probability,"NOT_RUN must return the same fixed model")
+    else:
+        _require(donors and p is not None and model_probability is not None,
+                 "APPLIED requires a fixed model, prediction and eligible donor")
+        _digest(branch["evidence_sha256"])
+    seen_ids=set();seen_events=set()
+    for donor in donors:
+        _fields(donor,"donor_id event_id domain split source_sha256 receipt_sha256 target_start target_end available_at")
+        for field in ("donor_id","event_id","domain"):_case_text(donor[field])
+        _digest(donor["source_sha256"]);_digest(donor["receipt_sha256"])
+        _require(donor["split"]==row["split"],"donor split differs or is protected")
+        _require(donor["donor_id"]!=row["case_id"] and donor["event_id"]!=row["event_id"],
+                 "self donor refused")
+        _require(donor["donor_id"] not in seen_ids and donor["event_id"] not in seen_events,
+                 "duplicate donor")
+        seen_ids.add(donor["donor_id"]);seen_events.add(donor["event_id"])
+        own_domain=donor["domain"]==row["domain"]
+        _require(own_domain==(arm=="C"),"donor domain does not match arm")
+        start=utc(donor["target_start"]);end=utc(donor["target_end"]);available=utc(donor["available_at"])
+        _require(start<end<=available<cutoff and end<=target_start,
+                 "future, immature or overlapping donor")
+    delta=None if branch["status"]=="NOT_RUN" or row["y"] is None else (p-row["y"])**2-(model_probability-row["y"])**2
+    return {**branch, "prediction_changed": None if branch["status"]=="NOT_RUN" else p!=model_probability,
+            "status_vi": "Chưa chạy Memory; trả lại B" if branch["status"]=="NOT_RUN" else "Có donor đã khai báo",
+            "brier_delta_vs_B":delta,"adverse_vs_B":None if delta is None else delta>0,
+            "adverse_vi":("Không đo được hiệu ứng Memory" if delta is None else
+                          ("Memory xấu hơn B trên ca này" if delta>0 else "Memory không xấu hơn B trên ca này"))}
+
+
+def _case_interval(value, p):
+    if value is None:return None
+    _fields(value,"lower upper method receipt_sha256")
+    lo=_case_probability(value["lower"]);hi=_case_probability(value["upper"])
+    _require(p is not None and lo is not None and hi is not None and lo<=p<=hi,
+             "point interval lacks bound probability")
+    _case_text(value["method"]);_digest(value["receipt_sha256"])
+    return value
+
+
+def _case_row(row, as_of, expected_split):
+    _fields(row,("case_id event_id domain split source_ref source_sha256 model_id model_sha256 receipt_sha256 "
+                 "issue cutoff target_start target_end fit_cutoff fold latency_ms p_raw p_model reason fallback "
+                 "y label_available_at label_sha256 memory point_interval row_sha256"))
+    _require(fingerprint({k:v for k,v in row.items() if k!="row_sha256"})==_digest(row["row_sha256"]),
+             "intelligence case row pin mismatch")
+    for field in ("case_id","event_id","domain","model_id","reason"):_case_text(row[field])
+    _require(row["split"]==expected_split,"only declared fixture or DEV rows accepted")
+    _digest(row["receipt_sha256"])
+    if row["source_ref"] is None:
+        _require(row["source_sha256"] is None,"source reference and hash must agree")
+    else:
+        _case_text(row["source_ref"]);_digest(row["source_sha256"])
+    if row["model_sha256"] is not None:_digest(row["model_sha256"])
+    cutoff=_past(row["cutoff"],as_of);issue=_past(row["issue"],as_of);start=_past(row["target_start"],as_of);end=_past(row["target_end"],as_of)
+    _require(cutoff<=issue<=start<end,"invalid case target chronology")
+    _require(type(row["fold"]) is int and row["fold"]>=1,"invalid fold")
+    _case_latency(row["latency_ms"])
+    fit=None if row["fit_cutoff"] is None else _past(row["fit_cutoff"],as_of)
+    _require(fit is None or fit<=cutoff,"fit cutoff after prediction cutoff")
+    raw=_case_probability(row["p_raw"]);model=_case_probability(row["p_model"])
+    _require((raw is None)==(model is None),"missing raw or fixed model must remain UNKNOWN")
+    if raw is not None:_digest(row["source_sha256"])
+    if row["fallback"] is not None:
+        _case_text(row["fallback"]);_require(model==raw,"fallback must preserve raw")
+    elif model is not None:
+        _digest(row["model_sha256"]);_require(fit is not None,"fixed model fit cutoff required")
+    else:
+        raise ValueError("UNKNOWN needs explicit fallback reason")
+    y=row["y"]
+    _require(y is None or (type(y) is int and y in (0,1)),"invalid historical label")
+    if y is None:
+        _require(row["label_available_at"] is None,"unknown label has no maturity timestamp")
+        if row["label_sha256"] is not None:_digest(row["label_sha256"])
+    else:
+        label_time=_past(row["label_available_at"],as_of)
+        _require(label_time>=end,"label available before target completes")
+        _digest(row["label_sha256"])
+    _fields(row["memory"],"C D")
+    memory={arm:_case_donor(row["memory"][arm],arm=arm,model_probability=model,row=row,cutoff=cutoff,target_start=start)
+            for arm in ("C","D")}
+    interval=_case_interval(row["point_interval"],model)
+    delta=None if raw is None or y is None else (model-y)**2-(raw-y)**2
+    return {**row,"p_before":raw,"p_after":model,"memory":memory,"point_interval":interval,
+            "point_uncertainty_vi": "Không có khoảng bất định xác suất điểm" if interval is None
+                else "Khoảng xác suất điểm được cung cấp, chưa xác thực độc lập",
+            "label_status":"UNKNOWN" if y is None else "OBSERVED_HISTORICAL",
+            "status":"UNKNOWN" if raw is None else ("UNKNOWN_LABEL" if y is None else "HISTORICAL_COMPARISON"),
+            "status_vi":"Thiếu xác suất; không suy thành 0" if raw is None else ("Nhãn UNKNOWN; không tính điểm" if y is None else "So sánh xác suất hồi cứu"),
+            "brier_delta_B_minus_A":delta,
+            "adverse":None if delta is None else delta>0,
+            "adverse_vi":"Không đủ cặp xác suất/nhãn để tính" if delta is None else
+                ("B xấu hơn A trên ca này" if delta>0 else "B không xấu hơn A trên ca này")}
+
+
+def _case_score_uncertainty(values, models):
+    _require(type(values) is list and len(values)<=128,"invalid score uncertainty summaries")
+    seen=set()
+    for v in values:
+        _fields(v,"model_id comparison status paired_n delta_brier ci_lower ci_upper method receipt_sha256")
+        _case_text(v["model_id"]);_digest(v["receipt_sha256"])
+        comparison=v["comparison"];_require(comparison in ("B-A","C-B","D-B"),"invalid score comparison")
+        key=(v["model_id"],comparison)
+        _require(v["model_id"] in models and key not in seen,"unknown or duplicate score comparison")
+        seen.add(key)
+        _require(v["status"] in ("MEASURED_EXPLORATORY","NOT_RUN"),"invalid score comparison status")
+        if v["status"]=="NOT_RUN":
+            _require(comparison!="B-A" and all(v[k] is None for k in ("paired_n","delta_brier","ci_lower","ci_upper","method")),
+                     "NOT_RUN is not measured zero effect")
+            continue
+        _require(type(v["paired_n"]) is int and v["paired_n"]>0,"invalid score case count")
+        _require(type(v["delta_brier"]) in (int,float) and -1<=v["delta_brier"]<=1,"invalid score delta")
+        lo=v["ci_lower"];hi=v["ci_upper"]
+        if lo is None or hi is None:
+            _require(lo is None and hi is None and v["method"] is None,"partial score interval")
+        else:
+            _require(type(lo) in (int,float) and type(hi) in (int,float) and -1<=lo<=hi<=1,
+                     "invalid Brier difference interval")
+            _case_text(v["method"])
+    return values
+
+
+def project_intelligence_case_view(body):
+    """Read caller-bound historical DEV/fixture comparisons only; no evaluator."""
+    _fields(body,"schema scope as_of cohort_sha256 rows score_uncertainty")
+    _require(body["schema"]==INTELLIGENCE_CASE_SCHEMA,"unsupported intelligence case view")
+    scopes={"SYNTHETIC_FIXTURE":"FIXTURE","PUBLIC_DEV_EXPLORATORY":"DEV"}
+    _require(type(body["scope"]) is str and body["scope"] in scopes,"protected or unsupported scope")
+    as_of=utc(body["as_of"])
+    _require(as_of<=datetime.now(timezone.utc),"future intelligence snapshot")
+    _digest(body["cohort_sha256"])
+    _require(type(body["rows"]) is list and 0<len(body["rows"])<=10000,"invalid intelligence case rows")
+    rows=[_case_row(r,as_of,scopes[body["scope"]]) for r in body["rows"]]
+    _require(len({r["case_id"] for r in rows})==len(rows),"duplicate case ID")
+    _require(len({(r["event_id"],r["model_id"],utc(r["cutoff"])) for r in rows})==len(rows),
+             "duplicate case/model/cutoff")
+    scores=_case_score_uncertainty(body["score_uncertainty"],{r["model_id"] for r in rows})
+    scope_vi="DỮ LIỆU GIẢ LẬP — KHÔNG PHẢI KẾT QUẢ THỰC" if body["scope"]=="SYNTHETIC_FIXTURE" else "DEV HỒI CỨU KHAI BÁO — CHỈ KHÁM PHÁ"
+    result={"schema":INTELLIGENCE_CASE_SCHEMA,"status":"PINNED_INTELLIGENCE_CASE_VIEW_READ_ONLY_NOT_AUTHENTICATED",
+            "scope":body["scope"],"scope_vi":scope_vi,"as_of":body["as_of"],"cohort_sha256":body["cohort_sha256"],
+            "rows":rows,"score_uncertainty":scores,
+            "score_uncertainty_vi":("Khoảng Brier tổng hợp của mô hình do receipt cung cấp; không phải khoảng xác suất từng ca"
+                 if any(v["ci_lower"] is not None for v in scores) else "Không có khoảng Brier tổng hợp do receipt cung cấp"),
+            "note_vi":"Chỉ đọc artefact đã ghim SHA. Không chứng thực nguồn, không dự báo mới, không thay mặc định; sai khác Brier từng ca là mô tả hồi cứu.",
+            "formal_gate_advanced":False,"probability_issued":False,"default_changed":False,"job_created":False}
+    return {**result,"projection_sha256":fingerprint(result)}
+
+
+def read_intelligence_case_view(manifest_path, expected_manifest_sha256, table_path):
+    return _read_pinned_evidence(manifest_path, expected_manifest_sha256, table_path,
+                                 INTELLIGENCE_CASE_MANIFEST, project_intelligence_case_view)
 
 
 def _month(value):
