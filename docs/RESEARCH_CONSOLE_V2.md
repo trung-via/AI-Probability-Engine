@@ -248,3 +248,49 @@ case remains UNKNOWN. Each answer derives only from the selected in-memory
 parent with unchanged provenance; no raw reread, job, exact p, forecast or
 promotion. This mode cannot be combined with any ordinary, one-case,
 bundle, KDEN or other CLI mode. Existing single-case use is unchanged.
+
+## APE Intelligence 3.0 case view (explicit pinned, read-only)
+
+This opt-in view compares supplied historical DEV-only model and Memory receipts; it does not
+fit, issue, consult a source, execute a job, select a model, change defaults, or advance a gate.
+It rejects mixed modes (including explicit `--mode baseline`), missing or changed local bytes,
+unknown/held scope, duplicate case/model/cutoff identities, future labels, and future, immature,
+self, duplicate or overlapping donors. Caller supply of authorized research files and an independently
+recorded manifest SHA is required; pins authenticate local bytes, not the truth of source claims.
+The CLI and Tk view present the same projection. Historical labels never turn a missing probability
+or outcome into 0.
+
+```powershell
+python -X utf8 -m ape.research_console_v2 --ape2-intelligence-case --ape2-manifest MANIFEST.json --ape2-pin MANIFEST_SHA256 --ape2-table TABLE.json --ape2-cli
+# Same verified result, local Tk read-only display:
+python -X utf8 -m ape.research_console_v2 --ape2-intelligence-case --ape2-manifest MANIFEST.json --ape2-pin MANIFEST_SHA256 --ape2-table TABLE.json
+```
+
+Manifest uses the existing exact local reader with schema `APE.IntelligenceCaseViewManifest.v1`,
+`table_bytes` and `table_sha256`. Table schema `APE.IntelligenceCaseView.v1` contains
+`scope` (only `SYNTHETIC_FIXTURE` or `PUBLIC_DEV_EXPLORATORY`), historical `as_of`,
+`cohort_sha256`, `display_scope` (EXCERPT or COMPLETE), `rows`, and `score_uncertainty`. Scope is explicitly declared, not independently
+authenticated. A row binds case/event/domain/split, source reference/hash, model ID/hash,
+receipt hash, issue/cutoff/target interval/fit cutoff, fold, latency, raw A and fixed B probabilities,
+reason, fallback, historical label/receipt/maturity, Memory C/D, optional point interval and canonical
+`row_sha256` (existing `ape.core.fingerprint` of all original row fields excluding the pin).
+The field names and a labeled three-case synthetic fixture are executable in
+`tests/test_intelligence_case_view.py`. In fixtures split is `FIXTURE`; in public exploration
+split is `DEV`. Only explicit probabilities are shown. An unknown label leaves actual A/B in place
+but computes no Brier difference.
+
+Memory C/D are independent from the fixed model: donor records include identity, domain, split,
+source/receipt SHA, target interval and label availability; same-domain C and cross-domain D
+must match the declared arm. Donor availability is strictly before the prediction cutoff.
+`NOT_RUN` requires an empty donor list and exact B fallback; its Memory effect is null, not
+measured zero. `APPLIED` requires an evidence hash and eligible donors, but is still a caller-bound
+historical comparison. A known outcome allows arithmetic Brier delta and adverse flags.
+Point uncertainty is explicitly null unless a probability interval with method/receipt is supplied.
+`score_uncertainty` records separately supplied aggregate B-A/C-B/D-B Brier differences, paired n,
+intervals and receipt hashes, never a per-case interval. A NOT_RUN score has null values and
+cannot be presented as zero effect. A NOT_RUN aggregate cannot contradict displayed same-model
+APPLIED cases with known outcomes. For a complete display or when the displayed scored rows
+already cover its paired count, the reader requires a measured branch for Memory and checks the
+supplied arithmetic mean Brier difference against those cases. An EXCERPT may legitimately display
+fewer cases than the aggregate paired count; its interval remains caller-bound and is not
+reconstructed from a subset. No scientific promotion occurs in this view.
