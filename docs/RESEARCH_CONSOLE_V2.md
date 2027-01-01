@@ -294,3 +294,37 @@ already cover its paired count, the reader requires a measured branch for Memory
 supplied arithmetic mean Brier difference against those cases. An EXCERPT may legitimately display
 fewer cases than the aggregate paired count; its interval remains caller-bound and is not
 reconstructed from a subset. No scientific promotion occurs in this view.
+
+## Intelligence 3.1 — Console V3 / internal read-only API
+
+Explicit independent manifest SHA pin and local table only; legacy Intelligence3 view unchanged.
+
+```console
+python -m ape.research_console_v2 --ape3-intelligence-case --ape2-manifest PATH --ape2-pin SHA256 --ape2-table PATH --ape2-cli
+```
+
+Omit `--ape2-cli` to open the same projection in the Vietnamese Tk window. Internal Python API:
+`ape.research_evidence_v2.read_intelligence31_case_view(manifest_path, expected_manifest_sha256, table_path)`.
+Only the explicit four evidence inputs and optional CLI flag are accepted; no mixed runtime flags.
+Manifest schema `APE.Intelligence31CaseViewManifest.v1` is the existing pinned table shape
+(schema, table_sha256, table_bytes). Table schema `APE.Intelligence31CaseView.v1` carries scope
+(`PUBLIC_DEV_EXPLORATORY` or `SYNTHETIC_FIXTURE`), as_of, cohort_sha256, display_scope, task,
+rows and scores. Task describes task_id, family, event_definition, source_version and availability_basis.
+Each row contains a separately pinned legacy DEV/fixture case, source_vintage and optional source_available_at,
+candidate E/F evidence (status, probability, reason, receipt_sha256), optional alpha (value, fit_cutoff, support_n,
+reason, receipt_sha256), router decision (status, selected, probability, reason, receipt_sha256) and outer row SHA.
+A historical E must leave interior A unchanged; at exact A=0/1 it must equal frozen B, or equal raw
+under explicit B fallback. An E receipt or matching Router replay is not authority to invent a different endpoint.
+F is validated against A + α(B−A), without fitting alpha.
+A nonzero alpha requires fitted B and positive support, with declared fit cutoff no later than row cutoff.
+Legacy B raw fallback is exposed as an explicit fallback_probability, never as a measured B probability.
+The nested V3 case retains fallback provenance but nulls its B−A delta/adverse when B was not run;
+the legacy V1 projection is unchanged.
+Router NOT_RUN has null selected/probability/receipt; historical replay must bind a supplied candidate; raw fallback
+preserves exact A including null or 0. Memory C/D donor scope remains fixed B, not a router effect; NOT_RUN returns
+no measured effect. Scores carry paired count/requested count, signed candidate-minus-comparator Brier delta,
+optional interval and method/receipt (coverage computed only on measured comparisons). Complete cases must match
+displayed eligible paired deltas; excerpts may describe a larger caller-pinned cohort and are labeled accordingly.
+Intervals are aggregate score uncertainty, not individual probability intervals. UNKNOWN=null is distinct from 0.
+No new model, donor search, job, forecast, default, scorer, publication-time authentication or gate is introduced.
+Private actual DEV receipts and synthetic fixture test are separate; no historical comparison implies new Router execution.

@@ -208,3 +208,140 @@ class IntelligenceCaseViewTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+
+def fixture31():
+    old=fixture()
+    out=[]
+    for i,c in enumerate(old["rows"]):
+        # B fallback, raw zero, and missing are distinct.
+        if i==2:
+            c=seal({**c,"p_raw":0.0,"p_model":0.0,"fallback":"SYNTHETIC_RAW_FALLBACK",
+                    "fit_cutoff":None,"model_sha256":None,"memory":{"C":not_run(0.0),"D":not_run(0.0)}})
+        nr=dict(status="NOT_RUN",probability=None,reason="SYNTHETIC_NOT_RUN",receipt_sha256=None)
+        router=dict(status="NOT_RUN",selected=None,probability=None,reason="SYNTHETIC_NOT_RUN",receipt_sha256=None)
+        e=copy.deepcopy(nr);f=copy.deepcopy(nr);a=None
+        if i==0:
+            e=dict(status="HISTORICAL",probability=.1,reason="SYNTHETIC_E",receipt_sha256=fingerprint("e"))
+            f=dict(status="HISTORICAL",probability=.15,reason="SYNTHETIC_F",receipt_sha256=fingerprint("f"))
+            a=dict(value=.5,fit_cutoff=c["cutoff"],support_n=10,reason="fixture",receipt_sha256=fingerprint("a"))
+            router=dict(status="HISTORICAL_REPLAY",selected="F",probability=.15,reason="SYNTHETIC_REPLAY",receipt_sha256=fingerprint("router"))
+        elif i==2:
+            router=dict(status="FALLBACK_RAW",selected="A",probability=0.0,reason="SYNTHETIC_RAW_FALLBACK",receipt_sha256=fingerprint("fallback"))
+        out.append(seal(dict(case=c,source_vintage="2024-07-01" if i!=1 else None,
+                             source_available_at=c["cutoff"] if i!=1 else None,E=e,F=f,alpha=a,router=router)))
+    scores=[dict(comparison="B-A",status="MEASURED_EXPLORATORY",requested_n=3,paired_n=1,
+                 delta_brier=.03,ci_lower=-.02,ci_upper=.05,method="SYNTHETIC interval",receipt_sha256=fingerprint("metric")),
+            dict(comparison="D-B",status="NOT_RUN",requested_n=3,paired_n=None,delta_brier=None,ci_lower=None,ci_upper=None,method=None,receipt_sha256=None)]
+    return {**{k:old[k] for k in ("scope","as_of","cohort_sha256","display_scope")},
+            "schema":ev.INTELLIGENCE31_SCHEMA,"task":dict(task_id="fixture",family="fixture-family",
+             event_definition="Synthetic binary event",source_version="Synthetic",availability_basis="Synthetic"),
+            "rows":out,"scores":scores}
+
+
+def write_fixture31(d, body=None):
+    body=fixture31() if body is None else body
+    table=d/"table.json";manifest=d/"manifest.json"
+    raw=json.dumps(body,ensure_ascii=False,sort_keys=True,indent=2).encode("utf-8")
+    table.write_bytes(raw)
+    m=json.dumps(dict(schema=ev.INTELLIGENCE31_MANIFEST,table_sha256=hashlib.sha256(raw).hexdigest(),
+                      table_bytes=len(raw)),sort_keys=True).encode()
+    manifest.write_bytes(m)
+    return manifest,hashlib.sha256(m).hexdigest(),table
+
+
+class Intelligence31CaseTests(unittest.TestCase):
+    def test_v3_unknown_zero_fallback_and_donor(self):
+        x=ev.project_intelligence31_case_view(fixture31());a,b,c=x["rows"]
+        self.assertEqual(a["historical_final_probability"],.15)
+        self.assertEqual(a["alpha"]["value"],.5)
+        self.assertEqual(a["case"]["memory"]["C"]["donors"][0]["donor_id"],"fixture-donor1")
+        self.assertIsNone(b["historical_final_probability"]);self.assertIsNone(b["alpha"])
+        self.assertIsNone(b["candidates"]["A"]["probability"])
+        self.assertEqual(c["historical_final_probability"],0.0)
+        self.assertEqual(c["candidates"]["B"]["fallback_probability"],0.0)
+        self.assertIsNone(c["candidates"]["B"]["probability"])
+        self.assertEqual(x["scores"][0]["coverage"],1/3)
+        self.assertIsNone(x["scores"][1]["coverage"])
+        self.assertFalse(any(x[k] for k in ("probability_issued","job_created","default_changed","formal_gate_advanced")))
+
+    def test_v3_semantic_mutations_resealed(self):
+        def reject(mut,i=0):
+            body=fixture31();r=body["rows"][i];mut(body,r)
+            r["case"]=seal(r["case"]);body["rows"][i]=seal(r)
+            with self.assertRaises(ValueError):ev.project_intelligence31_case_view(body)
+        reject(lambda b,r:b.update(scope="HELD2025"))
+        reject(lambda b,r:r.update(source_available_at="2024-07-02T00:00:00Z"))
+        reject(lambda b,r:r["F"].update(probability=.16))
+        reject(lambda b,r:r["E"].update(probability=.2))
+        reject(lambda b,r:r["alpha"].update(support_n=0))
+        reject(lambda b,r:r["alpha"].update(fit_cutoff="2024-07-02T00:00:00Z"))
+        reject(lambda b,r:r["router"].update(probability=.16))
+        reject(lambda b,r:r["router"].update(selected="E"))
+        reject(lambda b,r:r["router"].update(probability=0.0),1)
+        reject(lambda b,r:r["router"].update(probability=None),2)
+        reject(lambda b,r:r["case"]["memory"]["C"]["donors"][0].update(available_at=r["case"]["cutoff"]))
+        reject(lambda b,r:r["E"].update(probability=0.0),1)
+        reject(lambda b,r:b["scores"][0].update(paired_n=3))
+        reject(lambda b,r:b["scores"][0].update(delta_brier=0))
+        reject(lambda b,r:b["scores"][1].update(delta_brier=0))
+        reject(lambda b,r:b["rows"].append(copy.deepcopy(r)))
+
+    def test_v3_endpoint_e_exact_fixed_b_or_raw_fallback(self):
+        def endpoint_case(idx, probability):
+            b=fixture31();r=b["rows"][idx];c=r["case"]
+            if idx==0:
+                c["p_raw"]=0.0
+                # Remove F/its decision so this tests only E endpoint semantics.
+                r["F"].update(status="NOT_RUN",probability=None,receipt_sha256=None)
+                r["alpha"]=None
+            r["E"]=dict(status="HISTORICAL",probability=probability,reason="SYNTHETIC_E",
+                        receipt_sha256=fingerprint("endpoint-e"))
+            r["router"]=dict(status="HISTORICAL_REPLAY",selected="E",probability=probability,
+                        reason="SYNTHETIC_E_REPLAY",receipt_sha256=fingerprint("endpoint-router"))
+            r["case"]=seal(c);b["rows"][idx]=seal(r)
+            # Remove old summary when paired values change; recompute below when needed.
+            b["scores"]=[]
+            return b
+        for idx in (0,2):
+            with self.subTest(idx=idx):
+                bad=endpoint_case(idx,.9)
+                with self.assertRaises(ValueError):ev.project_intelligence31_case_view(bad)
+                with tempfile.TemporaryDirectory() as tmp:
+                    m,p,t=write_fixture31(Path(tmp),bad)
+                    with self.assertRaises(ValueError):ev.read_intelligence31_case_view(m,p,t)
+                    args=["--ape3-intelligence-case","--ape2-manifest",str(m),"--ape2-pin",p,"--ape2-table",str(t)]
+                    with redirect_stderr(io.StringIO()),patch.object(console,"historical_bundle_gui") as gui,self.assertRaises(SystemExit):
+                        console.main(args)
+                    gui.assert_not_called()
+        a=ev.project_intelligence31_case_view(endpoint_case(0,.2))["rows"][0]
+        self.assertEqual(a["candidates"]["E"]["probability"],.2)
+        self.assertEqual(a["historical_final_probability"],.2)
+        c=ev.project_intelligence31_case_view(endpoint_case(2,0.0))["rows"][2]
+        self.assertEqual(c["candidates"]["E"]["probability"],0.0)
+        self.assertEqual(c["historical_final_probability"],0.0)
+        self.assertIsNone(c["case"]["brier_delta_B_minus_A"])
+        self.assertIsNone(c["case"]["adverse"])
+        self.assertIsNone(c["candidate_brier_delta_vs_A"]["B"])
+        miss=fixture31()
+        self.assertIsNone(ev.project_intelligence31_case_view(miss)["rows"][1]["candidates"]["E"]["probability"])
+        # Bad E cannot be rescued by a matching-but-fabricated aggregate or router replay.
+        wrong=endpoint_case(0,.9)
+        wrong["scores"]=[dict(comparison="E-A",status="MEASURED_EXPLORATORY",requested_n=3,
+             paired_n=1,delta_brier=.81,ci_lower=None,ci_upper=None,method=None,receipt_sha256=fingerprint("bad-e-score"))]
+        with self.assertRaises(ValueError):ev.project_intelligence31_case_view(wrong)
+
+    def test_v3_api_cli_gui_same_projection_and_corruption(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            m,p,t=write_fixture31(Path(tmp));result=ev.read_intelligence31_case_view(m,p,t)
+            args=["--ape3-intelligence-case","--ape2-manifest",str(m),"--ape2-pin",p,"--ape2-table",str(t)]
+            stream=io.StringIO()
+            with redirect_stdout(stream):console.main(args+["--ape2-cli"])
+            self.assertEqual(json.loads(stream.getvalue()),result)
+            with patch.object(console,"historical_bundle_gui") as gui:
+                console.main(args);gui.assert_called_once_with(result)
+            with redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):console.main(args+["--mode","baseline"])
+            t.write_bytes(t.read_bytes()+b" ")
+            with self.assertRaises(ValueError):ev.read_intelligence31_case_view(m,p,t)
+            with redirect_stderr(io.StringIO()),patch.object(console,"historical_bundle_gui") as gui,self.assertRaises(SystemExit):
+                console.main(args)
+            gui.assert_not_called()

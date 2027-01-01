@@ -1033,3 +1033,182 @@ def read_flusight_quantile_view(manifest_path, expected_manifest_sha256, table_p
 
 def project_flusight_quantile_question(parent, utterance):
     return _project_attached_quantile_question(parent, utterance, flusight=True)
+
+# Intelligence 3.1 extends the pinned historical reader, not the evaluator.
+INTELLIGENCE31_SCHEMA = "APE.Intelligence31CaseView.v1"
+INTELLIGENCE31_MANIFEST = "APE.Intelligence31CaseViewManifest.v1"
+
+
+def _int31_candidate(value, raw, name):
+    _fields(value,"status probability reason receipt_sha256")
+    _case_text(value["reason"])
+    p=_case_probability(value["probability"])
+    status=value["status"]
+    _require(status in ("NOT_RUN","HISTORICAL"),"invalid candidate status")
+    if status=="NOT_RUN":
+        _require(p is None and value["receipt_sha256"] is None,
+                 "unrun candidate cannot have a probability")
+    else:
+        _require(p is not None and raw is not None,"historical candidate needs raw and probability")
+        _digest(value["receipt_sha256"])
+        if name=="E" and 0<raw<1:
+            _require(p==raw,"E may only modify raw endpoints")
+    return value
+
+
+def _int31_row(row, as_of, split):
+    _fields(row,"case source_vintage source_available_at E F alpha router row_sha256")
+    _require(fingerprint({k:v for k,v in row.items() if k!="row_sha256"})==_digest(row["row_sha256"]),
+             "Intelligence 3.1 row pin mismatch")
+    case=_case_row(row["case"],as_of,split)
+    cutoff=utc(case["cutoff"])
+    if row["source_vintage"] is not None:_case_text(row["source_vintage"])
+    if row["source_available_at"] is not None:
+        _require(case["source_ref"] is not None and _past(row["source_available_at"],as_of)<=cutoff,
+                 "source available after cutoff or without source")
+    raw,model=case["p_before"],case["p_after"]
+    e=_int31_candidate(row["E"],raw,"E")
+    if e["status"]=="HISTORICAL" and raw in (0,1):
+        # At an exact endpoint E must reuse the frozen B, or raw when B
+        # explicitly fell back. A separately pinned receipt cannot invent E.
+        endpoint=raw if case["fallback"] is not None else model
+        _require(e["probability"]==endpoint,"E endpoint not bound to frozen B/raw fallback")
+    f=_int31_candidate(row["F"],raw,"F")
+    alpha=row["alpha"]
+    if f["status"]=="NOT_RUN":
+        _require(alpha is None,"unrun F must not invent alpha")
+    else:
+        _fields(alpha,"value fit_cutoff support_n reason receipt_sha256")
+        a=_case_probability(alpha["value"])
+        _require(a is not None and model is not None and type(alpha["support_n"]) is int and alpha["support_n"]>=0,
+                 "invalid F alpha or support")
+        _case_text(alpha["reason"]);_digest(alpha["receipt_sha256"])
+        _require(_past(alpha["fit_cutoff"],as_of)<=cutoff,"alpha fitted after cutoff")
+        _require(alpha["support_n"]>0 or a==0,"zero alpha support cannot imply nonzero weight")
+        _require(a==0 or case["fallback"] is None,"nonzero F alpha requires fitted B")
+        _require(math.isclose(f["probability"],raw+a*(model-raw),rel_tol=1e-12,abs_tol=1e-12),
+                 "F inconsistent with frozen A/B/alpha")
+    # B from the legacy reader may be a raw fallback. This is not a fitted B.
+    b_status="NOT_RUN" if model is None or case["fallback"] is not None else "HISTORICAL"
+    candidates={"A":{"status":"UNKNOWN" if raw is None else "HISTORICAL","probability":raw},
+                "B":{"status":b_status,"probability":model if b_status=="HISTORICAL" else None,
+                     "fallback_probability":model if b_status=="NOT_RUN" else None},
+                "E":e,"F":f}
+    router=row["router"]
+    _fields(router,"status selected probability reason receipt_sha256")
+    _case_text(router["reason"])
+    p=_case_probability(router["probability"])
+    status=router["status"];selected=router["selected"]
+    _require(status in ("NOT_RUN","HISTORICAL_REPLAY","FALLBACK_RAW"),"invalid historical decision status")
+    if status=="NOT_RUN":
+        _require(selected is None and p is None and router["receipt_sha256"] is None,
+                 "unrun decision cannot invent model or final probability")
+    else:
+        _require(type(selected) is str and selected in candidates,"unknown router candidate")
+        _digest(router["receipt_sha256"])
+        if status=="FALLBACK_RAW":
+            _require(selected=="A" and p==raw,"fallback must preserve raw, including UNKNOWN")
+        else:
+            _require(candidates[selected]["status"]=="HISTORICAL" and p is not None and
+                     p==candidates[selected]["probability"],"decision not bound to historical candidate")
+    # Legacy donor arms measure Memory on fixed B only; not a router/decision donor claim.
+    if b_status!="HISTORICAL":
+        _require(all(x["status"]=="NOT_RUN" for x in case["memory"].values()),
+                 "Memory may not apply on an unrun B")
+        # Retain legacy A/B input/fallback provenance, but an unrun B is not
+        # a measured zero-difference comparison in this V3 projection.
+        case={**case,"brier_delta_B_minus_A":None,"adverse":None,
+              "adverse_vi":"B chưa chạy; giá trị fallback không phải kết quả đo",
+              "status":"UNKNOWN" if raw is None else "B_NOT_RUN_FALLBACK",
+              "status_vi":"Không có xác suất" if raw is None else "B chưa chạy; dùng raw fallback"}
+    deltas={name:None if case["y"] is None or raw is None or v["status"]!="HISTORICAL"
+            else (v["probability"]-case["y"])**2-(raw-case["y"])**2
+            for name,v in candidates.items() if name!="A"}
+    return {**row,"case":case,"candidates":candidates,
+            "historical_final_probability":p,"historical_decision_status":status,
+            "candidate_brier_delta_vs_A":deltas,
+            "memory_scope_vi":"Memory C/D là đối chứng trên B cố định; không phải donor của quyết định Router.",
+            "source_availability_vi":"Không có mốc nguồn trước cutoff" if row["source_available_at"] is None
+               else "Mốc nguồn khai báo; chưa xác thực độc lập"}
+
+
+def _int31_scores(values, rows, display_scope):
+    _require(type(values) is list and len(values)<=5,"invalid Intelligence 3.1 metrics")
+    seen=set()
+    for v in values:
+        _fields(v,"comparison status requested_n paired_n delta_brier ci_lower ci_upper method receipt_sha256")
+        comparison=v["comparison"]
+        _require(comparison in ("B-A","E-A","F-A","C-B","D-B") and comparison not in seen,
+                 "invalid or repeated paired comparison")
+        seen.add(comparison)
+        requested=v["requested_n"]
+        _require(type(requested) is int and requested>=len(rows) and
+                 (display_scope!="COMPLETE" or requested==len(rows)),"invalid score requested count")
+        if comparison.endswith("-A"):
+            deltas=[r["candidate_brier_delta_vs_A"][comparison[0]] for r in rows]
+        else:
+            arm=comparison[0]
+            deltas=[r["case"]["memory"][arm]["brier_delta_vs_B"] for r in rows]
+        known=[d for d in deltas if d is not None]
+        status=v["status"]
+        _require(status in ("NOT_RUN","MEASURED_EXPLORATORY"),"invalid metric status")
+        if status=="NOT_RUN":
+            _require(not known and all(v[k] is None for k in
+                ("paired_n","delta_brier","ci_lower","ci_upper","method","receipt_sha256")),
+                "NOT_RUN contradicts measured cases or contains metrics")
+            continue
+        _digest(v["receipt_sha256"])
+        n=v["paired_n"];delta=v["delta_brier"]
+        _require(type(n) is int and 0<n<=requested and n>=len(known),"invalid paired count")
+        _require(type(delta) in (int,float) and -1<=delta<=1,"invalid Brier delta")
+        if display_scope=="COMPLETE" or requested==len(rows):
+            _require(n==len(known) and math.isclose(delta,fsum(known)/n,rel_tol=1e-12,abs_tol=1e-12),
+                     "complete measured aggregate contradicts displayed paired cases")
+        elif n==len(known):
+            _require(math.isclose(delta,fsum(known)/n,rel_tol=1e-12,abs_tol=1e-12),
+                     "covered paired delta contradicts displayed cases")
+        lo,hi=v["ci_lower"],v["ci_upper"]
+        if lo is None or hi is None:
+            _require(lo is None and hi is None and v["method"] is None,"partial CI")
+        else:
+            _require(type(lo) in (int,float) and type(hi) in (int,float) and -1<=lo<=hi<=1,
+                     "invalid Brier CI")
+            _case_text(v["method"])
+    return [{**v,"coverage":None if v["paired_n"] is None else v["paired_n"]/v["requested_n"]}
+            for v in values]
+
+
+def project_intelligence31_case_view(body):
+    """Caller-pinned historical/synthetic view only; no job, source fetch or inference."""
+    _fields(body,"schema scope as_of cohort_sha256 display_scope task rows scores")
+    _require(body["schema"]==INTELLIGENCE31_SCHEMA and body["display_scope"] in ("EXCERPT","COMPLETE"),
+             "invalid Intelligence 3.1 view or display scope")
+    scopes={"SYNTHETIC_FIXTURE":"FIXTURE","PUBLIC_DEV_EXPLORATORY":"DEV"}
+    _require(type(body["scope"]) is str and body["scope"] in scopes,"protected or unsupported scope")
+    as_of=utc(body["as_of"])
+    _require(as_of<=datetime.now(timezone.utc),"future intelligence snapshot")
+    _digest(body["cohort_sha256"])
+    task=body["task"]
+    _fields(task,"task_id family event_definition source_version availability_basis")
+    for value in task.values():_case_text(value)
+    _require(type(body["rows"]) is list and 0<len(body["rows"])<=10000,"invalid historical cases")
+    rows=[_int31_row(r,as_of,scopes[body["scope"]]) for r in body["rows"]]
+    cases=[r["case"] for r in rows]
+    _require(len({c["case_id"] for c in cases})==len(cases),"duplicate case")
+    _require(len({(c["event_id"],utc(c["cutoff"])) for c in cases})==len(cases),"duplicate event/cutoff")
+    _require(len({c["model_id"] for c in cases})==1,"mixed fixed model comparisons")
+    scores=_int31_scores(body["scores"],rows,body["display_scope"])
+    result={**body,"rows":rows,"scores":scores,"status":"PINNED_INTELLIGENCE31_READ_ONLY_NOT_AUTHENTICATED",
+            "scope_vi":"DỮ LIỆU GIẢ LẬP — KHÔNG PHẢI KẾT QUẢ THỰC" if body["scope"]=="SYNTHETIC_FIXTURE"
+                else "DEV HỒI CỨU KHAI BÁO — CHỈ KHÁM PHÁ",
+            "note_vi":"UNKNOWN=null khác 0. Chưa chạy không có hiệu ứng; xác suất cuối chỉ là quyết định hồi cứu đã cung cấp. CI Brier không phải khoảng xác suất điểm.",
+            "display_scope_vi":"Trích đoạn; điểm có thể bao phủ nhiều ca hơn" if body["display_scope"]=="EXCERPT"
+                else "Bảng ca đầy đủ theo khai báo",
+            "probability_issued":False,"job_created":False,"default_changed":False,"formal_gate_advanced":False}
+    return {**result,"projection_sha256":fingerprint(result)}
+
+
+def read_intelligence31_case_view(manifest_path, expected_manifest_sha256, table_path):
+    """Internal read-only API; same input checks/projection as CLI and Tk."""
+    return _read_pinned_evidence(manifest_path,expected_manifest_sha256,table_path,
+                                 INTELLIGENCE31_MANIFEST,project_intelligence31_case_view)
