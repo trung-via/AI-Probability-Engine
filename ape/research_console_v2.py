@@ -723,7 +723,7 @@ class ConsoleController:
 
 def historical_bundle_text(result):
     """One unchanged projection for CLI and the dedicated read-only GUI."""
-    return json.dumps(result, ensure_ascii=True, sort_keys=True, indent=2)
+    return json.dumps(result, ensure_ascii=result.get("schema")!="APE.IntelligenceCaseView.v1", sort_keys=True, indent=2)
 
 
 def historical_bundle_gui(result, *, quantile_parent=None):
@@ -739,6 +739,26 @@ def historical_bundle_gui(result, *, quantile_parent=None):
               "APE Research Console V2 - Historical evidence (read-only)")
     win.geometry("1120x780")
     ttk.Label(win, text="Pinned historical evidence; not source authentication or scientific acceptance.").pack(anchor="w")
+    if result.get("schema")=="APE.IntelligenceCaseView.v1":
+        win.title("APE Intelligence 3.0 — So sánh DEV (chỉ đọc)")
+        ttk.Label(win,text=result["scope_vi"],font=("Segoe UI",12,"bold")).pack(anchor="w")
+        ttk.Label(win,text=result["note_vi"],wraplength=1080).pack(anchor="w")
+        ttk.Label(win,text=result["score_uncertainty_vi"],wraplength=1080).pack(anchor="w")
+        for score in result["score_uncertainty"][:3]:
+            text=(f"Điểm {score['comparison']} | NOT_RUN — không đo hiệu ứng" if score["status"]=="NOT_RUN" else
+                  f"Điểm {score['comparison']} | n={score['paired_n']} | Δ Brier={score['delta_brier']!r} | CI={score['ci_lower']!r}, {score['ci_upper']!r}")
+            ttk.Label(win,text=text,wraplength=1080).pack(anchor="w")
+        def summarize_case(row):
+            probability=lambda p: "UNKNOWN" if p is None else repr(p)
+            c,d=row["memory"]["C"],row["memory"]["D"]
+            return (f"{row['case_id']} | A (gốc) {probability(row['p_before'])} → B (cố định) {probability(row['p_after'])} | "
+                    f"C {probability(c['probability'])} ({c['status']}, {len(c['donors'])} donor) | "
+                    f"D {probability(d['probability'])} ({d['status']}) | "
+                    f"ΔC−B {c['brier_delta_vs_B']!r}, ΔD−B {d['brier_delta_vs_B']!r} | {c['adverse_vi']}\n"
+                    f"Nguồn {row['source_ref'] or 'UNKNOWN'} | Issue {row['issue']} | Cutoff {row['cutoff']} | "
+                    f"Nhãn {row['label_status']} | {row['adverse_vi']} | {row['point_uncertainty_vi']}")
+        for row in result["rows"][:3]:
+            ttk.Label(win,text=summarize_case(row),wraplength=1080).pack(anchor="w")
     if ape2:
         v,e,b = result["versioned"],result["ensemble"],result["benchmark"]["report"]
         ttk.Label(win, text=(f"Versions: {sum(v['record_counts'].values())} | Cutoff queries: {len(v['queries'])} | "
@@ -968,6 +988,7 @@ def main(argv=None):
     p.add_argument("--ape2-table",help="Explicit local APE 2.0 research evidence table")
     p.add_argument("--ape2-cli",action="store_true",help="Print the same read-only APE 2.0 projection as GUI")
     view=p.add_mutually_exclusive_group()
+    view.add_argument("--ape2-intelligence-case",action="store_true",help="Explicit pinned historical DEV/fixture algorithm and Memory comparison; read-only")
     view.add_argument("--ape2-version-only",action="store_true",help="Explicit pinned versioned evidence view (no ensemble/benchmark); read-only, not source authentication")
     view.add_argument("--ape2-label-sensitivity",action="store_true",help="Historical monthly target-release label sensitivity; no forecast issuance")
     view.add_argument("--ape2-quantile-view",action="store_true",help="Explicit pinned historical quantile grid; no forecast issuance")
@@ -978,6 +999,32 @@ def main(argv=None):
     p.add_argument("--ape2-case",action="append",nargs=5,metavar=("ADAPTER","MANIFEST","PIN","TABLE","RAW"),
                    help="Explicit pinned GUI case tuple; repeat for the dedicated selector")
     a=p.parse_args(argv)
+    if a.ape2_intelligence_case:
+        # The isolated reader accepts only the explicit attachment flags,
+        # never default/live/job/scheduler switches, even explicit defaults.
+        import sys
+        raw=list(sys.argv[1:] if argv is None else argv)
+        seen=set();i=0
+        unary={"--ape2-intelligence-case","--ape2-cli"}
+        binary={"--ape2-manifest","--ape2-pin","--ape2-table"}
+        while i<len(raw):
+            flag=raw[i];i+=1
+            if flag in seen or flag not in unary|binary:
+                p.error("intelligence case reader accepts only explicit pinned evidence flags")
+            seen.add(flag)
+            if flag in binary:
+                if i>=len(raw) or raw[i].startswith("--"):
+                    p.error("missing intelligence case evidence input")
+                i+=1
+        if seen-{"--ape2-cli"} != binary|{"--ape2-intelligence-case"}:
+            p.error("intelligence case reader needs manifest, independent SHA256 and table")
+        from .research_evidence_v2 import read_intelligence_case_view
+        try:result=read_intelligence_case_view(a.ape2_manifest,a.ape2_pin,a.ape2_table)
+        except (OSError,UnicodeError,ValueError,TypeError,RecursionError,OverflowError):
+            p.error("invalid or unavailable pinned intelligence case view")
+        if a.ape2_cli:print(historical_bundle_text(result))
+        else:historical_bundle_gui(result)
+        return
     if a.ape2_case is not None:
         # Explicit ordinary-default flags (e.g. --mode baseline) are still
         # mixed mode. Accept only literal repeated six-token case tuples.
