@@ -88,6 +88,30 @@ class SourceQualityTests(unittest.TestCase):
                            (packet(b.replace("M00/M02 Q1025 NOSIG","TEMPO M00/M02")),"AIR_TOKEN_ABSENT"),
                            (packet(b.replace("M00/M02 Q1025 NOSIG","Q//// M00/M02")),"AIR_TOKEN_ABSENT")]:
             with self.subTest(status=status):self.assertEqual(view.inspect_metar_rem(raw,"ZZZZ",t,"+0000")[0],status)
+    def test_main_body_order_and_legal_variants(self):
+        t=datetime.datetime(2030,2,1)
+        def packet(groups):
+            body="METAR ZZZZ 010000Z "+groups+"="
+            return f"MET{len(body):03d}"+body
+        # Independent review witnesses: never turn malformed/reordered/forecast
+        # temperature-shaped words into a verified sign.
+        for groups in ("M00/M02","14006KT CAVOK PROB30 M00/M02",
+                       "M00/M02 14006KT CAVOK Q1025",
+                       "14006KT CAVOK UNKNOWN M00/M02 Q1025",
+                       "14006KT M00/M02 Q1025","14006KT CAVOK M00/M02 PROB30 Q1025",
+                       "14006KT 1200 0500 0400 M00/M02 Q1025"):
+            with self.subTest(groups=groups):
+                self.assertNotIn(view.inspect_metar_rem(packet(groups),"ZZZZ",t,"+0000")[0],
+                                 ("VERIFIED_M00","VERIFIED_00","VERIFIED_NONZERO"))
+        for groups in ("14006KT CAVOK M00/M02 Q1025",
+                       "AUTO VRB02MPS 9999NDV -SN BR BKN003 VV/// M00/M02 Q////",
+                       "27020G35KT 180V240 1 1/2SM R01L/P6000FT -RA BKN008 M00/M02 A2992",
+                       "00000KT P6SM CLR M00/M02 A////",
+                       "/////KT //// // ////// M00/M02 Q1025",
+                       "12008KT 2000 1000NW R05/1200U FZFG FEW///CB M00/M02 Q1025",
+                       "AUTO 00000KT 0350 0250 R26R/0325D FG VV002 M00/M02 Q1025"):
+            with self.subTest(groups=groups):
+                self.assertEqual(view.inspect_metar_rem(packet(groups),"ZZZZ",t,"+0000")[0],"VERIFIED_M00")
     def test_pins_and_scope_adversaries(self):
         m,raw=fixture(cases())
         for mm,rr in [(m,raw+b" "),({**m,"p":.9},raw),({**m,"scope":"LIVE"},raw),

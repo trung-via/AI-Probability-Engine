@@ -54,6 +54,49 @@ def _temp(value):
     lexical = value.split(",")[0]
     return lexical if -932 <= int(lexical) <= 618 else None
 
+# Recognizable WMO/NOAA report groups. This is an encoding witness, not a
+# general METAR validator; unfamiliar local extensions remain unverified.
+_WIND = re.compile(r"(?:[0-9]{3}|VRB|///)(?:P?[0-9]{2,3}|//)(?:G(?:P?[0-9]{2,3}|//))?(?:KT|MPS|KMH)")
+_VIS_METRIC = re.compile(r"(?:[0-9]{4}(?:NDV)?|////)")
+_VIS_MINIMUM = re.compile(r"[0-9]{4}(?:N|NE|E|SE|S|SW|W|NW)?")
+_VIS_SM = re.compile(r"(?:[MP])?(?:[0-9]+|[0-9]+/[0-9]+)SM")
+_RVR = re.compile(r"R[0-9]{2}[LCR]?/(?:[MP]?[0-9]{4}|////)(?:V[MP]?[0-9]{4})?(?:FT)?(?:/?[UDN])?")
+_WEATHER = re.compile(r"(?:[+-]|VC)?(?:MI|PR|BC|DR|BL|SH|TS|FZ)?(?:DZ|RA|SN|SG|IC|PL|GR|GS|UP|BR|FG|FU|VA|DU|SA|HZ|PY|PO|SQ|FC|SS|DS){1,3}")
+_CLOUD = re.compile(r"(?:FEW|SCT|BKN|OVC)(?:[0-9]{3}|///)(?:CB|TCU|///)?|VV(?:[0-9]{3}|///)")
+_PRESSURE = re.compile(r"[QA](?:[0-9]{4}|////)")
+
+def _recognizable_prefix(groups):
+    """Require observed wind then visibility, not a temperature-shaped word
+    before observation groups or in a forecast/trend. Permit explicit missing
+    fields and standard international/US variants without inventing values."""
+    i=0; modifiers=set()
+    while i<len(groups) and groups[i] in ("AUTO","COR"):
+        if groups[i] in modifiers:return False
+        modifiers.add(groups[i]);i+=1
+    if i>=len(groups) or not _WIND.fullmatch(groups[i]):return False
+    i+=1
+    if i<len(groups) and re.fullmatch(r"[0-9]{3}V[0-9]{3}",groups[i]):i+=1
+    if i>=len(groups):return False
+    if groups[i]=="CAVOK":
+        return i+1==len(groups)
+    if _VIS_METRIC.fullmatch(groups[i]):
+        prevailing=groups[i];i+=1
+        # EU/ICAO minimum visibility group may omit compass direction.
+        # Recognize at most one minimum, not an arbitrary numeric suffix.
+        if (i<len(groups) and _VIS_MINIMUM.fullmatch(groups[i])
+                and prevailing[:4].isdigit() and int(groups[i][:4])<=int(prevailing[:4])):i+=1
+    elif _VIS_SM.fullmatch(groups[i]):
+        i+=1
+    elif (i+1<len(groups) and re.fullmatch(r"[0-9]+",groups[i])
+          and re.fullmatch(r"[0-9]+/[0-9]+SM",groups[i+1])):
+        i+=2
+    else:return False
+    # ICAO main-body order: runway visual range, weather, then cloud.
+    while i<len(groups) and _RVR.fullmatch(groups[i]):i+=1
+    while i<len(groups) and (_WEATHER.fullmatch(groups[i]) or groups[i] in ("TS","VCTS","VCSH","NSW","//")):i+=1
+    while i<len(groups) and (_CLOUD.fullmatch(groups[i]) or groups[i] in ("SKC","CLR","NSC","NCD","//////","/////////")):i+=1
+    return i==len(groups)
+
 def inspect_metar_rem(rem, icao, stamp, lexical):
     """Return status, original token. Refuse uncertain or contradictory encoding."""
     if not rem:
@@ -79,14 +122,21 @@ def inspect_metar_rem(rem, icao, stamp, lexical):
     if words.count("METAR") != 1 or "SPECI" in words or "NIL" in words:
         return "MESSAGE_AMBIGUOUS", None
     rest = words[i+2:]
-    stop = next((i for i,w in enumerate(rest) if re.fullmatch(r"[QA](?:\d{4}|////)",w) or w in ("RMK","TEMPO","BECMG","NOSIG")),len(rest))
+    # The air/dew group must be at the end of a recognizable observation
+    # prefix, immediately before the observed pressure group. Trend/remarks
+    # are NOT candidate main-body locations, even for malformed messages.
+    stop = next((j for j,w in enumerate(rest) if _PRESSURE.fullmatch(w)
+                 or w in ("RMK","TEMPO","BECMG","NOSIG","PROB30","PROB40")),len(rest))
     pattern = re.compile(r"(M?\d{2}|//)/(?:M?\d{2}|//|)")
-    matches = [pattern.fullmatch(w) for w in rest[:stop] if pattern.fullmatch(w)]
-    if not matches or len(matches)==1 and matches[0][1]=="//":
+    matches = [(j,pattern.fullmatch(w)) for j,w in enumerate(rest[:stop]) if pattern.fullmatch(w)]
+    if not matches or len(matches)==1 and matches[0][1][1]=="//":
         return "AIR_TOKEN_ABSENT", None
     if len(matches) != 1:
         return "AIR_TOKEN_AMBIGUOUS", None
-    token = matches[0][1]
+    index,match=matches[0]
+    if stop==len(rest) or not _PRESSURE.fullmatch(rest[stop]) or index!=stop-1 or not _recognizable_prefix(rest[:index]):
+        return "MAIN_BODY_UNVERIFIED", None
+    token = match[1]
     if int(token.replace("M","-"))*10 != int(lexical) or token=="00" and lexical=="-0000":
         return "NUMERIC_TMP_CONFLICT", token
     return ("VERIFIED_M00" if token=="M00" else "VERIFIED_00" if token=="00" else "VERIFIED_NONZERO"), token
