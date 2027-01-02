@@ -1371,6 +1371,9 @@ def read_intelligence32_receipt_summary(manifest_path, expected_manifest_sha256,
 # A compact historical aggregate view of three published calibration decisions.
 # Fixed public receipt row pins, not a new evaluator, model registry, or p/y store.
 CALIBRATION_ABSTENTION_SCHEMA = "APE.CalibrationAbstentionSummary.v1"
+CALIBRATION_ABSTENTION_SCHEMA_V2 = "APE.CalibrationAbstentionSummary.v2"
+_INT39_CALIBRATION_CASE = "INT39_NAHA_EXTERNAL_WITH_NAGO_TRANSPORT"
+_INT39_CALIBRATION_PIN = "8d2e3d4a99bfa9d7aea901d4508c20d70cde1b9d40991d3a1b47103c6de93f21"
 CALIBRATION_ABSTENTION_MANIFEST = "APE.CalibrationAbstentionSummaryManifest.v1"
 _CALIBRATION_ABSTENTION_PINS = {
     "INT37_TOKYO_EXTERNAL": "522b785b46b8f33aa4850e1f99bba53101518327353ff7e6ad758d053c5fced3",
@@ -1431,24 +1434,67 @@ def _abstention_candidate(c, metrics):
             "delta_nll_from_reported_scores": dn}
 
 
+def _int39_transport_view(transport, as_of):
+    """Validate published forecast-feature coverage, not outcome performance."""
+    _fields(transport, "source metrics")
+    source = transport["source"]
+    _fields(source, "url receipt_at body_sha256 artifact_sha256")
+    _digest(source["body_sha256"]); _digest(source["artifact_sha256"])
+    stamp = _past(source["receipt_at"], as_of)
+    m = transport["metrics"]
+    _fields(m, "decision state forecast_n support_n threshold_iqr_c cool_n warm_n cool_active "
+               "warm_active cool_median_iqr_c warm_median_iqr_c active_delta_pp active_ci_pp "
+               "median_iqr_delta_c median_iqr_ci_c zero_labels zero_score memory_outcome")
+    for k in ("forecast_n", "support_n", "cool_n", "warm_n", "cool_active", "warm_active"):
+        _int32_count(m[k])
+    _require(m["decision"] == "DIRECTIONAL_SUPPORT_ONLY" and m["state"] == "FORECAST_ONLY_DIAGNOSTIC"
+             and m["zero_labels"] is True and m["zero_score"] is True and m["memory_outcome"] is None,
+             "Nago is feature coverage only, never outcome or Memory evidence")
+    _require(m["support_n"] + m["cool_n"] + m["warm_n"] == m["forecast_n"] and
+             0 < m["cool_n"] and 0 < m["warm_n"] and m["cool_active"] <= m["cool_n"] and
+             m["warm_active"] <= m["warm_n"], "invalid Nago coverage counts")
+    for k in ("threshold_iqr_c", "cool_median_iqr_c", "warm_median_iqr_c"):
+        _require(_abstention_num(m[k], 0) is not None, "missing published IQR")
+    for k, bound in (("active_ci_pp", 100), ("median_iqr_ci_c", None)):
+        ci = m[k]
+        _require(type(ci) is list and len(ci) == 2 and
+                 all(_abstention_num(v, -bound if bound else None, bound) is not None for v in ci)
+                 and ci[0] <= ci[1], "invalid Nago diagnostic interval")
+    _require(_abstention_num(m["active_delta_pp"], -100, 100) is not None and
+             _abstention_num(m["median_iqr_delta_c"]) is not None, "missing diagnostic delta")
+    warm = m["warm_active"] / m["warm_n"]; cool = m["cool_active"] / m["cool_n"]
+    _require(math.isclose((warm-cool)*100, m["active_delta_pp"], abs_tol=.0051) and
+             math.isclose(m["warm_median_iqr_c"]-m["cool_median_iqr_c"], m["median_iqr_delta_c"], abs_tol=1e-9),
+             "published Nago arithmetic mismatch")
+    return {**transport, "metrics": {**m, "cool_activation_fraction": cool, "warm_activation_fraction": warm},
+            "limitation_vi": ("Nago chỉ đo phân bố đặc trưng dự báo; không có nhãn, không chấm Brier/NLL, "
+                              "không phải độ chính xác, Memory hoặc bằng chứng cải thiện xác suất. "
+                              "Vintage hồi cứu chưa nghiêm ngặt; Naha/Nago kề nhau và khác mùa/năm.")}, stamp
+
+
 def project_calibration_abstention_summary(body):
     """Read the exact published aggregate receipts only; never calculate a new score."""
     _fields(body, "schema scope as_of rows")
-    _require(body["schema"] == CALIBRATION_ABSTENTION_SCHEMA and
+    v2 = body["schema"] == CALIBRATION_ABSTENTION_SCHEMA_V2
+    _require(body["schema"] in (CALIBRATION_ABSTENTION_SCHEMA, CALIBRATION_ABSTENTION_SCHEMA_V2) and
              body["scope"] == "PUBLISHED_AGGREGATES", "unsupported calibration receipt scope")
     as_of = utc(body["as_of"])
     _require(as_of <= datetime.now(timezone.utc), "future calibration evidence")
-    _require(type(body["rows"]) is list and len(body["rows"]) == 3,
-             "three designated calibration receipts required")
+    pins = dict(_CALIBRATION_ABSTENTION_PINS)
+    if v2:
+        pins[_INT39_CALIBRATION_CASE] = _INT39_CALIBRATION_PIN
+    _require(type(body["rows"]) is list and len(body["rows"]) == len(pins),
+             "exact designated calibration receipts required for version")
     rows = []
-    expected = tuple(_CALIBRATION_ABSTENTION_PINS)
+    expected = tuple(pins)
     stamps = []
     for row, case in zip(body["rows"], expected):
-        _fields(row, "case_id source metrics row_sha256")
+        int39 = case == _INT39_CALIBRATION_CASE
+        _fields(row, "case_id source metrics row_sha256 transport" if int39 else "case_id source metrics row_sha256")
         _require(row["case_id"] == case, "unexpected calibration case/order")
         pin = _digest(row["row_sha256"])
         _require(pin == fingerprint({k: v for k, v in row.items() if k != "row_sha256"})
-                 == _CALIBRATION_ABSTENTION_PINS[case], "published calibration receipt pin mismatch")
+                 == pins[case], "published calibration receipt pin mismatch")
         source = row["source"]
         _fields(source, "url receipt_at body_sha256 artifact_sha256")
         _digest(source["body_sha256"]); _digest(source["artifact_sha256"])
@@ -1466,7 +1512,8 @@ def project_calibration_abstention_summary(body):
         _require(m["selected"] == "A", "published decision must retain raw A")
         names = {"INT37_TOKYO_EXTERNAL": ("B", "C"),
                  "INT38_DONOR_OOF": ("I", "S"),
-                 "INT38_EXTERNAL": ("E", "I", "S", "selected")}[case]
+                 "INT38_EXTERNAL": ("E", "I", "S", "selected"),
+                 _INT39_CALIBRATION_CASE: ("C", "selected")}[case]
         _require(type(m["candidates"]) is list and
                  tuple(c["candidate"] for c in m["candidates"]) == names,
                  "unexpected published candidate sequence")
@@ -1494,6 +1541,35 @@ def project_calibration_abstention_summary(body):
                       "Không ứng viên nào đạt; chọn A trước khi nhận nhãn held.")
             limitation = ("Cả hai làm hại lớp không xảy ra; mức hại theo lớp không công bố bằng số ở biên nhận này. "
                           "Đây là quyết định nghiên cứu donor, không phải Memory hoặc router sản xuất.")
+        elif int39:
+            c, selected = cs
+            _require(m["decision"] == "SELECT_A_EXTERNAL_EQUALITY" and
+                     m["threshold_sensitivity"] == "ADVERSE_BOTH" and
+                     selected["brier"] == m["raw_brier"] and selected["nll"] == m["raw_nll"] and
+                     selected["delta_brier"] == selected["delta_nll"] == 0 and
+                     selected["ci_brier"] == [0, 0] and selected["better"] == selected["worse"] == 0 and
+                     selected["ties"] == m["paired_n"], "INT39 fixed selected A equality mismatch")
+            _require(c["delta_brier"] > 0 and c["ci_brier"][0] < 0 < c["ci_brier"][1] and
+                     c["delta_nll"] < 0 and c["ci_nll"][0] < 0 < c["ci_nll"][1] and
+                     c["event_delta_brier"] < 0 < c["nonevent_delta_brier"] and
+                     c["threshold_minus_delta_brier"] > 0 and c["threshold_plus_delta_brier"] > 0,
+                     "INT39 published class/sensitivity/interval mismatch")
+            class_delta = (c["event_delta_brier"]*m["event_n"] +
+                           c["nonevent_delta_brier"]*m["non_event_n"])/m["paired_n"]
+            _require(math.isclose(class_delta,c["delta_brier"],abs_tol=1e-6),
+                     "INT39 published rounded class delta mismatch")
+            transport, stamp = _int39_transport_view(row["transport"],as_of)
+            stamps.append(stamp)
+            question = "Vì sao giữ A ở Naha và Nago nói lên điều gì?"
+            relative_worse = (c["brier"]/m["raw_brier"]-1)*100
+            answer = (f"A được cố định trước mở TEST; {m['paired_n']}/{m['requested_n']} ca, selected=A (41 hòa). "
+                      f"C Brier kém {relative_worse:.2f}% (CI Δ C−A {c['ci_brier']} chứa 0); "
+                      f"C giảm NLL nhưng CI {c['ci_nll']} chứa 0. "
+                      f"Lớp không xảy ra Δ Brier {c['nonevent_delta_brier']:+}. "
+                      f"Nago: kích hoạt mùa mát 4/24, mùa ấm 24/24 (+{transport['metrics']['active_delta_pp']} điểm phần trăm).")
+            limitation = ("Naha hồi cứu một trạm/số ca nhỏ, C chỉ là đối chứng, không chọn lại. "
+                          + transport["limitation_vi"])
+            row = {**row, "transport": transport}
         else:
             selected = cs[-1]
             _require(m["decision"] == "SELECT_A_EXTERNAL_EQUALITY" and
@@ -1515,6 +1591,8 @@ def project_calibration_abstention_summary(body):
                                        "coverage": m["paired_n"]/m["requested_n"]},
                      "question_vi": question, "answer_vi": answer, "limitation_vi": limitation})
     _require(stamps == sorted(set(stamps)), "published receipt chronology not strictly increasing")
+    if v2:
+        _require(stamps[-1] == as_of, "v2 latest receipt must match as_of")
     result = {**body, "rows": rows,
               "status": "PINNED_CALIBRATION_ABSTENTION_READ_ONLY_NOT_AUTHENTICATED",
               "scope_vi": "HỒI CỨU KHÁM PHÁ — KHÔNG PHẢI DỰ BÁO HÔM NAY",
@@ -1522,6 +1600,8 @@ def project_calibration_abstention_summary(body):
                           "null là chưa công bố/chưa đo, không phải 0. Không chấm lại p/y."),
               "probability": None, "probability_issued": False, "job_created": False,
               "default_changed": False, "formal_gate_advanced": False}
+    if v2:
+        result.update(p_baseline=None, p_candidate=None)
     return {**result, "projection_sha256": fingerprint(result)}
 
 

@@ -723,7 +723,7 @@ class ConsoleController:
 
 def historical_bundle_text(result):
     """One unchanged projection for CLI and the dedicated read-only GUI."""
-    return json.dumps(result, ensure_ascii=result.get("schema") not in ("APE.IntelligenceCaseView.v1","APE.Intelligence31CaseView.v1","APE.Intelligence32ReceiptSummary.v1","APE.CalibrationAbstentionSummary.v1"), sort_keys=True, indent=2)
+    return json.dumps(result, ensure_ascii=result.get("schema") not in ("APE.IntelligenceCaseView.v1","APE.Intelligence31CaseView.v1","APE.Intelligence32ReceiptSummary.v1","APE.CalibrationAbstentionSummary.v1","APE.CalibrationAbstentionSummary.v2"), sort_keys=True, indent=2)
 
 
 def historical_bundle_gui(result, *, quantile_parent=None):
@@ -739,7 +739,7 @@ def historical_bundle_gui(result, *, quantile_parent=None):
               "APE Research Console V2 - Historical evidence (read-only)")
     win.geometry("1120x780")
     ttk.Label(win, text="Pinned historical evidence; not source authentication or scientific acceptance.").pack(anchor="w")
-    if result.get("schema")=="APE.CalibrationAbstentionSummary.v1":
+    if result.get("schema") in ("APE.CalibrationAbstentionSummary.v1", "APE.CalibrationAbstentionSummary.v2"):
         win.title("APE — Vì sao giữ A? (hồi cứu, chỉ đọc)")
         ttk.Label(win,text=result["scope_vi"],font=("Segoe UI",12,"bold")).pack(anchor="w",padx=12)
         ttk.Label(win,text=result["note_vi"],wraplength=1080).pack(anchor="w",padx=12)
@@ -747,6 +747,9 @@ def historical_bundle_gui(result, *, quantile_parent=None):
             ttk.Label(win,text=r["question_vi"],font=("Segoe UI",11,"bold"),wraplength=1080).pack(anchor="w",padx=12,pady=(6,0))
             ttk.Label(win,text=r["answer_vi"]+" "+r["limitation_vi"],wraplength=1080).pack(anchor="w",padx=12)
             ttk.Label(win,text=f"{r['source']['url']} | {r['source']['receipt_at']} | SHA {r['source']['body_sha256'][:12]}…",wraplength=1080).pack(anchor="w",padx=12)
+            if "transport" in r:
+                source = r["transport"]["source"]
+                ttk.Label(win,text=f"{source['url']} | {source['receipt_at']} | SHA {source['body_sha256'][:12]}…",wraplength=1080).pack(anchor="w",padx=12)
     if result.get("schema")=="APE.Intelligence32ReceiptSummary.v1":
         win.title("APE Intelligence 3.2 — Console V3 (chỉ đọc)")
         ttk.Label(win,text=result["scope_vi"],font=("Segoe UI",12,"bold")).pack(anchor="w",padx=12)

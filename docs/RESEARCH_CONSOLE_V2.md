@@ -390,3 +390,13 @@ not learned improvement, and I/S as descriptive only; both uncertainty
 intervals include zero. 15 date clusters, retrospective source, no
 scientific promotion, default or scorer change. No new probability is
 issued, no model fit or score replay, and no new job or service.
+
+### INT3.9 Naha + Nago transport (same calibration-abstention view, v2)
+
+The original v1 example, manifest and three-card projection are unchanged. The v2 body has exactly the same three pinned rows plus one bundled published INT3.9 row with the separately pinned Naha retrospective TEST receipt and Nago forecast-feature coverage receipt. The manifest v1 remains a byte/hash envelope, not a body-version selector. Do not interchange/reseal arbitrary rows. No new CLI mode, model, Memory evaluation, per-case probability/label data, score replay or live forecast.
+
+```sh
+python -X utf8 -m ape.research_console_v2 --ape3-calibration-abstention --ape2-manifest examples/calibration_abstention_receipts_v2_manifest.json --ape2-pin 3512538e0ae6512fd64102754650441aec8a09fe9b04026b695a205bcd0fb645 --ape2-table examples/calibration_abstention_receipts_v2.json --ape2-cli
+```
+
+Omit `--ape2-cli` for the same dedicated read-only Tk projection. Naha selected A=raw was fixed before TEST; C Brier +2.61% worse, paired CI crosses zero, opposing class harm. Nago cool 4/24 vs warm 24/24 activation measures feature coverage only, not predictive accuracy or independent national validation. Source: [Naha #8301061060](https://github.com/trung-via/AI-Probability-Engine/issues/13#issuecomment-8301061060), [Nago #8301478088](https://github.com/trung-via/AI-Probability-Engine/issues/13#issuecomment-8301478088). `probability`, `p_baseline`, `p_candidate` are null; issued/job/default/formal gate flags remain false.
