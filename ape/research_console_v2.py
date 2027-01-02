@@ -723,7 +723,7 @@ class ConsoleController:
 
 def historical_bundle_text(result):
     """One unchanged projection for CLI and the dedicated read-only GUI."""
-    return json.dumps(result, ensure_ascii=result.get("schema") not in ("APE.IntelligenceCaseView.v1","APE.Intelligence31CaseView.v1","APE.Intelligence32ReceiptSummary.v1"), sort_keys=True, indent=2)
+    return json.dumps(result, ensure_ascii=result.get("schema") not in ("APE.IntelligenceCaseView.v1","APE.Intelligence31CaseView.v1","APE.Intelligence32ReceiptSummary.v1","APE.CalibrationAbstentionSummary.v1"), sort_keys=True, indent=2)
 
 
 def historical_bundle_gui(result, *, quantile_parent=None):
@@ -739,6 +739,14 @@ def historical_bundle_gui(result, *, quantile_parent=None):
               "APE Research Console V2 - Historical evidence (read-only)")
     win.geometry("1120x780")
     ttk.Label(win, text="Pinned historical evidence; not source authentication or scientific acceptance.").pack(anchor="w")
+    if result.get("schema")=="APE.CalibrationAbstentionSummary.v1":
+        win.title("APE — Vì sao giữ A? (hồi cứu, chỉ đọc)")
+        ttk.Label(win,text=result["scope_vi"],font=("Segoe UI",12,"bold")).pack(anchor="w",padx=12)
+        ttk.Label(win,text=result["note_vi"],wraplength=1080).pack(anchor="w",padx=12)
+        for r in result["rows"]:
+            ttk.Label(win,text=r["question_vi"],font=("Segoe UI",11,"bold"),wraplength=1080).pack(anchor="w",padx=12,pady=(6,0))
+            ttk.Label(win,text=r["answer_vi"]+" "+r["limitation_vi"],wraplength=1080).pack(anchor="w",padx=12)
+            ttk.Label(win,text=f"{r['source']['url']} | {r['source']['receipt_at']} | SHA {r['source']['body_sha256'][:12]}…",wraplength=1080).pack(anchor="w",padx=12)
     if result.get("schema")=="APE.Intelligence32ReceiptSummary.v1":
         win.title("APE Intelligence 3.2 — Console V3 (chỉ đọc)")
         ttk.Label(win,text=result["scope_vi"],font=("Segoe UI",12,"bold")).pack(anchor="w",padx=12)
@@ -1029,6 +1037,7 @@ def main(argv=None):
     p.add_argument("--ape2-table",help="Explicit local APE 2.0 research evidence table")
     p.add_argument("--ape2-cli",action="store_true",help="Print the same read-only APE 2.0 projection as GUI")
     view=p.add_mutually_exclusive_group()
+    view.add_argument("--ape3-calibration-abstention",action="store_true",help="Explicit pinned published calibration abstention aggregates; read-only")
     view.add_argument("--ape3-intelligence-summary",action="store_true",help="Explicit pinned Intelligence 3.2 published aggregate receipts; read-only")
     view.add_argument("--ape3-intelligence-case",action="store_true",help="Explicit pinned Intelligence 3.1 historical case view; read only")
     view.add_argument("--ape2-intelligence-case",action="store_true",help="Explicit pinned historical DEV/fixture algorithm and Memory comparison; read-only")
@@ -1071,13 +1080,14 @@ def main(argv=None):
         if a.isd_cli:print(historical_bundle_text(result))
         else:historical_bundle_gui(result)
         return
-    if a.ape2_intelligence_case or a.ape3_intelligence_case or a.ape3_intelligence_summary:
+    if a.ape2_intelligence_case or a.ape3_intelligence_case or a.ape3_intelligence_summary or a.ape3_calibration_abstention:
         # The isolated reader accepts only the explicit attachment flags,
         # never default/live/job/scheduler switches, even explicit defaults.
         import sys
         raw=list(sys.argv[1:] if argv is None else argv)
         seen=set();i=0
-        selector=("--ape3-intelligence-summary" if a.ape3_intelligence_summary else
+        selector=("--ape3-calibration-abstention" if a.ape3_calibration_abstention else
+                  "--ape3-intelligence-summary" if a.ape3_intelligence_summary else
                   "--ape3-intelligence-case" if a.ape3_intelligence_case else "--ape2-intelligence-case")
         unary={selector,"--ape2-cli"}
         binary={"--ape2-manifest","--ape2-pin","--ape2-table"}
@@ -1093,8 +1103,9 @@ def main(argv=None):
         if seen-{"--ape2-cli"} != binary|{selector}:
             p.error("intelligence case reader needs manifest, independent SHA256 and table")
         from .research_evidence_v2 import (read_intelligence_case_view, read_intelligence31_case_view,
-                                            read_intelligence32_receipt_summary)
-        reader=(read_intelligence32_receipt_summary if a.ape3_intelligence_summary else
+                                            read_intelligence32_receipt_summary, read_calibration_abstention_summary)
+        reader=(read_calibration_abstention_summary if a.ape3_calibration_abstention else
+                 read_intelligence32_receipt_summary if a.ape3_intelligence_summary else
                 read_intelligence31_case_view if a.ape3_intelligence_case else read_intelligence_case_view)
         try:result=reader(a.ape2_manifest,a.ape2_pin,a.ape2_table)
         except (OSError,UnicodeError,ValueError,TypeError,RecursionError,OverflowError):
