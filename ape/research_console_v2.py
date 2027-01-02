@@ -823,6 +823,14 @@ def historical_bundle_gui(result, *, quantile_parent=None):
         ttk.Label(win, text=(f"Commit {quantile_parent['source']['commit']} | "
                              f"Cutoff {quantile_parent['query']['cutoff']} | PROXY | Không dự báo mới"),
                   wraplength=1080).pack(anchor="w")
+    if result.get("schema") == "APE.ISDSourceQualityView.v1":
+        win.title("APE — Chất lượng mã hóa nguồn ISD (chỉ đọc)")
+        ttk.Label(win,text=result["scope_vi"],font=("Segoe UI",12,"bold")).pack(anchor="w",padx=12)
+        counts=result["counts"]
+        ttk.Label(win,text=f"{result['station']['icao']} | {counts.get('UNIQUE',0)}/{result['expected']} bản tin | "
+                  f"M00: {counts.get('raw|VERIFIED_M00',0)} | 00: {counts.get('raw|VERIFIED_00',0)} | p = null",
+                  wraplength=1080).pack(anchor="w",padx=12)
+        ttk.Label(win,text=result["limitations_vi"],wraplength=1080).pack(anchor="w",padx=12)
     if result.get("schema") == "APE.KDENHistoricalDescription.v1":
         win.title("APE Research Console - KDEN historical description (read-only)")
         pair = ttk.Frame(win); pair.pack(fill="x", padx=12, pady=12)
@@ -1033,7 +1041,36 @@ def main(argv=None):
     p.add_argument("--ape2-cohort-pin",help="Independent frozen cohort fingerprint; required only for label sensitivity")
     p.add_argument("--ape2-case",action="append",nargs=5,metavar=("ADAPTER","MANIFEST","PIN","TABLE","RAW"),
                    help="Explicit pinned GUI case tuple; repeat for the dedicated selector")
+    p.add_argument("--isd-source-quality",action="store_true",help="Explicit archived FM-15 report encoding inspection; read-only")
+    p.add_argument("--isd-manifest",help="Explicit local ISD source-quality manifest")
+    p.add_argument("--isd-pin",help="Independent SHA256 of exact ISD manifest")
+    p.add_argument("--isd-raw",help="Explicit local ISD source CSV")
+    p.add_argument("--isd-cli",action="store_true",help="Print the same read-only ISD projection as GUI")
     a=p.parse_args(argv)
+    if a.isd_source_quality or any(x is not None for x in (a.isd_manifest,a.isd_pin,a.isd_raw)) or a.isd_cli:
+        import sys
+        raw=list(sys.argv[1:] if argv is None else argv)
+        unary={"--isd-source-quality","--isd-cli"}
+        binary={"--isd-manifest","--isd-pin","--isd-raw"}
+        seen=set();i=0
+        while i<len(raw):
+            flag=raw[i];i+=1
+            if flag in seen or flag not in unary|binary:
+                p.error("ISD source-quality accepts only explicit pinned evidence flags")
+            seen.add(flag)
+            if flag in binary:
+                if i>=len(raw) or raw[i].startswith("--"):
+                    p.error("missing ISD evidence input")
+                i+=1
+        if seen-{"--isd-cli"} != binary|{"--isd-source-quality"}:
+            p.error("ISD source-quality requires manifest, independent SHA256 and raw CSV")
+        from .isd_source_quality_v1 import read_isd_source_quality
+        try:result=read_isd_source_quality(a.isd_manifest,a.isd_pin,a.isd_raw)
+        except (OSError,UnicodeError,ValueError,TypeError,RecursionError,OverflowError):
+            p.error("invalid or unavailable pinned ISD source-quality view")
+        if a.isd_cli:print(historical_bundle_text(result))
+        else:historical_bundle_gui(result)
+        return
     if a.ape2_intelligence_case or a.ape3_intelligence_case or a.ape3_intelligence_summary:
         # The isolated reader accepts only the explicit attachment flags,
         # never default/live/job/scheduler switches, even explicit defaults.
