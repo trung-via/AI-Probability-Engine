@@ -359,3 +359,34 @@ is simple subtraction of the published displayed Brier numbers, not a
 new score. Actual retrospective scores and metadata-only NOT_RUN are
 distinguished from a `SYNTHETIC_FIXTURE` scope with null receipt provenance.
 No predicted probability, production default change, forecast or job is issued.
+
+## Calibration abstention — published retrospective aggregate receipts
+
+The existing isolated historical aggregate reader now has a dedicated view
+for why raw A was kept. It reads the **three exact published receipts**:
+INT3.7 Tokyo external outcome aggregate ([#8299328297](https://github.com/trung-via/AI-Probability-Engine/issues/13#issuecomment-8299328297)),
+INT3.8 donor OOF abstention ([#8299863690](https://github.com/trung-via/AI-Probability-Engine/issues/13#issuecomment-8299863690)),
+and its independently scored external aggregate ([#8299960215](https://github.com/trung-via/AI-Probability-Engine/issues/13#issuecomment-8299960215)).
+The source comment body SHA and published artifact SHA are bound by three
+built-in immutable row pins in the same manner as the existing Intelligence
+3.2 reader. No original p/y, fit receipt files, protected data, or outcome
+retrieval is involved. Null means not published/measured; never infer a
+missing Brier denominator or class/station statistic. Delta is candidate
+minus raw A, so positive means worse.
+
+```console
+python -X utf8 -m ape.research_console_v2 --ape3-calibration-abstention --ape2-manifest examples/calibration_abstention_receipts_manifest.json --ape2-pin 5cced01b8c9a6b14cdb32532b3d983539f220b7e38b0e3d799207e49bb2cd8c8 --ape2-table examples/calibration_abstention_receipts.json --ape2-cli
+```
+
+Omit `--ape2-cli` to display the identical projection in the dedicated
+read-only Tk window. The existing mode guard rejects mixed question, live,
+job, scheduler, and other attachment modes. The internal API is
+`ape.research_evidence_v2.read_calibration_abstention_summary(manifest_path, expected_manifest_sha256, table_path)`.
+The manifest uses existing exact byte length and SHA checks. The three
+Vietnamese cards distinguish Tokyo's post-external retain-A decision from
+the donor-only INT3.8 frozen SELECT A and the subsequent external
+counterfactual check. The third card reports selected=A actual equality,
+not learned improvement, and I/S as descriptive only; both uncertainty
+intervals include zero. 15 date clusters, retrospective source, no
+scientific promotion, default or scorer change. No new probability is
+issued, no model fit or score replay, and no new job or service.
