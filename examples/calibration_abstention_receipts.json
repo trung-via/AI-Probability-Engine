@@ -1,0 +1,239 @@
+{
+  "as_of": "2027-01-02T05:38:12Z",
+  "rows": [
+    {
+      "case_id": "INT37_TOKYO_EXTERNAL",
+      "metrics": {
+        "candidates": [
+          {
+            "better": 28,
+            "brier": 0.15947385,
+            "candidate": "B",
+            "ci_brier": [
+              -0.02900083,
+              0.01385544
+            ],
+            "ci_nll": [
+              -0.06442354,
+              0.04408121
+            ],
+            "delta_brier": -0.00808615,
+            "delta_nll": -0.01096399,
+            "event_delta_brier": -0.06538566,
+            "nll": 0.52152416,
+            "nonevent_delta_brier": 0.08628952,
+            "station_adverse": null,
+            "threshold_minus_delta_brier": -0.01491648,
+            "threshold_plus_delta_brier": 0.00709975,
+            "ties": 0,
+            "worse": 17
+          },
+          {
+            "better": null,
+            "brier": 0.1962318,
+            "candidate": "C",
+            "ci_brier": null,
+            "ci_nll": null,
+            "delta_brier": null,
+            "delta_nll": null,
+            "event_delta_brier": null,
+            "nll": 0.57230389,
+            "nonevent_delta_brier": null,
+            "station_adverse": null,
+            "threshold_minus_delta_brier": null,
+            "threshold_plus_delta_brier": null,
+            "ties": null,
+            "worse": null
+          }
+        ],
+        "date_clusters": 46,
+        "decision": "RETAIN_A_AFTER_EXTERNAL",
+        "event_n": 28,
+        "non_event_n": 17,
+        "paired_n": 45,
+        "raw_brier": 0.16756,
+        "raw_nll": 0.53248815,
+        "requested_n": 46,
+        "selected": "A",
+        "threshold_sensitivity": "REVERSAL",
+        "unknown_n": 1
+      },
+      "row_sha256": "522b785b46b8f33aa4850e1f99bba53101518327353ff7e6ad758d053c5fced3",
+      "source": {
+        "artifact_sha256": "fafc740734f93ecee30fbcab92fb61a120d9502b97e246640139163cd6328138",
+        "body_sha256": "3e41c14236d77955d9fc23d4d472a2a9193dbb9beb39fdcabe451bfb52bb8e02",
+        "receipt_at": "2027-01-02T04:59:08Z",
+        "url": "https://github.com/trung-via/AI-Probability-Engine/issues/13#issuecomment-8299328297"
+      }
+    },
+    {
+      "case_id": "INT38_DONOR_OOF",
+      "metrics": {
+        "candidates": [
+          {
+            "better": null,
+            "brier": null,
+            "candidate": "I",
+            "ci_brier": null,
+            "ci_nll": null,
+            "delta_brier": 0.04065153,
+            "delta_nll": 0.11042909,
+            "event_delta_brier": null,
+            "nll": null,
+            "nonevent_delta_brier": null,
+            "station_adverse": null,
+            "threshold_minus_delta_brier": null,
+            "threshold_plus_delta_brier": null,
+            "ties": null,
+            "worse": null
+          },
+          {
+            "better": null,
+            "brier": null,
+            "candidate": "S",
+            "ci_brier": null,
+            "ci_nll": null,
+            "delta_brier": 0.03994689,
+            "delta_nll": 0.10937017,
+            "event_delta_brier": null,
+            "nll": null,
+            "nonevent_delta_brier": null,
+            "station_adverse": null,
+            "threshold_minus_delta_brier": null,
+            "threshold_plus_delta_brier": null,
+            "ties": null,
+            "worse": null
+          }
+        ],
+        "date_clusters": 18,
+        "decision": "SELECT_A_DONOR_OOF",
+        "event_n": 10,
+        "non_event_n": 26,
+        "paired_n": 36,
+        "raw_brier": null,
+        "raw_nll": null,
+        "requested_n": 36,
+        "selected": "A",
+        "threshold_sensitivity": null,
+        "unknown_n": 0
+      },
+      "row_sha256": "3e2bb22ddf80d8d5f5ce1f82577624a516ec190a93dd98001aeea2c159cc46c0",
+      "source": {
+        "artifact_sha256": "a21edceb377ba994cd2c6927494056360cf6e2c4ee6e15f92d53ee38e6751c7e",
+        "body_sha256": "4f51cd5ff0612638379a06256c2324af78e1adca560174b4d5f87053e3dc2a46",
+        "receipt_at": "2027-01-02T05:32:09Z",
+        "url": "https://github.com/trung-via/AI-Probability-Engine/issues/13#issuecomment-8299863690"
+      }
+    },
+    {
+      "case_id": "INT38_EXTERNAL",
+      "metrics": {
+        "candidates": [
+          {
+            "better": null,
+            "brier": 0.1481833333,
+            "candidate": "E",
+            "ci_brier": null,
+            "ci_nll": null,
+            "delta_brier": null,
+            "delta_nll": null,
+            "event_delta_brier": null,
+            "nll": 0.4653910177,
+            "nonevent_delta_brier": null,
+            "station_adverse": null,
+            "threshold_minus_delta_brier": null,
+            "threshold_plus_delta_brier": null,
+            "ties": null,
+            "worse": null
+          },
+          {
+            "better": 18,
+            "brier": 0.1558169585,
+            "candidate": "I",
+            "ci_brier": [
+              -0.003401646,
+              0.019222984
+            ],
+            "ci_nll": null,
+            "delta_brier": 0.0076336252,
+            "delta_nll": null,
+            "event_delta_brier": null,
+            "nll": 0.4833411301,
+            "nonevent_delta_brier": null,
+            "station_adverse": [
+              47412,
+              47772
+            ],
+            "threshold_minus_delta_brier": null,
+            "threshold_plus_delta_brier": null,
+            "ties": 0,
+            "worse": 12
+          },
+          {
+            "better": 5,
+            "brier": 0.1712050348,
+            "candidate": "S",
+            "ci_brier": [
+              -0.006880822,
+              0.057365186
+            ],
+            "ci_nll": null,
+            "delta_brier": 0.0230217015,
+            "delta_nll": null,
+            "event_delta_brier": null,
+            "nll": 0.5207997902,
+            "nonevent_delta_brier": null,
+            "station_adverse": [
+              47412,
+              47772
+            ],
+            "threshold_minus_delta_brier": null,
+            "threshold_plus_delta_brier": null,
+            "ties": 0,
+            "worse": 25
+          },
+          {
+            "better": 0,
+            "brier": 0.1481833333,
+            "candidate": "selected",
+            "ci_brier": [
+              0,
+              0
+            ],
+            "ci_nll": null,
+            "delta_brier": 0,
+            "delta_nll": 0,
+            "event_delta_brier": null,
+            "nll": 0.4653910177,
+            "nonevent_delta_brier": null,
+            "station_adverse": null,
+            "threshold_minus_delta_brier": null,
+            "threshold_plus_delta_brier": null,
+            "ties": 30,
+            "worse": 0
+          }
+        ],
+        "date_clusters": 15,
+        "decision": "SELECT_A_EXTERNAL_EQUALITY",
+        "event_n": 12,
+        "non_event_n": 18,
+        "paired_n": 30,
+        "raw_brier": 0.1481833333,
+        "raw_nll": 0.4653910177,
+        "requested_n": 30,
+        "selected": "A",
+        "threshold_sensitivity": "UNCHANGED",
+        "unknown_n": 0
+      },
+      "row_sha256": "4b8ee4ab7243e3c97ae83d94f703e2e4888c80d72e96cfa1f16f7999dcbe886e",
+      "source": {
+        "artifact_sha256": "2d4a8fdabdd2aef9a498433d89a8caedc33766d87bdc0ca403489fa30e165a19",
+        "body_sha256": "9fb2de6a8edc983e9110141ae9a1453aa93f0589807c69101efd99cc15ef27f0",
+        "receipt_at": "2027-01-02T05:38:12Z",
+        "url": "https://github.com/trung-via/AI-Probability-Engine/issues/13#issuecomment-8299960215"
+      }
+    }
+  ],
+  "schema": "APE.CalibrationAbstentionSummary.v1",
+  "scope": "PUBLISHED_AGGREGATES"
+}

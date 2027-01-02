@@ -1367,3 +1367,165 @@ def read_intelligence32_receipt_summary(manifest_path, expected_manifest_sha256,
     """Internal read-only API; CLI and Tk use the same projection."""
     return _read_pinned_evidence(manifest_path, expected_manifest_sha256, table_path,
                                  INTELLIGENCE32_MANIFEST, project_intelligence32_receipt_summary)
+
+# A compact historical aggregate view of three published calibration decisions.
+# Fixed public receipt row pins, not a new evaluator, model registry, or p/y store.
+CALIBRATION_ABSTENTION_SCHEMA = "APE.CalibrationAbstentionSummary.v1"
+CALIBRATION_ABSTENTION_MANIFEST = "APE.CalibrationAbstentionSummaryManifest.v1"
+_CALIBRATION_ABSTENTION_PINS = {
+    "INT37_TOKYO_EXTERNAL": "522b785b46b8f33aa4850e1f99bba53101518327353ff7e6ad758d053c5fced3",
+    "INT38_DONOR_OOF": "3e2bb22ddf80d8d5f5ce1f82577624a516ec190a93dd98001aeea2c159cc46c0",
+    "INT38_EXTERNAL": "4b8ee4ab7243e3c97ae83d94f703e2e4888c80d72e96cfa1f16f7999dcbe886e",
+}
+
+
+def _abstention_num(v, lower=None, upper=None):
+    if v is not None:
+        _require(type(v) in (int, float) and math.isfinite(v) and
+                 (lower is None or v >= lower) and (upper is None or v <= upper),
+                 "invalid published aggregate number")
+    return v
+
+
+def _abstention_delta(candidate, raw, reported):
+    if candidate is None or raw is None:
+        return None
+    derived = float(Decimal(str(candidate)) - Decimal(str(raw)))
+    if reported is not None:
+        _require(math.isclose(derived, reported, rel_tol=1e-7, abs_tol=1e-8),
+                 "signed candidate-minus-raw delta disagrees with reported scores")
+    return derived
+
+
+def _abstention_candidate(c, metrics):
+    _fields(c, "candidate brier nll delta_brier delta_nll ci_brier ci_nll "
+               "event_delta_brier nonevent_delta_brier better worse ties station_adverse "
+               "threshold_minus_delta_brier threshold_plus_delta_brier")
+    _case_text(c["candidate"])
+    for k in ("brier",):
+        _abstention_num(c[k], 0, 1)
+    _abstention_num(c["nll"], 0)
+    for k in ("delta_brier", "event_delta_brier", "nonevent_delta_brier",
+              "threshold_minus_delta_brier", "threshold_plus_delta_brier"):
+        _abstention_num(c[k], -1, 1)
+    _abstention_num(c["delta_nll"])
+    _int32_ci(c["ci_brier"])
+    if c["ci_nll"] is not None:
+        _require(type(c["ci_nll"]) is list and len(c["ci_nll"]) == 2 and
+                 all(_abstention_num(x) is not None for x in c["ci_nll"]) and
+                 c["ci_nll"][0] <= c["ci_nll"][1], "invalid NLL interval")
+    signs = (c["better"], c["worse"], c["ties"])
+    if any(x is not None for x in signs):
+        _require(all(type(x) is int and x >= 0 for x in signs) and
+                 sum(signs) == metrics["paired_n"], "inconsistent paired direction counts")
+    for n, k in ((metrics["event_n"], "event_delta_brier"),
+                 (metrics["non_event_n"], "nonevent_delta_brier")):
+        _require(n > 0 or c[k] is None, "empty class cannot have measured delta")
+    if c["station_adverse"] is not None:
+        _require(type(c["station_adverse"]) is list and
+                 c["station_adverse"] == [47412, 47772],
+                 "invalid published adverse station list")
+    db = _abstention_delta(c["brier"], metrics["raw_brier"], c["delta_brier"])
+    dn = _abstention_delta(c["nll"], metrics["raw_nll"], c["delta_nll"])
+    return {**c, "delta_brier_from_reported_scores": db,
+            "delta_nll_from_reported_scores": dn}
+
+
+def project_calibration_abstention_summary(body):
+    """Read the exact published aggregate receipts only; never calculate a new score."""
+    _fields(body, "schema scope as_of rows")
+    _require(body["schema"] == CALIBRATION_ABSTENTION_SCHEMA and
+             body["scope"] == "PUBLISHED_AGGREGATES", "unsupported calibration receipt scope")
+    as_of = utc(body["as_of"])
+    _require(as_of <= datetime.now(timezone.utc), "future calibration evidence")
+    _require(type(body["rows"]) is list and len(body["rows"]) == 3,
+             "three designated calibration receipts required")
+    rows = []
+    expected = tuple(_CALIBRATION_ABSTENTION_PINS)
+    stamps = []
+    for row, case in zip(body["rows"], expected):
+        _fields(row, "case_id source metrics row_sha256")
+        _require(row["case_id"] == case, "unexpected calibration case/order")
+        pin = _digest(row["row_sha256"])
+        _require(pin == fingerprint({k: v for k, v in row.items() if k != "row_sha256"})
+                 == _CALIBRATION_ABSTENTION_PINS[case], "published calibration receipt pin mismatch")
+        source = row["source"]
+        _fields(source, "url receipt_at body_sha256 artifact_sha256")
+        _digest(source["body_sha256"]); _digest(source["artifact_sha256"])
+        stamps.append(_past(source["receipt_at"], as_of))
+        m = row["metrics"]
+        _fields(m, "requested_n paired_n event_n non_event_n unknown_n date_clusters "
+                   "raw_brier raw_nll selected decision threshold_sensitivity candidates")
+        for k in ("requested_n", "paired_n", "event_n", "non_event_n", "unknown_n", "date_clusters"):
+            _int32_count(m[k])
+        _require(0 < m["paired_n"] <= m["requested_n"] and
+                 m["event_n"] + m["non_event_n"] == m["paired_n"] and
+                 m["unknown_n"] + m["paired_n"] == m["requested_n"] and
+                 0 < m["date_clusters"] <= m["requested_n"], "inconsistent aggregate counts")
+        _abstention_num(m["raw_brier"], 0, 1); _abstention_num(m["raw_nll"], 0)
+        _require(m["selected"] == "A", "published decision must retain raw A")
+        names = {"INT37_TOKYO_EXTERNAL": ("B", "C"),
+                 "INT38_DONOR_OOF": ("I", "S"),
+                 "INT38_EXTERNAL": ("E", "I", "S", "selected")}[case]
+        _require(type(m["candidates"]) is list and
+                 tuple(c["candidate"] for c in m["candidates"]) == names,
+                 "unexpected published candidate sequence")
+        cs = [_abstention_candidate(c, m) for c in m["candidates"]]
+        if case == "INT37_TOKYO_EXTERNAL":
+            _require(m["decision"] == "RETAIN_A_AFTER_EXTERNAL" and
+                     m["threshold_sensitivity"] == "REVERSAL" and
+                     cs[0]["threshold_minus_delta_brier"] < 0 < cs[0]["threshold_plus_delta_brier"],
+                     "Tokyo sensitivity/decision mismatch")
+            question = "Vì sao không dùng hiệu chỉnh Tokyo?"
+            answer = (f"Brier A={m['raw_brier']}, B={cs[0]['brier']} (45/46 ca biết nhãn). "
+                      f"CI Δ B−A {cs[0]['ci_brier']} chứa 0; cả 17 ca không xảy ra bị hại. "
+                      f"Ngưỡng +0.1°C đảo chiều Δ={cs[0]['threshold_plus_delta_brier']}. Giữ A.")
+            limitation = "Đánh giá hồi cứu; đây không phải quyết định router đã đóng băng trước held."
+        elif case == "INT38_DONOR_OOF":
+            _require(m["decision"] == "SELECT_A_DONOR_OOF" and
+                     m["raw_brier"] is None and m["raw_nll"] is None and
+                     m["threshold_sensitivity"] is None and
+                     all(c["delta_brier"] > 0 and c["delta_nll"] > 0 for c in cs),
+                     "donor abstention does not match published deterioration")
+            question = "Router chọn A dựa vào gì trước khi xem held?"
+            answer = (f"OOF donor {m['paired_n']} ca ({m['event_n']} xảy ra, {m['non_event_n']} không). "
+                      f"I: Δ Brier {cs[0]['delta_brier']:+}, Δ NLL {cs[0]['delta_nll']:+}; "
+                      f"S: Δ Brier {cs[1]['delta_brier']:+}, Δ NLL {cs[1]['delta_nll']:+}. "
+                      "Không ứng viên nào đạt; chọn A trước khi nhận nhãn held.")
+            limitation = ("Cả hai làm hại lớp không xảy ra; mức hại theo lớp không công bố bằng số ở biên nhận này. "
+                          "Đây là quyết định nghiên cứu donor, không phải Memory hoặc router sản xuất.")
+        else:
+            selected = cs[-1]
+            _require(m["decision"] == "SELECT_A_EXTERNAL_EQUALITY" and
+                     m["threshold_sensitivity"] == "UNCHANGED" and
+                     selected["brier"] == m["raw_brier"] == cs[0]["brier"] and
+                     selected["nll"] == m["raw_nll"] == cs[0]["nll"] and
+                     selected["delta_brier"] == selected["delta_nll"] == 0 and
+                     selected["ci_brier"] == [0, 0] and selected["better"] == selected["worse"] == 0 and
+                     selected["ties"] == m["paired_n"], "locked selected A equality mismatch")
+            question = "Nếu dùng I hoặc S thay cho A thì sao?"
+            answer = (f"Held {m['paired_n']}/{m['requested_n']} ca, {m['date_clusters']} cụm ngày; "
+                      f"A=selected {m['raw_brier']} Brier, Δ=0 (mọi ca hòa). "
+                      f"I={cs[1]['brier']}, CI Δ {cs[1]['ci_brier']}; "
+                      f"S={cs[2]['brier']}, CI Δ {cs[2]['ci_brier']}. "
+                      "Abstention tránh suy giảm điểm quan sát, nhưng cả hai CI đều chứa 0.")
+            limitation = ("15 cụm ngày, hai trạm phụ thuộc theo ngày; ±0.1°C không đổi kết quả. "
+                          "Đối chứng I/S mô tả, không tuyển chọn lại hoặc chứng minh hiệu quả tương lai.")
+        rows.append({**row, "metrics": {**m, "candidates": cs,
+                                       "coverage": m["paired_n"]/m["requested_n"]},
+                     "question_vi": question, "answer_vi": answer, "limitation_vi": limitation})
+    _require(stamps == sorted(set(stamps)), "published receipt chronology not strictly increasing")
+    result = {**body, "rows": rows,
+              "status": "PINNED_CALIBRATION_ABSTENTION_READ_ONLY_NOT_AUTHENTICATED",
+              "scope_vi": "HỒI CỨU KHÁM PHÁ — KHÔNG PHẢI DỰ BÁO HÔM NAY",
+              "note_vi": ("Δ = ứng viên trừ A; dương là xấu hơn. CI là bất định điểm tổng hợp, không phải xác suất sự kiện. "
+                          "null là chưa công bố/chưa đo, không phải 0. Không chấm lại p/y."),
+              "probability": None, "probability_issued": False, "job_created": False,
+              "default_changed": False, "formal_gate_advanced": False}
+    return {**result, "projection_sha256": fingerprint(result)}
+
+
+def read_calibration_abstention_summary(manifest_path, expected_manifest_sha256, table_path):
+    """Same exact local pinned reader as existing historical aggregate views."""
+    return _read_pinned_evidence(manifest_path, expected_manifest_sha256, table_path,
+                                 CALIBRATION_ABSTENTION_MANIFEST, project_calibration_abstention_summary)
